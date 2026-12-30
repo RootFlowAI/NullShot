@@ -259,6 +259,21 @@ impl NullShotApp {
         self.save_dir.join(&fname)
     }
 
+    fn stop_active_recording(&mut self, ctx: &egui::Context) {
+        if let Some(hud) = self.recording_hud.take() {
+            self.close_child_viewport(ctx, hud.viewport_id);
+            self.close_child_viewport(ctx, hud.frame_viewport_id);
+            match self.platform.stop_recording() {
+                Ok(path) => {
+                    self.push_history(format!("录屏已保存: {}", path.display()));
+                }
+                Err(e) => {
+                    self.last_message = format!("停止录屏失败: {e}");
+                }
+            }
+        }
+    }
+
     fn process_commands(&mut self, ctx: &egui::Context) {
         while let Ok(cmd) = self.tray_hotkeys.rx.try_recv() {
             match cmd {
@@ -266,10 +281,21 @@ impl NullShotApp {
                 AppCommand::StartQuickOcr => self.launch_capture(ctx, CaptureIntent::QuickOcr),
                 AppCommand::StartScrollCapture => self.launch_capture(ctx, CaptureIntent::ScrollCapture),
                 AppCommand::StartRecordMp4 => {
-                    self.launch_capture(ctx, CaptureIntent::Record(RecordingFormat::Mp4))
+                    if self.recording_hud.is_some() {
+                        self.stop_active_recording(ctx);
+                    } else {
+                        self.launch_capture(ctx, CaptureIntent::Record(RecordingFormat::Mp4));
+                    }
                 }
                 AppCommand::StartRecordGif => {
-                    self.launch_capture(ctx, CaptureIntent::Record(RecordingFormat::Gif))
+                    if self.recording_hud.is_some() {
+                        self.stop_active_recording(ctx);
+                    } else {
+                        self.launch_capture(ctx, CaptureIntent::Record(RecordingFormat::Gif));
+                    }
+                }
+                AppCommand::StopRecording => {
+                    self.stop_active_recording(ctx);
                 }
                 AppCommand::ShowHub => {
                     self.hub_visible = true;
@@ -439,14 +465,14 @@ impl NullShotApp {
                                 Pos2::new(global_x, global_y),
                                 Vec2::new(logical_w, logical_h),
                             );
-                            // Place HUD cleanly above the recording box, or below if near top/notch, or bottom-center if full-screen
-                            let hud_x = global_x.clamp(dx + 16.0, (dx + dw - 428.0).max(dx + 16.0));
-                            let hud_y = if logical_y >= 100.0 {
-                                global_y - 60.0
-                            } else if logical_y + logical_h + 64.0 <= dh {
-                                global_y + logical_h + 12.0
+                            // Place HUD cleanly above the recording box (always below notch y>=46), or below, or bottom-center
+                            let hud_x = global_x.clamp(dx + 16.0, (dx + dw - 372.0).max(dx + 16.0));
+                            let hud_y = if logical_y >= 106.0 {
+                                global_y - 54.0
+                            } else if logical_y + logical_h + 58.0 <= dh {
+                                global_y + logical_h + 10.0
                             } else {
-                                dy + dh - 76.0
+                                (dy + dh - 72.0).max(dy + 48.0)
                             };
                             self.recording_hud = Some(ActiveRecordingHud {
                                 viewport_id: egui::ViewportId::from_hash_of(format!(
@@ -461,6 +487,7 @@ impl NullShotApp {
                                 live_redaction_count: redaction_count,
                                 has_watermark: has_wm,
                                 enhanced_frames: 0,
+                                last_front_keepalive: Instant::now(),
                             });
                             self.platform.enhance_overlay_windows();
                             self.last_message = if has_wm {
@@ -749,6 +776,31 @@ impl eframe::App for NullShotApp {
                     ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                 }
                 ui.add_space(16.0);
+
+                // Active recording fail-safe banner in Hub window
+                if self.recording_hud.is_some() {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(235, 64, 52, 26))
+                        .corner_radius(CornerRadius::same(9))
+                        .stroke(Stroke::new(0.9, Color32::from_rgba_unmultiplied(235, 64, 52, 110)))
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("● 正在录屏中（按 ⌘⇧R 或点右侧按钮随时停止并保存）")
+                                        .size(12.0)
+                                        .strong()
+                                        .color(Color32::from_rgb(235, 64, 52)),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.button("停止录屏").clicked() {
+                                        self.stop_active_recording(&ctx);
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(10.0);
+                }
 
                 // Permission inline notice ONLY when missing (zero clutter when granted!)
                 if !self.platform.check_screen_permission() {

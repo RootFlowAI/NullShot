@@ -986,15 +986,19 @@ NsRecordingStatus ns_mp4_recording_status(void) {
 void ns_enhance_overlay_windows(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         BOOL hasCaptureOverlay = NO;
+        NSWindow *hudWin = nil;
+        NSWindow *frameWin = nil;
         for (NSWindow *win in [NSApp windows]) {
             if ((win.styleMask & NSWindowStyleMaskTitled) == 0) {
-                win.styleMask &= ~NSWindowStyleMaskResizable;
                 win.opaque = NO;
                 win.backgroundColor = [NSColor clearColor];
                 win.hasShadow = NO;
+                win.hidesOnDeactivate = NO;
+                win.canHide = NO;
                 win.collectionBehavior |=
                     NSWindowCollectionBehaviorCanJoinAllSpaces |
-                    NSWindowCollectionBehaviorFullScreenAuxiliary;
+                    NSWindowCollectionBehaviorFullScreenAuxiliary |
+                    NSWindowCollectionBehaviorStationary;
                 if ([win.title isEqualToString:@"NullShot Capture"]) {
                     hasCaptureOverlay = YES;
                     win.ignoresMouseEvents = NO;
@@ -1007,16 +1011,27 @@ void ns_enhance_overlay_windows(void) {
                 } else if ([win.title isEqualToString:@"NullShot Record Frame"]) {
                     // Click-through red recording border: 100% visible to user, 100% invisible to ScreenCaptureKit!
                     win.ignoresMouseEvents = YES;
-                    win.level = NSScreenSaverWindowLevel;
-                } else if ([win.title isEqualToString:@"NullShot 录屏中"]) {
+                    win.level = NSScreenSaverWindowLevel + 1;
+                    frameWin = win;
+                } else if ([win.title isEqualToString:@"NullShot 录屏中"] ||
+                           [win.title isEqualToString:@"NullShot 滚动截图"]) {
+                    // Strictly ABOVE both fullscreen apps AND the red recording frame, never hides on deactivate!
                     win.ignoresMouseEvents = NO;
-                    win.level = NSScreenSaverWindowLevel;
+                    win.level = NSScreenSaverWindowLevel + 2;
+                    hudWin = win;
                 } else {
                     win.ignoresMouseEvents = NO;
                 }
             } else if ((win.styleMask & NSWindowStyleMaskTitled) != 0) {
                 win.opaque = YES;
             }
+        }
+        // Order recording frame first, then HUD strictly on top without stealing focus from target app!
+        if (frameWin && frameWin.isVisible) {
+            [frameWin orderFrontRegardless];
+        }
+        if (hudWin && hudWin.isVisible) {
+            [hudWin orderFrontRegardless];
         }
         if (hasCaptureOverlay) {
             [NSApp activateIgnoringOtherApps:YES];

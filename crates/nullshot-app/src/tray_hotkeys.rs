@@ -16,6 +16,7 @@ pub enum AppCommand {
     StartScrollCapture,
     StartRecordMp4,
     StartRecordGif,
+    StopRecording,
     ShowHub,
     Quit,
 }
@@ -120,8 +121,9 @@ impl TrayAndHotkeys {
         let menu = Menu::new();
         let m_capture = MenuItem::new("区域 / 窗口截图 (⌘⇧A)", true, None);
         let m_scroll = MenuItem::new("滚动长截图 (⌘⇧S)", true, None);
-        let m_rec_mp4 = MenuItem::new("区域录屏 MP4 (⌘⇧R)", true, None);
+        let m_rec_mp4 = MenuItem::new("开始 / 停止录屏 MP4 (⌘⇧R)", true, None);
         let m_rec_gif = MenuItem::new("区域录屏 GIF", true, None);
+        let m_stop_rec = MenuItem::new("⏹ 停止当前录屏并保存", true, None);
         let m_ocr = MenuItem::new("极速 OCR 文本提取 (⌘⇧O)", true, None);
         let m_hub = MenuItem::new("打开 NullShot 控制台", true, None);
         let m_quit = MenuItem::new("退出 NullShot", true, None);
@@ -130,6 +132,7 @@ impl TrayAndHotkeys {
         let id_m_scroll: MenuId = m_scroll.id().clone();
         let id_m_rec_mp4: MenuId = m_rec_mp4.id().clone();
         let id_m_rec_gif: MenuId = m_rec_gif.id().clone();
+        let id_m_stop_rec: MenuId = m_stop_rec.id().clone();
         let id_m_ocr: MenuId = m_ocr.id().clone();
         let id_m_hub: MenuId = m_hub.id().clone();
         let id_m_quit: MenuId = m_quit.id().clone();
@@ -138,6 +141,7 @@ impl TrayAndHotkeys {
         let _ = menu.append(&m_scroll);
         let _ = menu.append(&m_rec_mp4);
         let _ = menu.append(&m_rec_gif);
+        let _ = menu.append(&m_stop_rec);
         let _ = menu.append(&m_ocr);
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&m_hub);
@@ -154,6 +158,8 @@ impl TrayAndHotkeys {
                 Some(AppCommand::StartRecordMp4)
             } else if ev.id == id_m_rec_gif {
                 Some(AppCommand::StartRecordGif)
+            } else if ev.id == id_m_stop_rec {
+                Some(AppCommand::StopRecording)
             } else if ev.id == id_m_ocr {
                 Some(AppCommand::StartQuickOcr)
             } else if ev.id == id_m_hub {

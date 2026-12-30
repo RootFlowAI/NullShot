@@ -6,7 +6,7 @@ use egui::{
 };
 use platform_api::{PlatformBackend, RecordingFormat};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub struct ActiveRecordingHud {
     pub viewport_id: ViewportId,
@@ -18,6 +18,7 @@ pub struct ActiveRecordingHud {
     pub live_redaction_count: usize,
     pub has_watermark: bool,
     pub enhanced_frames: u8,
+    pub last_front_keepalive: Instant,
 }
 
 pub enum RecordHudAction {
@@ -131,6 +132,9 @@ pub fn show_recording_hud(
     ctx.show_viewport_immediate(hud.viewport_id, builder, |ui, _class| {
         ui.ctx().request_repaint_after(Duration::from_millis(200));
         let rect = ui.max_rect();
+        if (rect.width() - hud_size.x).abs() > 2.0 || (rect.height() - hud_size.y).abs() > 2.0 {
+            ui.ctx().send_viewport_cmd(ViewportCommand::InnerSize(hud_size));
+        }
         if ui
             .interact(rect, ui.scope_id().with("rec_hud_drag"), Sense::drag())
             .drag_started()
@@ -230,10 +234,12 @@ pub fn show_recording_hud(
         );
     });
 
-    // Enhance BOTH macOS NSWindows right after they are created (click-through frame + above menu bar)
-    if hud.enhanced_frames < 2 {
+    // Keep BOTH recording frame & interactive HUD pinned strictly on top (even over fullscreen apps!)
+    // without stealing keyboard/mouse focus from the app being recorded.
+    if hud.enhanced_frames < 3 || hud.last_front_keepalive.elapsed() >= Duration::from_millis(400) {
         platform.enhance_overlay_windows();
-        hud.enhanced_frames += 1;
+        hud.enhanced_frames = hud.enhanced_frames.saturating_add(1);
+        hud.last_front_keepalive = Instant::now();
     }
 
     action

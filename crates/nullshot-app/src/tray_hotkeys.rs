@@ -453,38 +453,42 @@ pub struct TrayAndHotkeys {
     pub rx: mpsc::Receiver<AppCommand>,
 }
 
-/// Procedurally renders a crisp 32x32 monochrome "∅" viewfinder tray icon (zero external assets).
+/// Renders a crisp Retina 36x36 monochrome template menu-bar icon matching Plan B:
+/// 4 rounded crop corner brackets + minimalist window card dissolving into mosaic pixel cubes.
 fn build_tray_icon_rgba() -> Option<Icon> {
-    let size = 32usize;
-    let mut rgba = vec![0u8; size * size * 4];
-    let cx = 15.5f32;
-    let cy = 15.5f32;
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+        <!-- 4 sleek rounded crop corner brackets -->
+        <path d="M3 8.2V5.4C3 4.07 4.07 3 5.4 3H8.2" stroke="#000000" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M15.8 3H18.6C19.93 3 21 4.07 21 5.4V8.2" stroke="#000000" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M3 15.8V18.6C3 19.93 4.07 21 5.4 21H8.2" stroke="#000000" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M15.8 21H18.6C19.93 21 21 19.93 21 18.6V15.8" stroke="#000000" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+        <!-- Inner minimalist captured screen card (open at lower-right where pixels dissolve) -->
+        <path d="M11.6 16.4H8.1C7.38 16.4 6.8 15.82 6.8 15.1V8.1C6.8 7.38 7.38 6.8 8.1 6.8H15.1C15.82 6.8 16.4 7.38 16.4 8.1V11.6" stroke="#000000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+        <!-- 3 crisp Anti-AI mosaic pixel cubes dissolving from bottom-right -->
+        <rect x="12.6" y="12.6" width="2.5" height="2.5" rx="0.55" fill="#000000"/>
+        <rect x="15.8" y="12.6" width="2.3" height="2.3" rx="0.5" fill="#000000"/>
+        <rect x="12.6" y="15.8" width="2.3" height="2.3" rx="0.5" fill="#000000"/>
+    </svg>"##;
 
-    for y in 0..size {
-        for x in 0..size {
-            let fx = x as f32;
-            let fy = y as f32;
-            let d = (fx - cx).hypot(fy - cy);
-            // Circle ring + diagonal slash (∅ NullShot emblem)
-            let on_ring = (d - 9.0).abs() <= 1.65;
-            let diag_dist = ((fx - cx) + (fy - cy)).abs() / std::f32::consts::SQRT_2;
-            let on_slash = diag_dist <= 1.45 && d <= 12.2;
-            // Subtle viewfinder corner ticks
-            let near_edge = (x >= 2 && x <= 7 || x >= 24 && x <= 29)
-                && (y == 2 || y == 3 || y == 28 || y == 29)
-                || (y >= 2 && y <= 7 || y >= 24 && y <= 29)
-                    && (x == 2 || x == 3 || x == 28 || x == 29);
-
-            if on_ring || on_slash || near_edge {
-                let idx = (y * size + x) * 4;
-                rgba[idx] = 24;
-                rgba[idx + 1] = 24;
-                rgba[idx + 2] = 28;
-                rgba[idx + 3] = 255;
-            }
-        }
+    let size = 36u32;
+    let opts = resvg::usvg::Options::default();
+    let resolvers = resvg::usvg::Resolvers::default();
+    let tree = resvg::usvg::Tree::from_str(svg, &opts, &resolvers).ok()?;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(size, size)?;
+    let scale = size as f32 / tree.size().width().max(1.0);
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    // Pure black with anti-aliased alpha for macOS NSImage template tinting
+    let mut rgba = pixmap.take();
+    for px in rgba.chunks_exact_mut(4) {
+        px[0] = 0;
+        px[1] = 0;
+        px[2] = 0;
     }
-    Icon::from_rgba(rgba, size as u32, size as u32).ok()
+    Icon::from_rgba(rgba, size, size).ok()
 }
 
 impl TrayAndHotkeys {

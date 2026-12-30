@@ -2032,7 +2032,7 @@ pub fn show_capture_overlay(
                 Color32::from_rgb(236, 240, 248),
             );
             let extra_w = if is_busy { 22.0 } else { 0.0 };
-            let banner_y = if state.session.is_none() { 68.0 } else { 34.0 };
+            let banner_y = if state.session.is_none() { 94.0 } else { 54.0 };
             let banner = Rect::from_center_size(
                 Pos2::new(viewport_rect.center().x, banner_y),
                 galley.size() + Vec2::new(28.0 + extra_w, 14.0),

@@ -73,14 +73,24 @@ impl NullShotApp {
             reopen_ctx.request_repaint();
         }));
 
-        // Silent background pre-warm of Apple Vision Neural Engine (both Accurate CJK+EN and Fast EN)
-        // Eliminates the multi-second CoreML/ANE cold-start on the user's first OCR or Auto-Redact!
+        // Silent background pre-warm of Apple Vision Neural Engine (both Stage-1 detector AND Stage-2
+        // CJK+EN Accurate recognizer + Fast EN recognizer). Must contain real rendered text, otherwise
+        // Stage 1 exits early on blank images and never compiles the Stage 2 ANE recognizer!
         let warm_platform = platform.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(1200));
-            let dummy = RgbaImage::from_solid(128, 40, [255, 255, 255, 255]);
-            let _ = warm_platform.recognize_text(&dummy);
-            let _ = warm_platform.recognize_text_fast(&dummy);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let base = RgbaImage::from_solid(180, 48, [252, 252, 254, 255]);
+            let mut prep = core_engine::CaptureSession::new(base);
+            prep.push_annotation(core_engine::Annotation::Text {
+                x: 10.0,
+                y: 8.0,
+                content: "NullShot 123".into(),
+                color: [18, 22, 30, 255],
+                font_size: 24.0,
+            });
+            let warm_img = prep.render_flattened(false);
+            let _ = warm_platform.recognize_text(&warm_img);
+            let _ = warm_platform.recognize_text_fast(&warm_img);
         });
 
         Self {

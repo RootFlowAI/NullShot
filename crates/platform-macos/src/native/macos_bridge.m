@@ -987,7 +987,8 @@ void ns_enhance_overlay_windows(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         BOOL hasCaptureOverlay = NO;
         for (NSWindow *win in [NSApp windows]) {
-            if (win.styleMask == NSWindowStyleMaskBorderless) {
+            if ((win.styleMask & NSWindowStyleMaskTitled) == 0) {
+                win.styleMask &= ~NSWindowStyleMaskResizable;
                 win.opaque = NO;
                 win.backgroundColor = [NSColor clearColor];
                 win.hasShadow = NO;

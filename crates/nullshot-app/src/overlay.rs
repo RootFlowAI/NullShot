@@ -860,6 +860,7 @@ pub fn show_capture_overlay(
     let builder = ViewportBuilder::default()
         .with_title("NullShot Capture")
         .with_decorations(false)
+        .with_resizable(false)
         .with_always_on_top()
         .with_transparent(true)
         .with_position(Pos2::new(state.display.logical_x, state.display.logical_y))

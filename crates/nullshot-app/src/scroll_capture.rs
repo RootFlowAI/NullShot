@@ -173,13 +173,17 @@ pub fn show_scroll_hud(ctx: &egui::Context, session: &ActiveScrollSession) -> Sc
     let stats = session.stats.lock().unwrap().clone();
     let mut auto_on = session.auto_scroll_flag.load(Ordering::Relaxed);
 
+    let hud_size = Vec2::new(490.0, 52.0);
     let builder = ViewportBuilder::default()
         .with_title("NullShot 滚动截图")
         .with_decorations(false)
+        .with_resizable(false)
         .with_always_on_top()
         .with_transparent(true)
         .with_position(session.hud_pos)
-        .with_inner_size(Vec2::new(490.0, 56.0));
+        .with_inner_size(hud_size)
+        .with_min_inner_size(hud_size)
+        .with_max_inner_size(hud_size);
 
     ctx.show_viewport_immediate(session.viewport_id, builder, |ui, _class| {
         ui.ctx().request_repaint_after(Duration::from_millis(120));

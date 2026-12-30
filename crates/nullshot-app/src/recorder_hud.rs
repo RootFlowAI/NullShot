@@ -48,11 +48,14 @@ pub fn show_recording_hud(
     let frame_builder = ViewportBuilder::default()
         .with_title("NullShot Record Frame")
         .with_decorations(false)
+        .with_resizable(false)
         .with_always_on_top()
         .with_transparent(true)
         .with_mouse_passthrough(true)
         .with_position(frame_pos)
-        .with_inner_size(frame_size);
+        .with_inner_size(frame_size)
+        .with_min_inner_size(frame_size)
+        .with_max_inner_size(frame_size);
 
     ctx.show_viewport_immediate(hud.frame_viewport_id, frame_builder, |ui, _class| {
         if hud.enhanced_frames < 2 {
@@ -112,14 +115,18 @@ pub fn show_recording_hud(
         ui.ctx().request_repaint_after(Duration::from_millis(120));
     });
 
-    // 2. Floating Interactive Recording Control HUD
+    // 2. Floating Interactive Recording Control HUD (strictly fixed-size, non-resizable pill)
+    let hud_size = Vec2::new(356.0, 44.0);
     let builder = ViewportBuilder::default()
         .with_title("NullShot 录屏中")
         .with_decorations(false)
+        .with_resizable(false)
         .with_always_on_top()
         .with_transparent(true)
         .with_position(hud.hud_pos)
-        .with_inner_size(Vec2::new(412.0, 48.0));
+        .with_inner_size(hud_size)
+        .with_min_inner_size(hud_size)
+        .with_max_inner_size(hud_size);
 
     ctx.show_viewport_immediate(hud.viewport_id, builder, |ui, _class| {
         ui.ctx().request_repaint_after(Duration::from_millis(200));

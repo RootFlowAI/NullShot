@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use tracing::warn;
 use tray_icon::{
     Icon, TrayIcon, TrayIconBuilder,
-    menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem},
+    menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu, accelerator::Accelerator},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,6 +177,25 @@ impl HotkeySpec {
         }
         let mods_opt = if mods.is_empty() { None } else { Some(mods) };
         Some(HotKey::new(mods_opt, code))
+    }
+
+    /// Converts into a native OS menu Accelerator (renders right-aligned muted shortcuts on macOS).
+    pub fn to_menu_accelerator(&self) -> Option<Accelerator> {
+        let code = name_to_code(&self.key)?;
+        let mut mods = Modifiers::empty();
+        if self.cmd {
+            mods |= Modifiers::META;
+        }
+        if self.ctrl {
+            mods |= Modifiers::CONTROL;
+        }
+        if self.alt {
+            mods |= Modifiers::ALT;
+        }
+        if self.shift {
+            mods |= Modifiers::SHIFT;
+        }
+        Some(Accelerator::new(mods, code))
     }
 }
 
@@ -432,15 +451,9 @@ fn name_to_code(name: &str) -> Option<Code> {
     })
 }
 
-fn format_menu_label(base: &str, spec: Option<&HotkeySpec>) -> String {
-    match spec {
-        Some(s) => format!("{base} ({})", s.display_label()),
-        None => base.to_string(),
-    }
-}
-
 pub struct TrayAndHotkeys {
     _tray: Option<TrayIcon>,
+    menu: Menu,
     hotkey_manager: Option<GlobalHotKeyManager>,
     registered: Vec<HotKey>,
     id_map: Arc<Mutex<HashMap<u32, AppCommand>>>,
@@ -449,6 +462,11 @@ pub struct TrayAndHotkeys {
     m_rec_mp4: MenuItem,
     m_ocr: MenuItem,
     m_pin_clip: MenuItem,
+    m_stop_rec: MenuItem,
+    m_pause_rec: MenuItem,
+    m_rec_sep: PredefinedMenuItem,
+    recording_rows_shown: bool,
+    last_paused_label: bool,
     pub tx: mpsc::Sender<AppCommand>,
     pub rx: mpsc::Receiver<AppCommand>,
 }
@@ -523,40 +541,59 @@ impl TrayAndHotkeys {
             }
         };
 
-        // 2. System menu bar tray icon
+        // 2. Native Apple-HIG menu bar menu (zero emojis, native right-aligned accelerators, clean Submenu)
         let menu = Menu::new();
         let m_capture = MenuItem::new(
-            format_menu_label("区域 / 窗口截图", hotkeys.capture.as_ref()),
+            "截取区域",
             true,
-            None,
+            hotkeys.capture.as_ref().and_then(HotkeySpec::to_menu_accelerator),
         );
-        let m_delay3 = MenuItem::new("延时 3 秒截图", true, None);
-        let m_delay5 = MenuItem::new("延时 5 秒截图", true, None);
         let m_scroll = MenuItem::new(
-            format_menu_label("滚动长截图", hotkeys.scroll.as_ref()),
+            "滚动长图",
             true,
-            None,
+            hotkeys.scroll.as_ref().and_then(HotkeySpec::to_menu_accelerator),
         );
-        let m_rec_mp4 = MenuItem::new(
-            format_menu_label("开始 / 停止录屏 MP4", hotkeys.record.as_ref()),
-            true,
-            None,
-        );
-        let m_rec_gif = MenuItem::new("区域录屏 GIF", true, None);
-        let m_pause_rec = MenuItem::new("⏸ 暂停 / 继续录屏", true, None);
-        let m_stop_rec = MenuItem::new("⏹ 停止当前录屏并保存", true, None);
         let m_ocr = MenuItem::new(
-            format_menu_label("极速 OCR 文本提取", hotkeys.ocr.as_ref()),
+            "提取文字",
             true,
-            None,
+            hotkeys.ocr.as_ref().and_then(HotkeySpec::to_menu_accelerator),
         );
+        let m_delay3 = MenuItem::new("3 秒后截图", true, None);
+        let m_delay5 = MenuItem::new("5 秒后截图", true, None);
+        let sub_delay = Submenu::with_items("延时截图", true, &[&m_delay3, &m_delay5]).ok();
+
+        let m_rec_mp4 = MenuItem::new(
+            "录制视频",
+            true,
+            hotkeys.record.as_ref().and_then(HotkeySpec::to_menu_accelerator),
+        );
+        let m_rec_gif = MenuItem::new("录制 GIF", true, None);
+        // Active recording controls (inserted cleanly at top ONLY while recording!)
+        let m_stop_rec = MenuItem::new("停止录制并保存", true, None);
+        let m_pause_rec = MenuItem::new("暂停录制", true, None);
+        let m_rec_sep = PredefinedMenuItem::separator();
+
         let m_pin_clip = MenuItem::new(
-            format_menu_label("📌 剪贴板一键贴图", hotkeys.pin_clipboard.as_ref()),
+            "剪贴板贴图",
             true,
-            None,
+            hotkeys
+                .pin_clipboard
+                .as_ref()
+                .and_then(HotkeySpec::to_menu_accelerator),
         );
-        let m_hub = MenuItem::new("打开 NullShot 控制台", true, None);
-        let m_quit = MenuItem::new("退出 NullShot", true, None);
+
+        let prefs_accel = if cfg!(target_os = "macos") {
+            Some(Accelerator::new(Modifiers::META, Code::Comma))
+        } else {
+            None
+        };
+        let quit_accel = if cfg!(target_os = "macos") {
+            Some(Accelerator::new(Modifiers::META, Code::KeyQ))
+        } else {
+            None
+        };
+        let m_hub = MenuItem::new("偏好设置…", true, prefs_accel);
+        let m_quit = MenuItem::new("退出 NullShot", true, quit_accel);
 
         let id_m_capture: MenuId = m_capture.id().clone();
         let id_m_delay3: MenuId = m_delay3.id().clone();
@@ -572,16 +609,15 @@ impl TrayAndHotkeys {
         let id_m_quit: MenuId = m_quit.id().clone();
 
         let _ = menu.append(&m_capture);
-        let _ = menu.append(&m_delay3);
-        let _ = menu.append(&m_delay5);
         let _ = menu.append(&m_scroll);
+        let _ = menu.append(&m_ocr);
+        if let Some(ref sub) = sub_delay {
+            let _ = menu.append(sub);
+        }
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&m_rec_mp4);
         let _ = menu.append(&m_rec_gif);
-        let _ = menu.append(&m_pause_rec);
-        let _ = menu.append(&m_stop_rec);
         let _ = menu.append(&PredefinedMenuItem::separator());
-        let _ = menu.append(&m_ocr);
         let _ = menu.append(&m_pin_clip);
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&m_hub);
@@ -625,7 +661,7 @@ impl TrayAndHotkeys {
 
         let tray = build_tray_icon_rgba().and_then(|icon| {
             TrayIconBuilder::new()
-                .with_menu(Box::new(menu))
+                .with_menu(Box::new(menu.clone()))
                 .with_tooltip("NullShot — Instant Capture. Zero Trace.")
                 .with_icon_templated(icon)
                 .build()
@@ -634,6 +670,7 @@ impl TrayAndHotkeys {
 
         let mut this = Self {
             _tray: tray,
+            menu,
             hotkey_manager,
             registered: Vec::new(),
             id_map,
@@ -642,11 +679,38 @@ impl TrayAndHotkeys {
             m_rec_mp4,
             m_ocr,
             m_pin_clip,
+            m_stop_rec,
+            m_pause_rec,
+            m_rec_sep,
+            recording_rows_shown: false,
+            last_paused_label: false,
             tx,
             rx,
         };
         let _ = this.apply_hotkeys(hotkeys);
         this
+    }
+
+    /// Dynamically reveals/hides live recording controls at the top of the menu bar menu so
+    /// the idle menu stays ultra-minimal with zero dead rows.
+    pub fn set_recording_state(&mut self, is_recording: bool, is_paused: bool) {
+        if is_recording && !self.recording_rows_shown {
+            let _ = self.menu.insert(&self.m_stop_rec, 0);
+            let _ = self.menu.insert(&self.m_pause_rec, 1);
+            let _ = self.menu.insert(&self.m_rec_sep, 2);
+            self.recording_rows_shown = true;
+            self.last_paused_label = !is_paused;
+        } else if !is_recording && self.recording_rows_shown {
+            let _ = self.menu.remove(&self.m_stop_rec);
+            let _ = self.menu.remove(&self.m_pause_rec);
+            let _ = self.menu.remove(&self.m_rec_sep);
+            self.recording_rows_shown = false;
+        }
+        if is_recording && self.last_paused_label != is_paused {
+            self.m_pause_rec
+                .set_text(if is_paused { "继续录制" } else { "暂停录制" });
+            self.last_paused_label = is_paused;
+        }
     }
 
     /// Temporarily unregisters all global hotkeys while the user is recording a new shortcut.
@@ -666,18 +730,23 @@ impl TrayAndHotkeys {
         self.suspend_hotkeys();
         let mut errors = Vec::new();
 
-        self.m_capture
-            .set_text(format_menu_label("区域 / 窗口截图", cfg.capture.as_ref()));
-        self.m_scroll
-            .set_text(format_menu_label("滚动长截图", cfg.scroll.as_ref()));
-        self.m_rec_mp4
-            .set_text(format_menu_label("开始 / 停止录屏 MP4", cfg.record.as_ref()));
-        self.m_ocr
-            .set_text(format_menu_label("极速 OCR 文本提取", cfg.ocr.as_ref()));
-        self.m_pin_clip.set_text(format_menu_label(
-            "📌 剪贴板一键贴图",
-            cfg.pin_clipboard.as_ref(),
-        ));
+        let _ = self
+            .m_capture
+            .set_accelerator(cfg.capture.as_ref().and_then(HotkeySpec::to_menu_accelerator));
+        let _ = self
+            .m_scroll
+            .set_accelerator(cfg.scroll.as_ref().and_then(HotkeySpec::to_menu_accelerator));
+        let _ = self
+            .m_rec_mp4
+            .set_accelerator(cfg.record.as_ref().and_then(HotkeySpec::to_menu_accelerator));
+        let _ = self
+            .m_ocr
+            .set_accelerator(cfg.ocr.as_ref().and_then(HotkeySpec::to_menu_accelerator));
+        let _ = self.m_pin_clip.set_accelerator(
+            cfg.pin_clipboard
+                .as_ref()
+                .and_then(HotkeySpec::to_menu_accelerator),
+        );
 
         let Some(ref mgr) = self.hotkey_manager else {
             return errors;

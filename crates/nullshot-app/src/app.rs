@@ -628,6 +628,7 @@ impl NullShotApp {
                 if !native_mode {
                     self.platform.enhance_overlay_windows();
                 }
+                self.tray_hotkeys.set_recording_state(true, false);
                 self.last_message = if has_wm {
                     format!("正在录制 {:?}（已实时叠加防泄密水印）...", format)
                 } else {
@@ -796,6 +797,7 @@ impl NullShotApp {
 
     fn stop_active_recording(&mut self, ctx: &egui::Context) {
         if let Some(hud) = self.recording_hud.take() {
+            self.tray_hotkeys.set_recording_state(false, false);
             let st_before = self.platform.recording_status();
             if hud.native_mode {
                 self.platform.hide_native_recording_hud();
@@ -841,6 +843,8 @@ impl NullShotApp {
                 let _ = self.platform.pause_recording();
             }
             let updated = self.platform.recording_status();
+            self.tray_hotkeys
+                .set_recording_state(updated.is_recording, updated.is_paused);
             self.platform.update_native_recording_hud(
                 updated.elapsed_ms,
                 updated.frames_written,

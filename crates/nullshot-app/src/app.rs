@@ -1192,6 +1192,7 @@ impl NullShotApp {
     }
 
     fn ensure_redaction_preview(&mut self, ctx: &egui::Context) {
+        let ppp = ctx.pixels_per_point().clamp(1.0, 3.0);
         let key = (self.default_redact.mode, self.default_redact.block_size);
         if self.preview_cache_key == Some(key) && self.preview_tex.is_some() {
             return;
@@ -1200,12 +1201,18 @@ impl NullShotApp {
             Appearance::Light => [246, 247, 250, 255],
             Appearance::Dark => [40, 42, 48, 255],
         };
-        let base = RgbaImage::from_solid(180, 28, bg);
+        let bw = (180.0 * ppp).round() as u32;
+        let bh = (28.0 * ppp).round() as u32;
+        let pad_x = (6.0 * ppp).round() as i32;
+        let pad_y = (4.0 * ppp).round() as i32;
+        let rw = (168.0 * ppp).round() as u32;
+        let rh = (20.0 * ppp).round() as u32;
+        let base = RgbaImage::from_solid(bw, bh, bg).with_scale(ppp);
         let region = RedactionRegion::with_nonce(
-            PhysicalRect::new(6, 4, 168, 20),
+            PhysicalRect::new(pad_x, pad_y, rw, rh),
             RedactionOptions {
                 mode: self.default_redact.mode,
-                block_size: (self.default_redact.block_size / 2).max(5),
+                block_size: ((self.default_redact.block_size as f32 * 0.5 * ppp).round() as u32).max(6),
                 fill_color: [28, 30, 36, 255],
                 safe_padding_px: 0,
                 max_length_jitter_px: 0,
@@ -1857,12 +1864,9 @@ impl NullShotApp {
                         .color(p.text_secondary),
                 );
                 if let Some(tex) = &self.preview_tex {
-                    let (r, _) = ui.allocate_exact_size(Vec2::new(168.0, 20.0), Sense::hover());
-                    ui.painter().image(
-                        tex.id(),
-                        r,
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
+                    ui.add(
+                        egui::Image::new((tex.id(), Vec2::new(168.0, 20.0)))
+                            .corner_radius(CornerRadius::same(4)),
                     );
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1926,23 +1930,26 @@ impl NullShotApp {
         });
     }
 
-    fn ensure_watermark_preview(&mut self, ctx: &egui::Context) {
+    fn ensure_watermark_preview(&mut self, ctx: &egui::Context, logical_w: f32) {
+        let ppp = ctx.pixels_per_point().clamp(1.0, 3.0);
+        let logical_w = logical_w.round().clamp(260.0, 640.0);
+        let logical_h = 138.0f32;
         let mut h = DefaultHasher::new();
         if let Ok(js) = serde_json::to_string(&self.watermark) {
             js.hash(&mut h);
         }
         (self.appearance == Appearance::Dark).hash(&mut h);
+        (logical_w as u32).hash(&mut h);
+        ((ppp * 100.0).round() as u32).hash(&mut h);
         let key = h.finish();
         if self.wm_preview_hash == key && self.wm_preview_tex.is_some() {
             return;
         }
 
-        // Render a crisp miniature dual-tone sample canvas (left light document, right dark code)
-        // so Adaptive Contrast, Anti-AI Jitter, Corner+Logo, and Footer EXIF bar are immediately visible!
-        let w = 440u32;
-        let h_px = 136u32;
-        let mut sample = RgbaImage::from_solid(w, h_px, [247, 249, 252, 255]);
-        sample.scale_factor = 100;
+        // Render at exact native Retina HiDPI physical resolution (1:1 pixel parity, ZERO blurry upscaling!)
+        let w = (logical_w * ppp).round() as u32;
+        let h_px = (logical_h * ppp).round() as u32;
+        let mut sample = RgbaImage::from_solid(w, h_px, [247, 249, 252, 255]).with_scale(ppp);
         for y in 0..h_px {
             for x in (w / 2)..w {
                 sample.set_pixel(x, y, [26, 30, 40, 255]);
@@ -1950,18 +1957,18 @@ impl NullShotApp {
         }
         let mut prep = core_engine::CaptureSession::new(sample);
         prep.push_annotation(core_engine::Annotation::Text {
-            x: 16.0,
-            y: 22.0,
+            x: 16.0 * ppp,
+            y: 22.0 * ppp,
             content: "Confidential Spec\n合同编号 #2026-NS".into(),
             color: [42, 48, 62, 255],
-            font_size: 16.0,
+            font_size: 15.0 * ppp,
         });
         prep.push_annotation(core_engine::Annotation::Text {
-            x: (w / 2 + 16) as f32,
-            y: 22.0,
+            x: (w / 2) as f32 + 16.0 * ppp,
+            y: 22.0 * ppp,
             content: "fn redact_zero_info()\n// Rust + Metal GPU".into(),
             color: [216, 224, 240, 255],
-            font_size: 15.0,
+            font_size: 14.5 * ppp,
         });
         let base = prep.render_flattened(false);
 
@@ -1971,7 +1978,7 @@ impl NullShotApp {
             preview_cfg.visible_enabled = true;
         }
         preview_cfg.font_size = (preview_cfg.font_size * 0.72).clamp(11.0, 22.0);
-        let mut wm_ctx = WatermarkContext::new("Safari", base.width, base.height, 1.0);
+        let mut wm_ctx = WatermarkContext::new("Safari", base.width, base.height, ppp);
         wm_ctx.trace_id = "A9F2C1".into();
         let rendered = apply_visible_watermark(&base, &preview_cfg, &wm_ctx, &[]);
 
@@ -2061,7 +2068,8 @@ impl NullShotApp {
     }
 
     fn render_watermark_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette) {
-        self.ensure_watermark_preview(ctx);
+        let preview_w = (ui.available_width() - 28.0).clamp(260.0, 640.0);
+        self.ensure_watermark_preview(ctx, preview_w);
         let mut changed = false;
 
         ui.label(
@@ -2086,19 +2094,16 @@ impl NullShotApp {
                 inset_group(ui, p, |ui| {
                     ui.add_space(8.0);
                     if let Some((tex, pw, ph)) = &self.wm_preview_tex {
-                        let avail_w = ui.available_width().min(440.0).max(200.0);
+                        let avail_w = ui.available_width().clamp(260.0, 640.0);
                         let aspect = (*ph as f32) / (*pw as f32).max(1.0);
-                        let disp_h = (avail_w * aspect).clamp(96.0, 168.0);
-                        let (r, _) = ui.allocate_exact_size(Vec2::new(avail_w, disp_h), Sense::hover());
-                        ui.painter().image(
-                            tex.id(),
-                            r,
-                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                            Color32::WHITE,
+                        let disp_h = (avail_w * aspect).clamp(96.0, 210.0);
+                        let resp = ui.add(
+                            egui::Image::new((tex.id(), Vec2::new(avail_w, disp_h)))
+                                .corner_radius(CornerRadius::same(7)),
                         );
                         ui.painter().rect_stroke(
-                            r,
-                            CornerRadius::same(6),
+                            resp.rect,
+                            CornerRadius::same(7),
                             Stroke::new(0.8, p.border),
                             egui::StrokeKind::Inside,
                         );

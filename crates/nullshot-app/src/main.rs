@@ -38,6 +38,7 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([640.0, 448.0])
             .with_min_inner_size([600.0, 420.0])
             .with_resizable(true)
+            .with_transparent(true)
             .with_fullsize_content_view(true)
             .with_title_shown(false)
             .with_titlebar_shown(false),

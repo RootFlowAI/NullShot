@@ -903,10 +903,15 @@ void ns_enhance_overlay_windows(void) {
         [NSApp activateIgnoringOtherApps:YES];
         for (NSWindow *win in [NSApp windows]) {
             if (win.styleMask == NSWindowStyleMaskBorderless) {
+                win.opaque = NO;
+                win.backgroundColor = [NSColor clearColor];
+                win.hasShadow = NO;
                 win.ignoresMouseEvents = NO;
                 win.collectionBehavior |=
                     NSWindowCollectionBehaviorCanJoinAllSpaces |
                     NSWindowCollectionBehaviorFullScreenAuxiliary;
+            } else if ((win.styleMask & NSWindowStyleMaskTitled) != 0) {
+                win.opaque = YES;
             }
         }
     });

@@ -56,9 +56,25 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
 </plist>
 PLIST
 
-echo "[NullShot] Signing bundle (ad-hoc or local identity if NULLSHOT_SIGN_ID is set)..."
-SIGN_ID="${NULLSHOT_SIGN_ID:--}"
-codesign --force --deep --sign "$SIGN_ID" "$APP_DIR"
+echo "[NullShot] Resolving persistent code signing identity..."
+if [[ -n "${NULLSHOT_SIGN_ID:-}" ]]; then
+    SIGN_ID="$NULLSHOT_SIGN_ID"
+else
+    # Auto-select a persistent Keychain identity so macOS TCC (Screen Recording / Accessibility)
+    # permissions survive across rebuilds instead of being invalidated by ad-hoc cdhash changes.
+    SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null \
+        | awk -F'"' '/Developer ID Application|Apple Development|NullShot Dev/ { print $2; exit }')"
+    if [[ -z "$SIGN_ID" ]]; then
+        echo "[NullShot] Warning: No persistent signing certificate found in Keychain; falling back to ad-hoc ('-')."
+        echo "           Rebuilds will require re-granting Screen Recording permission until a certificate is installed."
+        SIGN_ID="-"
+    fi
+fi
+
+echo "[NullShot] Signing bundle with: $SIGN_ID"
+codesign --force --deep --options runtime --sign "$SIGN_ID" "$APP_DIR" 2>/dev/null \
+    || codesign --force --deep --sign "$SIGN_ID" "$APP_DIR"
+codesign -dv -r - "$APP_DIR" 2>&1 | grep -E "Identifier=|Authority=|designated =>" || true
 
 echo "[NullShot] Done! Bundle size:"
 du -sh "$APP_DIR"

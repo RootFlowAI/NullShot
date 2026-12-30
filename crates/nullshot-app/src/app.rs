@@ -2039,16 +2039,15 @@ impl NullShotApp {
                 match &msg.result {
                     Ok(Some(res)) => {
                         self.last_message = format!(
-                            "暗水印验真成功：{}（置信度 {:.0}% · {} ms）",
+                            "暗水印验真成功：{}（置信度 {:.0}%）",
                             res.text,
-                            res.confidence * 100.0,
-                            msg.elapsed_ms
+                            res.confidence * 100.0
                         );
                     }
                     Ok(None) => {
                         self.last_message = format!(
-                            "未在 {} 中检测到匹配当前密钥的暗水印（{} ms）",
-                            msg.file_name, msg.elapsed_ms
+                            "未在 {} 中检测到匹配当前密钥的暗水印",
+                            msg.file_name
                         );
                     }
                     Err(e) => {
@@ -2152,7 +2151,7 @@ impl NullShotApp {
                     setting_row(
                         ui,
                         "所有截图静默嵌入暗水印",
-                        Some("肉眼 0 痕（PSNR > 42 dB），抗微信压缩与任意裁剪，随时可溯源"),
+                        Some("肉眼不可见，抗微信压缩与任意裁剪，随时可溯源"),
                         p,
                         |ui| {
                             if mac_toggle(ui, &mut self.watermark.blind_enabled, p).changed() {
@@ -2618,11 +2617,8 @@ impl NullShotApp {
                                                 );
                                                 ui.label(
                                                     egui::RichText::new(format!(
-                                                        "CRC-16 校验通过 · 置信度 {:.0}% · 裁剪偏移 ({}, {}) · {} ms",
-                                                        found.confidence * 100.0,
-                                                        found.detected_offset.0,
-                                                        found.detected_offset.1,
-                                                        self.forensic_last_ms
+                                                        "校验通过 · 置信度 {:.0}%",
+                                                        found.confidence * 100.0
                                                     ))
                                                     .size(10.5)
                                                     .color(p.text_secondary),
@@ -2639,10 +2635,9 @@ impl NullShotApp {
                             }
                             Ok(None) => {
                                 ui.label(
-                                    egui::RichText::new(format!(
-                                        "未检测到匹配当前密钥的暗水印（{} ms）— 请确认密钥是否一致",
-                                        self.forensic_last_ms
-                                    ))
+                                    egui::RichText::new(
+                                        "未检测到匹配当前密钥的暗水印，请确认密钥是否一致",
+                                    )
                                     .size(11.5)
                                     .color(p.amber),
                                 );

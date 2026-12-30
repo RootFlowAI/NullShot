@@ -763,16 +763,12 @@ impl CaptureOverlayState {
         });
     }
 
-    fn apply_sensitive_hits(&mut self, hits: Vec<SensitiveMatch>, elapsed_ms: u128) {
+    fn apply_sensitive_hits(&mut self, hits: Vec<SensitiveMatch>, _elapsed_ms: u128) {
         let Some(session) = &mut self.session else {
             return;
         };
         if hits.is_empty() {
-            self.toast = Some(if elapsed_ms > 0 {
-                format!("未检测到敏感信息（{} ms）", elapsed_ms)
-            } else {
-                "未检测到敏感信息 (API Key / 手机号 / 邮箱 / IP)".into()
-            });
+            self.toast = Some("未检测到敏感信息".into());
             return;
         }
         let count = hits.len();
@@ -796,11 +792,7 @@ impl CaptureOverlayState {
             .map(|(k, v)| format!("{v} {k}"))
             .collect::<Vec<_>>()
             .join(" · ");
-        self.toast = Some(if elapsed_ms > 0 {
-            format!("已销毁 {count} 处敏感信息（{breakdown} · {elapsed_ms} ms，⌘Z 可撤销）")
-        } else {
-            format!("已销毁 {count} 处敏感信息（{breakdown}，⌘Z 可撤销）")
-        });
+        self.toast = Some(format!("已销毁 {count} 处敏感信息（{breakdown}，⌘Z 可撤销）"));
     }
 
     fn poll_async_ocr(
@@ -830,7 +822,7 @@ impl CaptureOverlayState {
             Ok(AsyncOcrResult::FullOcr {
                 capture_gen,
                 blocks,
-                elapsed_ms,
+                elapsed_ms: _,
                 speculative,
                 auto_copy,
             }) => {
@@ -853,13 +845,11 @@ impl CaptureOverlayState {
                     self.show_ocr_panel = true;
                     if do_copy && !self.ocr_text_joined.is_empty() {
                         let _ = platform.copy_text_to_clipboard(&self.ocr_text_joined);
-                        self.toast = Some(format!(
-                            "OCR 已提取 {count} 行并复制到剪贴板（{elapsed_ms} ms）"
-                        ));
+                        self.toast = Some(format!("OCR 已提取 {count} 行并复制到剪贴板"));
                     } else if self.ocr_text_joined.is_empty() {
-                        self.toast = Some(format!("选区内未识别到文字（{elapsed_ms} ms）"));
+                        self.toast = Some("选区内未识别到文字".into());
                     } else {
-                        self.toast = Some(format!("OCR 已提取 {count} 行文字（{elapsed_ms} ms）"));
+                        self.toast = Some(format!("OCR 已提取 {count} 行文字"));
                     }
                 }
             }

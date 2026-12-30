@@ -330,7 +330,7 @@ static CGImageRef create_cgimage_from_rgba(const uint8_t *rgba, uint32_t width, 
     return img;
 }
 
-char *ns_recognize_text_json(const uint8_t *rgba, uint32_t width, uint32_t height) {
+static char *recognize_text_impl(const uint8_t *rgba, uint32_t width, uint32_t height, bool fast_mode) {
     @autoreleasepool {
         if (!rgba || width == 0 || height == 0) return strdup("[]");
         CGImageRef cgImg = create_cgimage_from_rgba(rgba, width, height);
@@ -363,9 +363,15 @@ char *ns_recognize_text_json(const uint8_t *rgba, uint32_t width, uint32_t heigh
             }
         }];
 
-        req.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
-        req.usesLanguageCorrection = YES;
-        req.recognitionLanguages = @[@"zh-Hans", @"zh-Hant", @"en-US"];
+        if (fast_mode) {
+            req.recognitionLevel = VNRequestTextRecognitionLevelFast;
+            req.usesLanguageCorrection = NO;
+            req.recognitionLanguages = @[@"en-US"];
+        } else {
+            req.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+            req.usesLanguageCorrection = YES;
+            req.recognitionLanguages = @[@"zh-Hans", @"zh-Hant", @"en-US"];
+        }
 
         VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:cgImg options:@{}];
         NSError *err = nil;
@@ -374,6 +380,14 @@ char *ns_recognize_text_json(const uint8_t *rgba, uint32_t width, uint32_t heigh
 
         return ns_json_from_object(results);
     }
+}
+
+char *ns_recognize_text_json(const uint8_t *rgba, uint32_t width, uint32_t height) {
+    return recognize_text_impl(rgba, width, height, false);
+}
+
+char *ns_recognize_text_fast_json(const uint8_t *rgba, uint32_t width, uint32_t height) {
+    return recognize_text_impl(rgba, width, height, true);
 }
 
 char *ns_detect_barcodes_json(const uint8_t *rgba, uint32_t width, uint32_t height) {
@@ -885,6 +899,7 @@ NsRecordingStatus ns_mp4_recording_status(void) {
 
 void ns_enhance_overlay_windows(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
+        [NSApp activateIgnoringOtherApps:YES];
         for (NSWindow *win in [NSApp windows]) {
             if (win.styleMask == NSWindowStyleMaskBorderless) {
                 win.collectionBehavior |=
@@ -892,5 +907,11 @@ void ns_enhance_overlay_windows(void) {
                     NSWindowCollectionBehaviorFullScreenAuxiliary;
             }
         }
+    });
+}
+
+void ns_activate_app(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [NSApp activateIgnoringOtherApps:YES];
     });
 }

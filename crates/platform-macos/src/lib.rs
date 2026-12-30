@@ -75,6 +75,7 @@ mod ffi {
         ) -> bool;
 
         pub fn ns_recognize_text_json(rgba: *const u8, width: u32, height: u32) -> *mut c_char;
+        pub fn ns_recognize_text_fast_json(rgba: *const u8, width: u32, height: u32) -> *mut c_char;
         pub fn ns_detect_barcodes_json(rgba: *const u8, width: u32, height: u32) -> *mut c_char;
 
         pub fn ns_copy_png_to_clipboard(png_bytes: *const u8, len: usize) -> bool;
@@ -100,6 +101,7 @@ mod ffi {
         pub fn ns_mp4_recording_status() -> NsRecordingStatus;
 
         pub fn ns_enhance_overlay_windows();
+        pub fn ns_activate_app();
     }
 }
 
@@ -229,6 +231,50 @@ impl PlatformBackend for MacOsPlatform {
         })
         .unwrap_or_else(|| "[]".into());
         serde_json::from_str(&json).map_err(|e| PlatformError::OcrFailed(e.to_string()))
+    }
+
+    fn recognize_text_fast(&self, image: &RgbaImage) -> PlatformResult<Vec<OcrTextBlock>> {
+        // Fast 2x downscale for large Retina captures (>1600px) -> 4x fewer pixels for Vision ANE
+        let (work_img, factor) = if image.width > 1600 || image.height > 1600 {
+            let nw = (image.width / 2).max(1);
+            let nh = (image.height / 2).max(1);
+            let mut down = vec![0u8; (nw as usize) * (nh as usize) * 4];
+            let src_stride = (image.width as usize) * 4;
+            let dst_stride = (nw as usize) * 4;
+            for y in 0..nh as usize {
+                let sy = (y * 2) * src_stride;
+                let dy = y * dst_stride;
+                for x in 0..nw as usize {
+                    let s = sy + (x * 2) * 4;
+                    let d = dy + x * 4;
+                    down[d..d + 4].copy_from_slice(&image.pixels[s..s + 4]);
+                }
+            }
+            (RgbaImage::new(nw, nh, down), 2u32)
+        } else {
+            (image.clone(), 1u32)
+        };
+
+        let json = Self::take_c_string(unsafe {
+            ffi::ns_recognize_text_fast_json(
+                work_img.pixels.as_ptr(),
+                work_img.width,
+                work_img.height,
+            )
+        })
+        .unwrap_or_else(|| "[]".into());
+
+        let mut blocks: Vec<OcrTextBlock> =
+            serde_json::from_str(&json).map_err(|e| PlatformError::OcrFailed(e.to_string()))?;
+        if factor > 1 {
+            for b in &mut blocks {
+                b.rect.x *= factor as i32;
+                b.rect.y *= factor as i32;
+                b.rect.width *= factor;
+                b.rect.height *= factor;
+            }
+        }
+        Ok(blocks)
     }
 
     fn detect_barcodes(&self, image: &RgbaImage) -> PlatformResult<Vec<BarcodeResult>> {
@@ -461,6 +507,10 @@ impl PlatformBackend for MacOsPlatform {
     fn enhance_overlay_windows(&self) {
         unsafe { ffi::ns_enhance_overlay_windows() };
     }
+
+    fn activate_app(&self) {
+        unsafe { ffi::ns_activate_app() };
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -533,6 +583,16 @@ mod tests {
         assert!(
             !after_text.contains("9876543210"),
             "Redacted API key must not be recoverable by OCR! Got: {after_text}"
+        );
+
+        // 6. Verify fast sensitive-scan channel also detects the API key cleanly
+        let fast_blocks = platform
+            .recognize_text_fast(&edit.base_image)
+            .expect("fast Vision OCR should succeed");
+        let fast_hits = detect_sensitive_blocks(&fast_blocks, 4);
+        assert!(
+            !fast_hits.is_empty(),
+            "Fast Vision OCR should also catch leaked API key"
         );
     }
 }

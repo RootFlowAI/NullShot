@@ -33,6 +33,7 @@ pub struct ActiveScrollSession {
 
 impl ActiveScrollSession {
     pub fn start(
+        session_seq: u64,
         platform: Arc<dyn PlatformBackend>,
         display_id: u32,
         logical_x: f32,
@@ -135,7 +136,7 @@ impl ActiveScrollSession {
         });
 
         Ok(Self {
-            viewport_id: ViewportId::from_hash_of("nullshot_scroll_hud"),
+            viewport_id: ViewportId::from_hash_of(format!("nullshot_scroll_hud_{session_seq}")),
             hud_pos: egui::pos2((logical_x + 12.0).max(20.0), (logical_y - 68.0).max(36.0)),
             stop_flag,
             auto_scroll_flag,

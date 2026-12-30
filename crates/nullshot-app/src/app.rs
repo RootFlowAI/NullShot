@@ -40,6 +40,8 @@ pub struct NullShotApp {
     overlay: Option<CaptureOverlayState>,
     pins: Vec<PinWindow>,
     next_pin_id: u64,
+    next_session_seq: u64,
+    cleanup_frames: u8,
     scroll_session: Option<ActiveScrollSession>,
     recording_hud: Option<ActiveRecordingHud>,
     default_redact: RedactionUiSettings,
@@ -62,6 +64,14 @@ impl NullShotApp {
         apply_global_style(&cc.egui_ctx, appearance);
         let tray_hotkeys = TrayAndHotkeys::init(cc.egui_ctx.clone());
 
+        // Silent background pre-warm of Apple Vision Neural Engine (eliminates 10s cold-start on 1st scan!)
+        let warm_platform = platform.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            let dummy = RgbaImage::from_solid(64, 32, [255, 255, 255, 255]);
+            let _ = warm_platform.recognize_text_fast(&dummy);
+        });
+
         Self {
             platform,
             tray_hotkeys,
@@ -72,6 +82,8 @@ impl NullShotApp {
             overlay: None,
             pins: Vec::new(),
             next_pin_id: 1,
+            next_session_seq: 1,
+            cleanup_frames: 0,
             scroll_session: None,
             recording_hud: None,
             default_redact: cfg.to_redact_settings(),
@@ -109,7 +121,31 @@ impl NullShotApp {
         self.recent_outputs.truncate(6);
     }
 
+    fn alloc_seq(&mut self) -> u64 {
+        let id = self.next_session_seq;
+        self.next_session_seq += 1;
+        id
+    }
+
+    fn has_active_child_viewports(&self) -> bool {
+        self.overlay.is_some()
+            || !self.pins.is_empty()
+            || self.scroll_session.is_some()
+            || self.recording_hud.is_some()
+            || self.cleanup_frames > 0
+    }
+
+    fn close_child_viewport(&mut self, ctx: &egui::Context, vp_id: egui::ViewportId) {
+        ctx.send_viewport_cmd_to(vp_id, ViewportCommand::Visible(false));
+        self.cleanup_frames = 3;
+        ctx.request_repaint();
+    }
+
     fn launch_capture(&mut self, ctx: &egui::Context, intent: CaptureIntent) {
+        // Close any lingering previous overlay cleanly first
+        if let Some(prev) = self.overlay.take() {
+            self.close_child_viewport(ctx, prev.viewport_id);
+        }
         if !self.platform.check_screen_permission() {
             self.platform.request_screen_permission();
             self.last_message = "请在系统设置中授予 NullShot 屏幕录制权限".into();
@@ -135,7 +171,9 @@ impl NullShotApp {
         let windows = self.platform.windows().unwrap_or_default();
         match self.platform.capture_display(target_display.id) {
             Ok(img) => {
+                let seq = self.alloc_seq();
                 self.overlay = Some(CaptureOverlayState::new_display_capture(
+                    seq,
                     target_display,
                     windows,
                     img,
@@ -144,6 +182,10 @@ impl NullShotApp {
                     self.save_dir.clone(),
                 ));
                 self.platform.enhance_overlay_windows();
+                self.platform.activate_app();
+                if !self.hub_visible {
+                    ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
+                }
                 ctx.request_repaint();
             }
             Err(e) => {
@@ -183,6 +225,8 @@ impl NullShotApp {
                     self.hub_visible = true;
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    self.platform.activate_app();
+                    ctx.request_repaint();
                 }
                 AppCommand::Quit => {
                     if let Some(s) = self.scroll_session.take() {
@@ -207,21 +251,31 @@ impl NullShotApp {
     }
 
     fn render_active_overlays(&mut self, ctx: &egui::Context) {
+        if self.cleanup_frames > 0 {
+            self.cleanup_frames -= 1;
+            ctx.request_repaint();
+        }
+
         if let Some(mut overlay) = self.overlay.take() {
+            let vp_id = overlay.viewport_id;
             match show_capture_overlay(ctx, &mut overlay, &self.platform, self.appearance) {
                 OverlayOutcome::Active => {
                     self.overlay = Some(overlay);
                 }
                 OverlayOutcome::Cancelled => {
+                    self.close_child_viewport(ctx, vp_id);
                     self.last_message = "已取消截图".into();
                 }
                 OverlayOutcome::CopiedToClipboard(msg) => {
+                    self.close_child_viewport(ctx, vp_id);
                     self.push_history(msg);
                 }
                 OverlayOutcome::SavedToFile(path) => {
+                    self.close_child_viewport(ctx, vp_id);
                     self.push_history(format!("已保存: {path}"));
                 }
                 OverlayOutcome::PinImage { image, pos } => {
+                    self.close_child_viewport(ctx, vp_id);
                     let id = self.next_pin_id;
                     self.next_pin_id += 1;
                     self.pins.push(PinWindow::new(id, image, pos));
@@ -236,7 +290,10 @@ impl NullShotApp {
                     logical_h,
                     auto_scroll,
                 } => {
+                    self.close_child_viewport(ctx, vp_id);
+                    let seq = self.alloc_seq();
                     match ActiveScrollSession::start(
+                        seq,
                         self.platform.clone(),
                         display_id,
                         logical_x,
@@ -264,6 +321,7 @@ impl NullShotApp {
                     format,
                     live_redactions,
                 } => {
+                    self.close_child_viewport(ctx, vp_id);
                     let out_path = self.default_recording_path(format);
                     let redaction_count = live_redactions.len();
                     let cfg = RecordingConfig {
@@ -281,8 +339,11 @@ impl NullShotApp {
                     match self.platform.start_recording(cfg) {
                         Ok(()) => {
                             info!("Recording started -> {:?}", out_path);
+                            let seq = self.alloc_seq();
                             self.recording_hud = Some(ActiveRecordingHud {
-                                viewport_id: egui::ViewportId::from_hash_of("nullshot_rec_hud"),
+                                viewport_id: egui::ViewportId::from_hash_of(format!(
+                                    "nullshot_rec_hud_{seq}"
+                                )),
                                 hud_pos: egui::pos2((logical_x + 12.0).max(20.0), (logical_y - 60.0).max(36.0)),
                                 format,
                                 live_redaction_count: redaction_count,
@@ -299,18 +360,31 @@ impl NullShotApp {
         }
 
         let platform = self.platform.clone();
-        self.pins.retain_mut(|pin| show_pin_window(ctx, pin, &platform));
+        let mut closed_pins = Vec::new();
+        self.pins.retain_mut(|pin| {
+            let keep = show_pin_window(ctx, pin, &platform);
+            if !keep {
+                closed_pins.push(pin.viewport_id);
+            }
+            keep
+        });
+        for vp_id in closed_pins {
+            self.close_child_viewport(ctx, vp_id);
+        }
 
         if let Some(scroll) = self.scroll_session.take() {
+            let vp_id = scroll.viewport_id;
             match show_scroll_hud(ctx, &scroll) {
                 ScrollHudAction::Continue => {
                     self.scroll_session = Some(scroll);
                 }
                 ScrollHudAction::Cancel => {
+                    self.close_child_viewport(ctx, vp_id);
                     scroll.cancel();
                     self.last_message = "已取消滚动截图".into();
                 }
                 ScrollHudAction::Finish => {
+                    self.close_child_viewport(ctx, vp_id);
                     if let Some(stitched) = scroll.finish_and_take() {
                         let display = self
                             .platform
@@ -331,18 +405,22 @@ impl NullShotApp {
                             "长图完成 ({}×{} px)",
                             stitched.width, stitched.height
                         ));
+                        let seq = self.alloc_seq();
                         self.overlay = Some(CaptureOverlayState::new_stitched_editor(
+                            seq,
                             display,
                             stitched,
                             self.default_redact.clone(),
                             self.save_dir.clone(),
                         ));
+                        self.platform.enhance_overlay_windows();
                     }
                 }
             }
         }
 
         if let Some(hud) = self.recording_hud.take() {
+            let vp_id = hud.viewport_id;
             match show_recording_hud(ctx, &hud, &self.platform) {
                 RecordHudAction::Continue => {
                     self.recording_hud = Some(hud);
@@ -356,14 +434,17 @@ impl NullShotApp {
                     }
                     self.recording_hud = Some(hud);
                 }
-                RecordHudAction::Stop => match self.platform.stop_recording() {
-                    Ok(path) => {
-                        self.push_history(format!("录屏已保存: {}", path.display()));
+                RecordHudAction::Stop => {
+                    self.close_child_viewport(ctx, vp_id);
+                    match self.platform.stop_recording() {
+                        Ok(path) => {
+                            self.push_history(format!("录屏已保存: {}", path.display()));
+                        }
+                        Err(e) => {
+                            self.last_message = format!("停止录屏失败: {e}");
+                        }
                     }
-                    Err(e) => {
-                        self.last_message = format!("停止录屏失败: {e}");
-                    }
-                },
+                }
             }
         }
     }
@@ -408,8 +489,11 @@ impl eframe::App for NullShotApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.sync_system_appearance(ctx);
         self.process_commands(ctx);
-        if !self.hub_visible {
-            self.render_active_overlays(ctx);
+        // Official eframe 0.38 pattern: NEVER call show_viewport_immediate inside logic();
+        // instead request a UI pass while the root Hub window stays hidden in the menu bar!
+        if !self.hub_visible && self.has_active_child_viewports() {
+            ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
+            ctx.request_repaint();
         }
     }
 
@@ -422,6 +506,10 @@ impl eframe::App for NullShotApp {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.hub_visible = false;
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            return;
+        }
+
+        if !self.hub_visible {
             return;
         }
 

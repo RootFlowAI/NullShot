@@ -273,8 +273,14 @@ pub trait PlatformBackend: Send + Sync {
     /// Returns the UI element bounding box at a global logical point, if available.
     fn element_rect_at(&self, logical_x: f32, logical_y: f32) -> Option<(f32, f32, f32, f32)>;
 
-    /// Offline on-device OCR.
+    /// Offline on-device OCR (accurate mode, Chinese + English + language correction).
     fn recognize_text(&self, image: &RgbaImage) -> PlatformResult<Vec<OcrTextBlock>>;
+
+    /// Fast offline OCR optimized for ASCII/numeric sensitive pattern scanning (API keys, IPs,
+    /// emails, phones, tokens) with language correction disabled for 5-10x lower latency.
+    fn recognize_text_fast(&self, image: &RgbaImage) -> PlatformResult<Vec<OcrTextBlock>> {
+        self.recognize_text(image)
+    }
 
     /// Offline on-device QR / barcode recognition.
     fn detect_barcodes(&self, image: &RgbaImage) -> PlatformResult<Vec<BarcodeResult>>;
@@ -297,4 +303,7 @@ pub trait PlatformBackend: Send + Sync {
 
     /// Enhances native overlay window properties (e.g. macOS join all Spaces / float over fullscreen).
     fn enhance_overlay_windows(&self) {}
+
+    /// Brings the application to the foreground when triggered via global hotkey or menu bar tray.
+    fn activate_app(&self) {}
 }

@@ -48,6 +48,7 @@ NsImageBuffer ns_capture_region(uint32_t display_id, float x, float y, float w, 
 bool ns_element_rect_at(float x, float y, float *out_x, float *out_y, float *out_w, float *out_h);
 
 char *ns_recognize_text_json(const uint8_t *rgba, uint32_t width, uint32_t height);
+char *ns_recognize_text_fast_json(const uint8_t *rgba, uint32_t width, uint32_t height);
 char *ns_detect_barcodes_json(const uint8_t *rgba, uint32_t width, uint32_t height);
 
 bool ns_copy_png_to_clipboard(const uint8_t *png_bytes, size_t len);
@@ -73,5 +74,6 @@ char *ns_stop_mp4_recording(void);
 NsRecordingStatus ns_mp4_recording_status(void);
 
 void ns_enhance_overlay_windows(void);
+void ns_activate_app(void);
 
 #endif

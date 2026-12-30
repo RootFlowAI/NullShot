@@ -2,7 +2,7 @@ use crate::icons::{IconKind, draw_icon, tool_icon_button, tool_labeled_button};
 use crate::theme::{Appearance, Palette, mac_toggle, overlay_palette};
 use core_engine::{Annotation, CaptureSession, ToolKind};
 use core_redact::{
-    RedactionMode, RedactionOptions, RedactionRegion, detect_sensitive_blocks,
+    RedactionMode, RedactionOptions, RedactionRegion, SensitiveMatch, detect_sensitive_blocks,
     expand_with_ocr_guard, render_redaction_patch,
 };
 use egui::{
@@ -10,11 +10,13 @@ use egui::{
     TextureHandle, TextureOptions, Vec2, ViewportBuilder, ViewportId,
 };
 use platform_api::{
-    DisplayInfo, LiveRedactionZone, PhysicalRect, PlatformBackend, RecordingFormat, RgbaImage,
-    WindowInfo,
+    DisplayInfo, LiveRedactionZone, OcrTextBlock, PhysicalRect, PlatformBackend, RecordingFormat,
+    RgbaImage, WindowInfo,
 };
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureIntent {
@@ -96,6 +98,21 @@ pub enum OverlayOutcome {
     },
 }
 
+enum AsyncOcrResult {
+    AutoRedact {
+        crop_rect: PhysicalRect,
+        blocks: Vec<OcrTextBlock>,
+        hits: Vec<SensitiveMatch>,
+        elapsed_ms: u128,
+    },
+    FullOcr {
+        crop_rect: PhysicalRect,
+        blocks: Vec<OcrTextBlock>,
+        joined_text: String,
+        auto_copy: bool,
+    },
+}
+
 pub struct CaptureOverlayState {
     pub viewport_id: ViewportId,
     pub display: DisplayInfo,
@@ -120,6 +137,13 @@ pub struct CaptureOverlayState {
     redaction_patches: HashMap<[u8; 32], (PhysicalRect, TextureHandle)>,
     /// Manual drag offset applied to the floating pill toolbar via its grip dots.
     toolbar_drag_offset: Vec2,
+    /// Cached OCR selection bounds so repeated clicks on the same selection are 0ms.
+    cached_full_ocr_rect: Option<PhysicalRect>,
+    cached_fast_ocr_rect: Option<PhysicalRect>,
+    cached_fast_blocks: Vec<OcrTextBlock>,
+    /// Non-blocking background OCR / Auto-Redact worker channel (zero UI main-thread freeze!).
+    ocr_rx: Option<mpsc::Receiver<AsyncOcrResult>>,
+    pub busy_status: Option<String>,
     pub show_ocr_panel: bool,
     pub ocr_text_joined: String,
     pub barcode_summary: Option<String>,
@@ -130,6 +154,7 @@ pub struct CaptureOverlayState {
 
 impl CaptureOverlayState {
     pub fn new_display_capture(
+        session_seq: u64,
         display: DisplayInfo,
         windows: Vec<WindowInfo>,
         image: RgbaImage,
@@ -142,7 +167,7 @@ impl CaptureOverlayState {
             _ => RecordingFormat::Mp4,
         };
         Self {
-            viewport_id: ViewportId::from_hash_of("nullshot_capture_overlay"),
+            viewport_id: ViewportId::from_hash_of(format!("nullshot_capture_overlay_{session_seq}")),
             display,
             windows,
             session: CaptureSession::new(image),
@@ -162,6 +187,11 @@ impl CaptureOverlayState {
             texture: None,
             redaction_patches: HashMap::new(),
             toolbar_drag_offset: Vec2::ZERO,
+            cached_full_ocr_rect: None,
+            cached_fast_ocr_rect: None,
+            cached_fast_blocks: Vec::new(),
+            ocr_rx: None,
+            busy_status: None,
             show_ocr_panel: false,
             ocr_text_joined: String::new(),
             barcode_summary: None,
@@ -172,12 +202,14 @@ impl CaptureOverlayState {
     }
 
     pub fn new_stitched_editor(
+        session_seq: u64,
         display: DisplayInfo,
         stitched_image: RgbaImage,
         default_redact: RedactionUiSettings,
         save_dir: std::path::PathBuf,
     ) -> Self {
         let mut s = Self::new_display_capture(
+            session_seq,
             display,
             Vec::new(),
             stitched_image,
@@ -237,12 +269,8 @@ impl CaptureOverlayState {
             .clamp_to(self.session.base_image.width, self.session.base_image.height)
     }
 
-    fn ensure_ocr_for_selection(&mut self, platform: &Arc<dyn PlatformBackend>, canvas: Rect) {
-        if !self.session.ocr_blocks.is_empty() {
-            return;
-        }
-        let crop_rect = self
-            .selection
+    fn selection_crop_rect(&self, canvas: Rect) -> PhysicalRect {
+        self.selection
             .map(|r| self.ui_rect_to_physical(r, canvas))
             .unwrap_or_else(|| {
                 PhysicalRect::new(
@@ -251,19 +279,198 @@ impl CaptureOverlayState {
                     self.session.base_image.width,
                     self.session.base_image.height,
                 )
-            });
+            })
+    }
+
+    fn invalidate_ocr_cache(&mut self) {
+        self.cached_full_ocr_rect = None;
+        self.cached_fast_ocr_rect = None;
+        self.cached_fast_blocks.clear();
+        self.session.ocr_blocks.clear();
+    }
+
+    /// Launches non-blocking background Accurate OCR (Chinese + English) for text extraction.
+    fn trigger_async_full_ocr(
+        &mut self,
+        platform: &Arc<dyn PlatformBackend>,
+        vp_ctx: &egui::Context,
+        canvas: Rect,
+        auto_copy: bool,
+    ) {
+        let crop_rect = self.selection_crop_rect(canvas);
+        if self.cached_full_ocr_rect == Some(crop_rect) && !self.session.ocr_blocks.is_empty() {
+            self.show_ocr_panel = true;
+            if auto_copy && !self.ocr_text_joined.is_empty() {
+                let _ = platform.copy_text_to_clipboard(&self.ocr_text_joined);
+                self.toast = Some("OCR 文本已复制到剪贴板".into());
+            }
+            return;
+        }
+        if self.ocr_rx.is_some() {
+            return;
+        }
         let sub = self.session.base_image.crop(crop_rect);
-        if let Ok(mut blocks) = platform.recognize_text(&sub) {
+        let platform_c = platform.clone();
+        let ctx_c = vp_ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        self.ocr_rx = Some(rx);
+        self.busy_status = Some("正在离线提取文字…".into());
+        self.toast = None;
+
+        thread::spawn(move || {
+            let mut blocks = platform_c.recognize_text(&sub).unwrap_or_default();
             for b in &mut blocks {
                 b.rect.x += crop_rect.x;
                 b.rect.y += crop_rect.y;
             }
-            self.ocr_text_joined = blocks
+            let joined_text = blocks
                 .iter()
                 .map(|b| b.text.as_str())
                 .collect::<Vec<_>>()
                 .join("\n");
-            self.session.ocr_blocks = blocks;
+            let _ = tx.send(AsyncOcrResult::FullOcr {
+                crop_rect,
+                blocks,
+                joined_text,
+                auto_copy,
+            });
+            ctx_c.request_repaint();
+        });
+    }
+
+    /// Launches non-blocking background FAST Vision OCR + sensitive detector (zero UI beachball!).
+    fn trigger_async_auto_redact(
+        &mut self,
+        platform: &Arc<dyn PlatformBackend>,
+        vp_ctx: &egui::Context,
+        canvas: Rect,
+    ) {
+        let crop_rect = self.selection_crop_rect(canvas);
+        let pad = self.redact_settings.safe_padding_px;
+
+        // 0ms cache hit if this selection was already scanned!
+        if self.cached_fast_ocr_rect == Some(crop_rect) && !self.cached_fast_blocks.is_empty() {
+            let hits = detect_sensitive_blocks(&self.cached_fast_blocks, pad);
+            self.apply_sensitive_hits(hits, 0);
+            return;
+        }
+        if self.cached_full_ocr_rect == Some(crop_rect) && !self.session.ocr_blocks.is_empty() {
+            let hits = detect_sensitive_blocks(&self.session.ocr_blocks, pad);
+            self.apply_sensitive_hits(hits, 0);
+            return;
+        }
+        if self.ocr_rx.is_some() {
+            return;
+        }
+
+        let sub = self.session.base_image.crop(crop_rect);
+        let platform_c = platform.clone();
+        let ctx_c = vp_ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        self.ocr_rx = Some(rx);
+        self.busy_status = Some("正在极速扫描敏感信息…".into());
+        self.toast = None;
+
+        thread::spawn(move || {
+            let t0 = std::time::Instant::now();
+            let mut blocks = platform_c.recognize_text_fast(&sub).unwrap_or_default();
+            for b in &mut blocks {
+                b.rect.x += crop_rect.x;
+                b.rect.y += crop_rect.y;
+            }
+            let hits = detect_sensitive_blocks(&blocks, pad);
+            let elapsed_ms = t0.elapsed().as_millis();
+            let _ = tx.send(AsyncOcrResult::AutoRedact {
+                crop_rect,
+                blocks,
+                hits,
+                elapsed_ms,
+            });
+            ctx_c.request_repaint();
+        });
+    }
+
+    fn apply_sensitive_hits(&mut self, hits: Vec<SensitiveMatch>, elapsed_ms: u128) {
+        if hits.is_empty() {
+            self.toast = Some(if elapsed_ms > 0 {
+                format!("未检测到敏感信息（{} ms）", elapsed_ms)
+            } else {
+                "未在选区内检测到敏感信息 (API Key / 手机号 / 邮箱 / IP)".into()
+            });
+            return;
+        }
+        let count = hits.len();
+        let mut by_cat: BTreeMap<&'static str, usize> = BTreeMap::new();
+        let opts = RedactionOptions {
+            mode: self.redact_settings.mode,
+            block_size: self.redact_settings.block_size,
+            fill_color: self.redact_settings.solid_color,
+            safe_padding_px: 0,
+            max_length_jitter_px: self.redact_settings.length_jitter_px,
+        };
+        for hit in hits {
+            *by_cat.entry(hit.category.label()).or_insert(0) += 1;
+            self.session
+                .push_annotation(Annotation::Redaction(RedactionRegion::new(
+                    hit.rect,
+                    opts.clone(),
+                )));
+        }
+        let breakdown = by_cat
+            .into_iter()
+            .map(|(k, v)| format!("{v} {k}"))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        self.toast = Some(if elapsed_ms > 0 {
+            format!("已销毁 {count} 处敏感信息（{breakdown} · {elapsed_ms} ms，⌘Z 可撤销）")
+        } else {
+            format!("已销毁 {count} 处敏感信息（{breakdown}，⌘Z 可撤销）")
+        });
+    }
+
+    fn poll_async_ocr(&mut self, platform: &Arc<dyn PlatformBackend>, vp_ctx: &egui::Context) {
+        let Some(rx) = &self.ocr_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(AsyncOcrResult::AutoRedact {
+                crop_rect,
+                blocks,
+                hits,
+                elapsed_ms,
+            }) => {
+                self.ocr_rx = None;
+                self.busy_status = None;
+                self.cached_fast_ocr_rect = Some(crop_rect);
+                self.cached_fast_blocks = blocks;
+                self.apply_sensitive_hits(hits, elapsed_ms);
+            }
+            Ok(AsyncOcrResult::FullOcr {
+                crop_rect,
+                blocks,
+                joined_text,
+                auto_copy,
+            }) => {
+                self.ocr_rx = None;
+                self.busy_status = None;
+                self.cached_full_ocr_rect = Some(crop_rect);
+                self.session.ocr_blocks = blocks;
+                self.ocr_text_joined = joined_text;
+                self.show_ocr_panel = true;
+                if auto_copy && !self.ocr_text_joined.is_empty() {
+                    let _ = platform.copy_text_to_clipboard(&self.ocr_text_joined);
+                    self.toast = Some("OCR 文本已自动复制到剪贴板".into());
+                } else if self.ocr_text_joined.is_empty() {
+                    self.toast = Some("选区内未识别到文字".into());
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                vp_ctx.request_repaint_after(Duration::from_millis(60));
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.ocr_rx = None;
+                self.busy_status = None;
+            }
         }
     }
 
@@ -296,34 +503,6 @@ impl CaptureOverlayState {
         }
     }
 
-    fn run_auto_redact_sensitive(&mut self, platform: &Arc<dyn PlatformBackend>, canvas: Rect) {
-        self.ensure_ocr_for_selection(platform, canvas);
-        let hits = detect_sensitive_blocks(
-            &self.session.ocr_blocks,
-            self.redact_settings.safe_padding_px,
-        );
-        if hits.is_empty() {
-            self.toast = Some("未在选区内检测到敏感信息 (API Key / 手机号 / 邮箱 / IP)".into());
-            return;
-        }
-        let count = hits.len();
-        let opts = RedactionOptions {
-            mode: self.redact_settings.mode,
-            block_size: self.redact_settings.block_size,
-            fill_color: self.redact_settings.solid_color,
-            safe_padding_px: 0,
-            max_length_jitter_px: self.redact_settings.length_jitter_px,
-        };
-        for hit in hits {
-            self.session
-                .push_annotation(Annotation::Redaction(RedactionRegion::new(
-                    hit.rect,
-                    opts.clone(),
-                )));
-        }
-        self.toast = Some(format!("已自动销毁 {} 处敏感信息（零互信息不可逆）", count));
-    }
-
     fn local_ocr_guard(
         &self,
         platform: &Arc<dyn PlatformBackend>,
@@ -332,11 +511,14 @@ impl CaptureOverlayState {
         if !self.session.ocr_blocks.is_empty() {
             return expand_with_ocr_guard(phys_rect, &self.session.ocr_blocks, 0);
         }
+        if !self.cached_fast_blocks.is_empty() {
+            return expand_with_ocr_guard(phys_rect, &self.cached_fast_blocks, 0);
+        }
         let roi = phys_rect
             .expanded(24)
             .clamp_to(self.session.base_image.width, self.session.base_image.height);
         let sub = self.session.base_image.crop(roi);
-        if let Ok(mut local_blocks) = platform.recognize_text(&sub) {
+        if let Ok(mut local_blocks) = platform.recognize_text_fast(&sub) {
             for b in &mut local_blocks {
                 b.rect.x += roi.x;
                 b.rect.y += roi.y;
@@ -414,6 +596,9 @@ pub fn show_capture_overlay(
         let vp_ctx = ui.ctx().clone();
         let viewport_rect = ui.max_rect();
         let canvas = state.canvas_rect(viewport_rect);
+
+        // Poll non-blocking background OCR / Auto-Redact worker
+        state.poll_async_ocr(platform, &vp_ctx);
 
         if state.is_standalone_image && state.selection.is_none() {
             state.selection = Some(canvas);
@@ -608,6 +793,7 @@ pub fn show_capture_overlay(
                                 let nx = (pos.x - offset.x).clamp(canvas.left(), canvas.right() - size.x);
                                 let ny = (pos.y - offset.y).clamp(canvas.top(), canvas.bottom() - size.y);
                                 state.selection = Some(Rect::from_min_size(Pos2::new(nx, ny), size));
+                                state.invalidate_ocr_cache();
                             }
                         }
                         DragMode::Resizing { handle } => {
@@ -635,6 +821,7 @@ pub fn show_capture_overlay(
                                     }
                                 }
                                 state.selection = Some(sel.intersect(canvas));
+                                state.invalidate_ocr_cache();
                             }
                         }
                         DragMode::Drawing { .. } => {
@@ -657,12 +844,7 @@ pub fn show_capture_overlay(
                             if let Some(sel) = state.selection {
                                 match state.intent {
                                     CaptureIntent::QuickOcr => {
-                                        state.ensure_ocr_for_selection(platform, canvas);
-                                        state.show_ocr_panel = true;
-                                        if !state.ocr_text_joined.is_empty() {
-                                            let _ = platform.copy_text_to_clipboard(&state.ocr_text_joined);
-                                            state.toast = Some("OCR 文本已自动复制到剪贴板".into());
-                                        }
+                                        state.trigger_async_full_ocr(platform, &vp_ctx, canvas, true);
                                         state.intent = CaptureIntent::Standard;
                                     }
                                     CaptureIntent::ScrollCapture => {
@@ -766,8 +948,7 @@ pub fn show_capture_overlay(
                         if let Some(win_r) = state.hovered_window {
                             state.selection = Some(win_r);
                             if state.intent == CaptureIntent::QuickOcr {
-                                state.ensure_ocr_for_selection(platform, canvas);
-                                state.show_ocr_panel = true;
+                                state.trigger_async_full_ocr(platform, &vp_ctx, canvas, true);
                                 state.intent = CaptureIntent::Standard;
                             }
                         }
@@ -1186,14 +1367,14 @@ pub fn show_capture_overlay(
                                 if tool_icon_button(
                                     ui,
                                     IconKind::AutoShield,
-                                    false,
-                                    true,
+                                    state.busy_status.is_some(),
+                                    state.busy_status.is_none(),
                                     &p,
-                                    "一键扫描敏感信息并自动防 AI 打码 (Key/手机/邮箱/IP)",
+                                    "一键极速扫描敏感信息并自动防 AI 打码 (Key/手机/邮箱/IP)",
                                 )
                                 .clicked()
                                 {
-                                    state.run_auto_redact_sensitive(platform, canvas);
+                                    state.trigger_async_auto_redact(platform, &vp_ctx, canvas);
                                 }
                                 if tool_icon_button(ui, IconKind::Pin, false, true, &p, "贴图到屏幕置顶 (Pin)").clicked() {
                                     state.session.set_crop(state.ui_rect_to_physical(sel, canvas));
@@ -1239,8 +1420,11 @@ pub fn show_capture_overlay(
                                 )
                                 .clicked()
                                 {
-                                    state.ensure_ocr_for_selection(platform, canvas);
-                                    state.show_ocr_panel = !state.show_ocr_panel;
+                                    if state.show_ocr_panel {
+                                        state.show_ocr_panel = false;
+                                    } else {
+                                        state.trigger_async_full_ocr(platform, &vp_ctx, canvas, false);
+                                    }
                                 }
                                 if !state.is_standalone_image {
                                     if tool_labeled_button(
@@ -1474,16 +1658,19 @@ pub fn show_capture_overlay(
                 });
         }
 
-        // Sleek floating Toast pill at top-center
-        if let Some(msg) = &state.toast {
+        // Sleek floating Busy / Toast pill at top-center (non-blocking feedback!)
+        let banner_msg = state.busy_status.as_deref().or(state.toast.as_deref());
+        if let Some(msg) = banner_msg {
+            let is_busy = state.busy_status.is_some();
             let galley = ui.painter().layout_no_wrap(
-                msg.clone(),
+                msg.to_string(),
                 FontId::proportional(12.0),
                 Color32::from_rgb(236, 240, 248),
             );
+            let extra_w = if is_busy { 22.0 } else { 0.0 };
             let banner = Rect::from_center_size(
                 Pos2::new(viewport_rect.center().x, 34.0),
-                galley.size() + Vec2::new(28.0, 14.0),
+                galley.size() + Vec2::new(28.0 + extra_w, 14.0),
             );
             ui.painter().rect_filled(
                 banner,
@@ -1493,11 +1680,34 @@ pub fn show_capture_overlay(
             ui.painter().rect_stroke(
                 banner,
                 CornerRadius::same(16),
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+                Stroke::new(
+                    1.0,
+                    if is_busy {
+                        Color32::from_rgba_unmultiplied(0, 122, 255, 160)
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+                    },
+                ),
                 StrokeKind::Inside,
             );
-            ui.painter()
-                .galley(banner.center() - galley.size() * 0.5, galley, Color32::WHITE);
+            if is_busy {
+                let t = vp_ctx.input(|i| i.time) as f32;
+                let pulse = (t * 6.0).sin() * 0.5 + 0.5;
+                let dot_alpha = (110.0 + pulse * 145.0) as u8;
+                ui.painter().circle_filled(
+                    Pos2::new(banner.left() + 16.0, banner.center().y),
+                    3.8,
+                    Color32::from_rgba_unmultiplied(56, 189, 248, dot_alpha),
+                );
+                ui.painter().galley(
+                    Pos2::new(banner.left() + 26.0, banner.center().y - galley.size().y * 0.5),
+                    galley,
+                    Color32::WHITE,
+                );
+            } else {
+                ui.painter()
+                    .galley(banner.center() - galley.size() * 0.5, galley, Color32::WHITE);
+            }
         }
     });
 

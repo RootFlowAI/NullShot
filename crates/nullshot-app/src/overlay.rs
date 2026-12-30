@@ -235,15 +235,24 @@ impl CaptureOverlayState {
         s
     }
 
-    /// Captures ONLY the exact selected region (`sel`) via ScreenCaptureKit.
-    fn capture_selected_region(&mut self, platform: &Arc<dyn PlatformBackend>, sel: Rect) -> bool {
+    /// Captures ONLY the exact selected region (`sel` in viewport-local logical points),
+    /// compensating for the actual OS window origin (`win_origin`) so coordinates are 0.0px exact
+    /// even across notched MacBook Pro displays and multi-monitor setups.
+    fn capture_selected_region(
+        &mut self,
+        platform: &Arc<dyn PlatformBackend>,
+        sel: Rect,
+        win_origin: Pos2,
+    ) -> bool {
         if sel.width() < 4.0 || sel.height() < 4.0 {
             return false;
         }
+        let disp_x = (win_origin.x - self.display.logical_x) + sel.left();
+        let disp_y = (win_origin.y - self.display.logical_y) + sel.top();
         match platform.capture_region(
             self.display.id,
-            sel.left(),
-            sel.top(),
+            disp_x,
+            disp_y,
             sel.width(),
             sel.height(),
         ) {
@@ -333,10 +342,11 @@ impl CaptureOverlayState {
         &mut self,
         platform: &Arc<dyn PlatformBackend>,
         pos: Pos2,
+        win_origin: Pos2,
         viewport_rect: Rect,
     ) {
-        let global_x = self.display.logical_x + pos.x;
-        let global_y = self.display.logical_y + pos.y;
+        let global_x = win_origin.x + pos.x;
+        let global_y = win_origin.y + pos.y;
 
         // 1. Find top-most OS window under cursor
         let win_match = self
@@ -350,10 +360,7 @@ impl CaptureOverlayState {
             })
             .map(|w| {
                 let r = Rect::from_min_size(
-                    Pos2::new(
-                        w.logical_x - self.display.logical_x,
-                        w.logical_y - self.display.logical_y,
-                    ),
+                    Pos2::new(w.logical_x - win_origin.x, w.logical_y - win_origin.y),
                     Vec2::new(w.logical_width, w.logical_height),
                 )
                 .intersect(viewport_rect);
@@ -366,9 +373,7 @@ impl CaptureOverlayState {
             });
 
         // 2. Throttled UI-element probe via Accessibility API (every 45ms when cursor moved)
-        let moved = self
-            .last_ax_pos
-            .is_none_or(|p| p.distance(pos) > 4.0);
+        let moved = self.last_ax_pos.is_none_or(|p| p.distance(pos) > 4.0);
         if moved && self.last_ax_probe.elapsed() >= Duration::from_millis(45) {
             self.last_ax_probe = Instant::now();
             self.last_ax_pos = Some(pos);
@@ -376,7 +381,7 @@ impl CaptureOverlayState {
                 .element_rect_at(global_x, global_y)
                 .map(|(x, y, w, h)| {
                     Rect::from_min_size(
-                        Pos2::new(x - self.display.logical_x, y - self.display.logical_y),
+                        Pos2::new(x - win_origin.x, y - win_origin.y),
                         Vec2::new(w, h),
                     )
                     .intersect(viewport_rect)
@@ -698,56 +703,20 @@ pub fn show_capture_overlay(
     ctx.show_viewport_immediate(state.viewport_id, builder, |ui, _class| {
         let vp_ctx = ui.ctx().clone();
         let viewport_rect = ui.max_rect();
+        // Exact OS-reported window origin in logical screen points (eliminates any menu-bar/notch offset!)
+        let win_origin = vp_ctx
+            .input(|i| i.viewport().inner_rect.or(i.viewport().outer_rect))
+            .map(|r| r.min)
+            .unwrap_or(Pos2::new(state.display.logical_x, state.display.logical_y));
 
-        // Poll non-blocking background OCR / Auto-Redact worker
+        // 1. Poll non-blocking background OCR / Auto-Redact worker
         state.poll_async_ocr(platform, &vp_ctx);
 
         if state.is_standalone_image && state.selection.is_none() {
             state.selection = state.active_image_rect(viewport_rect);
         }
 
-        // Upload captured region texture ONCE when a region has been captured
-        if let Some(session) = &state.session {
-            if state.texture.is_none() {
-                let base = &session.base_image;
-                let color_img = ColorImage::from_rgba_unmultiplied(
-                    [base.width as usize, base.height as usize],
-                    &base.pixels,
-                );
-                state.texture = Some(vp_ctx.load_texture(
-                    "nullshot_region_base_tex",
-                    color_img,
-                    TextureOptions::LINEAR,
-                ));
-            }
-
-            // Lazily synthesize tiny GPU patch textures ONLY for newly added redactions (< 0.1ms each)
-            for ann in &session.annotations {
-                if let Annotation::Redaction(region) = ann {
-                    if !state.redaction_patches.contains_key(&region.nonce) {
-                        if let Some((patch_rect, patch_img)) =
-                            render_redaction_patch(&session.base_image, region, false)
-                        {
-                            let color_img = ColorImage::from_rgba_unmultiplied(
-                                [patch_img.width as usize, patch_img.height as usize],
-                                &patch_img.pixels,
-                            );
-                            let tex = vp_ctx.load_texture(
-                                format!(
-                                    "nullshot_redact_{:02x}{:02x}",
-                                    region.nonce[0], region.nonce[1]
-                                ),
-                                color_img,
-                                TextureOptions::NEAREST,
-                            );
-                            state.redaction_patches.insert(region.nonce, (patch_rect, tex));
-                        }
-                    }
-                }
-            }
-        }
-
-        // Keyboard shortcuts inside overlay
+        // 2. Process keyboard shortcuts BEFORE painting
         let typing_text = state.pending_text_pos.is_some();
         if !typing_text {
             if vp_ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.viewport().close_requested()) {
@@ -787,47 +756,9 @@ pub fn show_capture_overlay(
             }
         }
 
-        // Backdrop:
-        // - In Live Selection (session == None): 100% live desktop shines through! We paint a nearly
-        //   invisible alpha=1 hit-catch layer so macOS WindowServer reliably delivers all mouse events.
-        // - In Standalone Stitched Editor: dark studio backdrop behind the long image.
-        if state.is_standalone_image {
-            ui.painter()
-                .rect_filled(viewport_rect, 0.0, Color32::from_rgba_unmultiplied(14, 16, 22, 232));
-        } else {
-            ui.painter()
-                .rect_filled(viewport_rect, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 1));
-        }
-
-        // Paint ONLY the locked captured image clipped cleanly to `selection` (never re-captures on move/crop!)
-        let img_rect_opt = state.active_image_rect(viewport_rect);
-        if let (Some(img_rect), Some(sel), Some(tex), Some(session)) =
-            (img_rect_opt, state.selection, &state.texture, &state.session)
-        {
-            let clipped_painter = ui.painter().with_clip_rect(sel);
-            clipped_painter.image(
-                tex.id(),
-                img_rect,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                Color32::WHITE,
-            );
-            for ann in &session.annotations {
-                if let Annotation::Redaction(region) = ann {
-                    if let Some((patch_rect, ptex)) = state.redaction_patches.get(&region.nonce) {
-                        let p0 = state.img_to_ui(patch_rect.x as f32, patch_rect.y as f32, img_rect);
-                        let p1 = state.img_to_ui(patch_rect.right() as f32, patch_rect.bottom() as f32, img_rect);
-                        clipped_painter.image(
-                            ptex.id(),
-                            Rect::from_two_pos(p0, p1),
-                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
-                    }
-                }
-            }
-        }
-
-        // Fullscreen pointer interaction layer
+        // 3. Process ALL pointer hover / click / drag / resize / draw input FIRST so image,
+        //    redactions, annotations, and selection border are painted from the EXACT SAME state
+        //    in a single synchronized frame (ZERO 1-frame drag lag or content drifting!).
         let interact_resp = ui.interact(
             viewport_rect,
             ui.scope_id().with("nullshot_canvas_interact"),
@@ -835,13 +766,13 @@ pub fn show_capture_overlay(
         );
         let pointer_pos = vp_ctx.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
 
-        // Live window + UI element hover snapping in Stage 1 (0 full-screen capture!)
         if state.session.is_none() && state.drag_mode == DragMode::None && !state.is_standalone_image {
             if let Some(pos) = pointer_pos {
-                state.update_hover_snap(platform, pos, viewport_rect);
+                state.update_hover_snap(platform, pos, win_origin, viewport_rect);
             }
         }
 
+        let pre_img_rect = state.active_image_rect(viewport_rect);
         let canvas_has_pointer = interact_resp.hovered()
             || interact_resp.dragged()
             || interact_resp.drag_stopped()
@@ -849,7 +780,7 @@ pub fn show_capture_overlay(
         if canvas_has_pointer {
             if interact_resp.drag_started() {
                 if let Some(pos) = interact_resp.interact_pointer_pos() {
-                    if let (Some(sel), Some(img_rect)) = (state.selection, img_rect_opt) {
+                    if let (Some(sel), Some(img_rect)) = (state.selection, pre_img_rect) {
                         let mut hit_handle = None;
                         for (h, hpos) in handle_positions(sel) {
                             if pos.distance(hpos) <= 9.0 {
@@ -863,7 +794,7 @@ pub fn show_capture_overlay(
                             state.drag_mode = DragMode::MovingSelection {
                                 offset: pos - sel.min,
                             };
-                        } else if state.active_tool != ToolKind::Select && img_rect.contains(pos) {
+                        } else if state.active_tool != ToolKind::Select && sel.contains(pos) {
                             let img_pt = state.ui_to_img(pos, img_rect);
                             if state.active_tool == ToolKind::Freehand {
                                 state.freehand_pts = vec![img_pt];
@@ -871,7 +802,6 @@ pub fn show_capture_overlay(
                             state.live_drag_end = Some(img_pt);
                             state.drag_mode = DragMode::Drawing { start_img: img_pt };
                         } else if !state.is_standalone_image {
-                            // Start a brand-new live selection anywhere outside the locked box
                             state.session = None;
                             state.capture_origin_rect = None;
                             state.texture = None;
@@ -899,7 +829,6 @@ pub fn show_capture_overlay(
                                 let ny = (pos.y - offset.y).clamp(viewport_rect.top(), viewport_rect.bottom() - size.y);
                                 let delta = Pos2::new(nx, ny) - sel.min;
                                 state.selection = Some(sel.translate(delta));
-                                // Translate the locked snapshot frame together so image & annotations stay 100% frozen!
                                 if let Some(orig) = state.capture_origin_rect {
                                     state.capture_origin_rect = Some(orig.translate(delta));
                                 }
@@ -907,7 +836,6 @@ pub fn show_capture_overlay(
                         }
                         DragMode::Resizing { handle } => {
                             if let Some(mut sel) = state.selection {
-                                // Clamp crop handles inside the locked captured frame (non-destructive crop!)
                                 let bounds = state.capture_origin_rect.unwrap_or(viewport_rect);
                                 match handle {
                                     ResizeHandle::TopLeft => {
@@ -943,7 +871,7 @@ pub fn show_capture_overlay(
                             }
                         }
                         DragMode::Drawing { .. } => {
-                            if let Some(img_rect) = img_rect_opt {
+                            if let Some(img_rect) = pre_img_rect {
                                 let img_pt = state.ui_to_img(pos, img_rect);
                                 if state.active_tool == ToolKind::Freehand {
                                     state.freehand_pts.push(img_pt);
@@ -964,12 +892,14 @@ pub fn show_capture_overlay(
                         state.selection = chosen;
 
                         if let Some(sel) = chosen {
+                            let disp_x = (win_origin.x - state.display.logical_x) + sel.left();
+                            let disp_y = (win_origin.y - state.display.logical_y) + sel.top();
                             match state.intent {
                                 CaptureIntent::ScrollCapture => {
                                     outcome = OverlayOutcome::StartScroll {
                                         display_id: state.display.id,
-                                        logical_x: sel.left(),
-                                        logical_y: sel.top(),
+                                        logical_x: disp_x,
+                                        logical_y: disp_y,
                                         logical_w: sel.width(),
                                         logical_h: sel.height(),
                                         auto_scroll: false,
@@ -979,8 +909,8 @@ pub fn show_capture_overlay(
                                 CaptureIntent::Record(fmt) => {
                                     outcome = OverlayOutcome::StartRecord {
                                         display_id: state.display.id,
-                                        logical_x: sel.left(),
-                                        logical_y: sel.top(),
+                                        logical_x: disp_x,
+                                        logical_y: disp_y,
                                         logical_w: sel.width(),
                                         logical_h: sel.height(),
                                         format: fmt,
@@ -989,21 +919,18 @@ pub fn show_capture_overlay(
                                     return;
                                 }
                                 CaptureIntent::QuickOcr => {
-                                    if state.capture_selected_region(platform, sel) {
+                                    if state.capture_selected_region(platform, sel, win_origin) {
                                         state.trigger_async_full_ocr(platform, &vp_ctx, true);
                                     }
                                     state.intent = CaptureIntent::Standard;
                                 }
                                 CaptureIntent::Standard => {
-                                    // Capture ONLY the exact selected region!
-                                    state.capture_selected_region(platform, sel);
+                                    state.capture_selected_region(platform, sel, win_origin);
                                 }
                             }
                         }
                     }
-                    DragMode::MovingSelection { .. } | DragMode::Resizing { .. } => {
-                        // Snapshot stays 100% locked — never re-captures live pixels behind the box!
-                    }
+                    DragMode::MovingSelection { .. } | DragMode::Resizing { .. } => {}
                     DragMode::Drawing { start_img } => {
                         let end_img = state.live_drag_end.unwrap_or(start_img);
                         let min_x = start_img.0.min(end_img.0).round() as i32;
@@ -1075,16 +1002,17 @@ pub fn show_capture_overlay(
             } else if interact_resp.clicked() {
                 if let Some(pos) = interact_resp.interact_pointer_pos() {
                     if state.session.is_none() {
-                        // Single-click directly captures the snapped window / UI element!
                         if let Some(target) = state.hovered_target.clone() {
                             let sel = target.rect;
                             state.selection = Some(sel);
+                            let disp_x = (win_origin.x - state.display.logical_x) + sel.left();
+                            let disp_y = (win_origin.y - state.display.logical_y) + sel.top();
                             match state.intent {
                                 CaptureIntent::ScrollCapture => {
                                     outcome = OverlayOutcome::StartScroll {
                                         display_id: state.display.id,
-                                        logical_x: sel.left(),
-                                        logical_y: sel.top(),
+                                        logical_x: disp_x,
+                                        logical_y: disp_y,
                                         logical_w: sel.width(),
                                         logical_h: sel.height(),
                                         auto_scroll: false,
@@ -1094,8 +1022,8 @@ pub fn show_capture_overlay(
                                 CaptureIntent::Record(fmt) => {
                                     outcome = OverlayOutcome::StartRecord {
                                         display_id: state.display.id,
-                                        logical_x: sel.left(),
-                                        logical_y: sel.top(),
+                                        logical_x: disp_x,
+                                        logical_y: disp_y,
                                         logical_w: sel.width(),
                                         logical_h: sel.height(),
                                         format: fmt,
@@ -1104,17 +1032,17 @@ pub fn show_capture_overlay(
                                     return;
                                 }
                                 CaptureIntent::QuickOcr => {
-                                    if state.capture_selected_region(platform, sel) {
+                                    if state.capture_selected_region(platform, sel, win_origin) {
                                         state.trigger_async_full_ocr(platform, &vp_ctx, true);
                                     }
                                     state.intent = CaptureIntent::Standard;
                                 }
                                 CaptureIntent::Standard => {
-                                    state.capture_selected_region(platform, sel);
+                                    state.capture_selected_region(platform, sel, win_origin);
                                 }
                             }
                         }
-                    } else if let Some(img_rect) = img_rect_opt {
+                    } else if let Some(img_rect) = pre_img_rect {
                         if img_rect.contains(pos) {
                             let img_pt = state.ui_to_img(pos, img_rect);
                             match state.active_tool {
@@ -1139,6 +1067,81 @@ pub fn show_capture_overlay(
                                 _ => {}
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        // 4. Upload captured region & new redaction patch textures AFTER input processing
+        if let Some(session) = &state.session {
+            if state.texture.is_none() {
+                let base = &session.base_image;
+                let color_img = ColorImage::from_rgba_unmultiplied(
+                    [base.width as usize, base.height as usize],
+                    &base.pixels,
+                );
+                state.texture = Some(vp_ctx.load_texture(
+                    "nullshot_region_base_tex",
+                    color_img,
+                    TextureOptions::LINEAR,
+                ));
+            }
+            for ann in &session.annotations {
+                if let Annotation::Redaction(region) = ann {
+                    if !state.redaction_patches.contains_key(&region.nonce) {
+                        if let Some((patch_rect, patch_img)) =
+                            render_redaction_patch(&session.base_image, region, false)
+                        {
+                            let color_img = ColorImage::from_rgba_unmultiplied(
+                                [patch_img.width as usize, patch_img.height as usize],
+                                &patch_img.pixels,
+                            );
+                            let tex = vp_ctx.load_texture(
+                                format!(
+                                    "nullshot_redact_{:02x}{:02x}",
+                                    region.nonce[0], region.nonce[1]
+                                ),
+                                color_img,
+                                TextureOptions::NEAREST,
+                            );
+                            state.redaction_patches.insert(region.nonce, (patch_rect, tex));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Paint EVERYTHING in one synchronized pass from finalized `img_rect_opt` and `state.selection`
+        if state.is_standalone_image {
+            ui.painter()
+                .rect_filled(viewport_rect, 0.0, Color32::from_rgba_unmultiplied(14, 16, 22, 232));
+        } else {
+            ui.painter()
+                .rect_filled(viewport_rect, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 1));
+        }
+
+        let img_rect_opt = state.active_image_rect(viewport_rect);
+        if let (Some(img_rect), Some(sel), Some(tex), Some(session)) =
+            (img_rect_opt, state.selection, &state.texture, &state.session)
+        {
+            let clipped_painter = ui.painter().with_clip_rect(sel);
+            clipped_painter.image(
+                tex.id(),
+                img_rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            for ann in &session.annotations {
+                if let Annotation::Redaction(region) = ann {
+                    if let Some((patch_rect, ptex)) = state.redaction_patches.get(&region.nonce) {
+                        let p0 = state.img_to_ui(patch_rect.x as f32, patch_rect.y as f32, img_rect);
+                        let p1 = state.img_to_ui(patch_rect.right() as f32, patch_rect.bottom() as f32, img_rect);
+                        clipped_painter.image(
+                            ptex.id(),
+                            Rect::from_two_pos(p0, p1),
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
                     }
                 }
             }

@@ -910,6 +910,14 @@ void ns_enhance_overlay_windows(void) {
                 win.collectionBehavior |=
                     NSWindowCollectionBehaviorCanJoinAllSpaces |
                     NSWindowCollectionBehaviorFullScreenAuxiliary;
+                if ([win.title isEqualToString:@"NullShot Capture"]) {
+                    // Place above macOS menu bar & Dock so (0, 0) matches display (0, 0) with 0px offset!
+                    win.level = NSScreenSaverWindowLevel;
+                    NSScreen *scr = win.screen ?: [NSScreen mainScreen];
+                    if (scr) {
+                        [win setFrame:scr.frame display:YES];
+                    }
+                }
             } else if ((win.styleMask & NSWindowStyleMaskTitled) != 0) {
                 win.opaque = YES;
             }

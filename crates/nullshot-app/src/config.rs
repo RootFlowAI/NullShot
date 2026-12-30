@@ -1,0 +1,129 @@
+use crate::overlay::RedactionUiSettings;
+use crate::theme::AppearancePreference;
+use core_redact::RedactionMode;
+use platform_api::RecordingFormat;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+pub fn default_downloads_dir() -> PathBuf {
+    directories::UserDirs::new()
+        .and_then(|u| u.download_dir().map(|d| d.to_path_buf()))
+        .or_else(|| {
+            directories::UserDirs::new().map(|u| u.home_dir().join("Downloads"))
+        })
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn config_file_path() -> Option<PathBuf> {
+    directories::ProjectDirs::from("com", "nullshot", "NullShot")
+        .map(|p| p.config_dir().join("config.json"))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    pub save_dir: PathBuf,
+    pub appearance_pref: String,
+    pub redact_mode: RedactionMode,
+    pub redact_block_size: u32,
+    pub redact_safe_padding_px: i32,
+    pub redact_snap_to_ocr: bool,
+    pub redact_length_jitter_px: u32,
+    pub record_format: RecordingFormat,
+    pub record_fps: u32,
+    pub record_audio: bool,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        let r = RedactionUiSettings::default();
+        Self {
+            save_dir: default_downloads_dir(),
+            appearance_pref: "system".into(),
+            redact_mode: r.mode,
+            redact_block_size: r.block_size,
+            redact_safe_padding_px: r.safe_padding_px,
+            redact_snap_to_ocr: r.snap_to_ocr,
+            redact_length_jitter_px: r.length_jitter_px,
+            record_format: RecordingFormat::Mp4,
+            record_fps: 30,
+            record_audio: false,
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn load() -> Self {
+        let Some(path) = config_file_path() else {
+            return Self::default();
+        };
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        let mut cfg: Self = serde_json::from_str(&raw).unwrap_or_default();
+        if !cfg.save_dir.exists() {
+            cfg.save_dir = default_downloads_dir();
+        }
+        cfg
+    }
+
+    pub fn save(&self) {
+        let Some(path) = config_file_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(path, json);
+        }
+    }
+
+    pub fn appearance_enum(&self) -> AppearancePreference {
+        match self.appearance_pref.as_str() {
+            "light" => AppearancePreference::Light,
+            "dark" => AppearancePreference::Dark,
+            _ => AppearancePreference::System,
+        }
+    }
+
+    pub fn set_appearance_enum(&mut self, pref: AppearancePreference) {
+        self.appearance_pref = match pref {
+            AppearancePreference::System => "system",
+            AppearancePreference::Light => "light",
+            AppearancePreference::Dark => "dark",
+        }
+        .into();
+    }
+
+    pub fn to_redact_settings(&self) -> RedactionUiSettings {
+        RedactionUiSettings {
+            mode: self.redact_mode,
+            block_size: self.redact_block_size,
+            safe_padding_px: self.redact_safe_padding_px,
+            snap_to_ocr: self.redact_snap_to_ocr,
+            length_jitter_px: self.redact_length_jitter_px,
+            solid_color: [16, 18, 24, 255],
+        }
+    }
+}
+
+/// Formats a path cleanly with `~/` prefix when inside the user's home directory.
+pub fn display_short_path(path: &std::path::Path) -> String {
+    if let Some(home) = directories::UserDirs::new().map(|u| u.home_dir().to_path_buf()) {
+        if let Ok(rel) = path.strip_prefix(&home) {
+            return format!("~/{}", rel.display());
+        }
+    }
+    path.display().to_string()
+}
+
+pub fn open_folder_in_file_manager(path: &std::path::Path) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(path).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer").arg(path).spawn();
+    }
+}

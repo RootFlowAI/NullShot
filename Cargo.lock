@@ -2573,6 +2573,7 @@ dependencies = [
  "resvg",
  "rfd",
  "serde",
+ "serde_json",
  "tracing",
  "tracing-subscriber",
  "tray-icon",

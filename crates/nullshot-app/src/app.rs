@@ -1,3 +1,6 @@
+use crate::config::{
+    AppConfig, default_downloads_dir, display_short_path, open_folder_in_file_manager,
+};
 use crate::icons::{IconKind, draw_icon};
 use crate::overlay::{
     CaptureIntent, CaptureOverlayState, OverlayOutcome, RedactionUiSettings, show_capture_overlay,
@@ -43,6 +46,7 @@ pub struct NullShotApp {
     record_fps: u32,
     record_audio: bool,
     record_format: RecordingFormat,
+    save_dir: PathBuf,
     last_message: String,
     recent_outputs: Vec<String>,
     /// Live miniature visual preview of the currently selected Anti-AI redaction mode.
@@ -52,7 +56,8 @@ pub struct NullShotApp {
 
 impl NullShotApp {
     pub fn new(cc: &eframe::CreationContext<'_>, platform: Arc<dyn PlatformBackend>) -> Self {
-        let appearance_pref = AppearancePreference::System;
+        let cfg = AppConfig::load();
+        let appearance_pref = cfg.appearance_enum();
         let appearance = resolve_appearance(appearance_pref, &cc.egui_ctx);
         apply_global_style(&cc.egui_ctx, appearance);
         let tray_hotkeys = TrayAndHotkeys::init(cc.egui_ctx.clone());
@@ -69,15 +74,33 @@ impl NullShotApp {
             next_pin_id: 1,
             scroll_session: None,
             recording_hud: None,
-            default_redact: RedactionUiSettings::default(),
-            record_fps: 30,
-            record_audio: false,
-            record_format: RecordingFormat::Mp4,
+            default_redact: cfg.to_redact_settings(),
+            record_fps: cfg.record_fps,
+            record_audio: cfg.record_audio,
+            record_format: cfg.record_format,
+            save_dir: cfg.save_dir,
             last_message: "就绪 · 关闭窗口后自动常驻菜单栏".into(),
             recent_outputs: Vec::new(),
             preview_cache_key: None,
             preview_tex: None,
         }
+    }
+
+    fn persist_config(&self) {
+        let mut cfg = AppConfig {
+            save_dir: self.save_dir.clone(),
+            appearance_pref: String::new(),
+            redact_mode: self.default_redact.mode,
+            redact_block_size: self.default_redact.block_size,
+            redact_safe_padding_px: self.default_redact.safe_padding_px,
+            redact_snap_to_ocr: self.default_redact.snap_to_ocr,
+            redact_length_jitter_px: self.default_redact.length_jitter_px,
+            record_format: self.record_format,
+            record_fps: self.record_fps,
+            record_audio: self.record_audio,
+        };
+        cfg.set_appearance_enum(self.appearance_pref);
+        cfg.save();
     }
 
     fn push_history(&mut self, msg: String) {
@@ -118,6 +141,7 @@ impl NullShotApp {
                     img,
                     intent,
                     self.default_redact.clone(),
+                    self.save_dir.clone(),
                 ));
                 self.platform.enhance_overlay_windows();
                 ctx.request_repaint();
@@ -139,9 +163,8 @@ impl NullShotApp {
             chrono::Local::now().format("%Y%m%d_%H%M%S"),
             ext
         );
-        directories::UserDirs::new()
-            .and_then(|u| u.desktop_dir().map(|d| d.join(&fname)))
-            .unwrap_or_else(|| PathBuf::from(&fname))
+        let _ = std::fs::create_dir_all(&self.save_dir);
+        self.save_dir.join(&fname)
     }
 
     fn process_commands(&mut self, ctx: &egui::Context) {
@@ -312,6 +335,7 @@ impl NullShotApp {
                             display,
                             stitched,
                             self.default_redact.clone(),
+                            self.save_dir.clone(),
                         ));
                     }
                 }
@@ -465,6 +489,7 @@ impl eframe::App for NullShotApp {
                                 AppearancePreference::Dark => AppearancePreference::System,
                             };
                             self.sync_system_appearance(&ctx);
+                            self.persist_config();
                         }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -598,7 +623,7 @@ impl NullShotApp {
             ui.add_space(10.0);
             inset_divider(ui, p);
             ui.add_space(9.0);
-            segmented_control(
+            if segmented_control(
                 ui,
                 &mut self.default_redact.mode,
                 &[
@@ -610,7 +635,9 @@ impl NullShotApp {
                 ],
                 p,
                 true,
-            );
+            ) {
+                self.persist_config();
+            }
             ui.add_space(9.0);
         });
 
@@ -663,27 +690,33 @@ impl NullShotApp {
 
         inset_group(ui, p, |ui| {
             setting_row(ui, "输出格式", Some("MP4 走硬件编码，GIF 适合短动图分享"), p, |ui| {
-                segmented_control(
+                if segmented_control(
                     ui,
                     &mut self.record_format,
                     &[("MP4 (H.264)", RecordingFormat::Mp4), ("GIF", RecordingFormat::Gif)],
                     p,
                     false,
-                );
+                ) {
+                    self.persist_config();
+                }
             });
             inset_divider(ui, p);
             setting_row(ui, "录制帧率", None, p, |ui| {
-                segmented_control(
+                if segmented_control(
                     ui,
                     &mut self.record_fps,
                     &[("15", 15), ("30", 30), ("60 FPS", 60)],
                     p,
                     false,
-                );
+                ) {
+                    self.persist_config();
+                }
             });
             inset_divider(ui, p);
             setting_row(ui, "录制系统音频", Some("同步采集桌面应用声音（仅 MP4）"), p, |ui| {
-                mac_toggle(ui, &mut self.record_audio, p);
+                if mac_toggle(ui, &mut self.record_audio, p).changed() {
+                    self.persist_config();
+                }
             });
         });
     }
@@ -704,7 +737,37 @@ impl NullShotApp {
         ui.add_space(14.0);
 
         let has_perm = self.platform.check_screen_permission();
+        let short_dir = display_short_path(&self.save_dir);
+        let default_dl = default_downloads_dir();
+        let is_custom_dir = self.save_dir != default_dl;
+
         inset_group(ui, p, |ui| {
+            setting_row(ui, "默认保存位置", Some(&short_dir), p, |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if ui.button("选择文件夹…").clicked() {
+                    if let Some(folder) = rfd::FileDialog::new()
+                        .set_title("选择 NullShot 默认保存文件夹")
+                        .set_directory(&self.save_dir)
+                        .pick_folder()
+                    {
+                        self.save_dir = folder;
+                        self.persist_config();
+                        self.last_message = format!(
+                            "默认保存位置已更新为 {}",
+                            display_short_path(&self.save_dir)
+                        );
+                    }
+                }
+                if ui.button("打开").clicked() {
+                    open_folder_in_file_manager(&self.save_dir);
+                }
+                if is_custom_dir && ui.button("默认").on_hover_text("恢复为 ~/Downloads").clicked() {
+                    self.save_dir = default_dl.clone();
+                    self.persist_config();
+                    self.last_message = "已恢复默认保存位置为 ~/Downloads".into();
+                }
+            });
+            inset_divider(ui, p);
             setting_row(ui, "屏幕录制权限", Some("截图、滚动拼接与硬件录屏必需"), p, |ui| {
                 if has_perm {
                     ui.label(egui::RichText::new("已授权").size(12.0).color(p.green));
@@ -728,6 +791,7 @@ impl NullShotApp {
                 ) {
                     self.appearance_pref = pref;
                     self.sync_system_appearance(ui.ctx());
+                    self.persist_config();
                 }
             });
         });

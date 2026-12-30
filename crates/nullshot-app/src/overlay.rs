@@ -125,6 +125,7 @@ pub struct CaptureOverlayState {
     pub barcode_summary: Option<String>,
     pub toast: Option<String>,
     pub record_format_choice: RecordingFormat,
+    pub save_dir: std::path::PathBuf,
 }
 
 impl CaptureOverlayState {
@@ -134,6 +135,7 @@ impl CaptureOverlayState {
         image: RgbaImage,
         intent: CaptureIntent,
         default_redact: RedactionUiSettings,
+        save_dir: std::path::PathBuf,
     ) -> Self {
         let record_format_choice = match intent {
             CaptureIntent::Record(fmt) => fmt,
@@ -165,6 +167,7 @@ impl CaptureOverlayState {
             barcode_summary: None,
             toast: None,
             record_format_choice,
+            save_dir,
         }
     }
 
@@ -172,6 +175,7 @@ impl CaptureOverlayState {
         display: DisplayInfo,
         stitched_image: RgbaImage,
         default_redact: RedactionUiSettings,
+        save_dir: std::path::PathBuf,
     ) -> Self {
         let mut s = Self::new_display_capture(
             display,
@@ -179,6 +183,7 @@ impl CaptureOverlayState {
             stitched_image,
             CaptureIntent::Standard,
             default_redact,
+            save_dir,
         );
         s.is_standalone_image = true;
         s.toast = Some("长图拼接完成，可继续标注 / 防 AI 打码 / 复制或保存".into());
@@ -1298,9 +1303,8 @@ pub fn show_capture_overlay(
                                             "NullShot_{}.png",
                                             chrono::Local::now().format("%Y%m%d_%H%M%S")
                                         );
-                                        let save_path = directories::UserDirs::new()
-                                            .and_then(|u| u.desktop_dir().map(|d| d.join(&default_name)))
-                                            .unwrap_or_else(|| std::path::PathBuf::from(&default_name));
+                                        let _ = std::fs::create_dir_all(&state.save_dir);
+                                        let save_path = state.save_dir.join(&default_name);
                                         if std::fs::write(&save_path, png).is_ok() {
                                             outcome = OverlayOutcome::SavedToFile(
                                                 save_path.display().to_string(),

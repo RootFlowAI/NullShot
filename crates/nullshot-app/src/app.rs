@@ -340,9 +340,29 @@ impl eframe::App for NullShotApp {
             .frame(
                 egui::Frame::new()
                     .fill(palette::BG_CANVAS)
-                    .inner_margin(egui::Margin::symmetric(22, 18)),
+                    .inner_margin(egui::Margin {
+                        left: 22,
+                        right: 22,
+                        top: 10,
+                        bottom: 16,
+                    }),
             )
             .show(ui, |ui| {
+                // ── Seamless macOS Draggable Titlebar Strip (Traffic lights sit cleanly on left) ──
+                let title_rect = Rect::from_min_size(
+                    ui.cursor().min,
+                    Vec2::new(ui.available_width(), 24.0),
+                );
+                let title_drag = ui.interact(
+                    title_rect,
+                    ui.scope_id().with("hub_titlebar_drag"),
+                    Sense::drag(),
+                );
+                if title_drag.drag_started() {
+                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                }
+                ui.add_space(22.0);
+
                 // ── Top Brand Bar ────────────────────────────────────────────
                 let has_perm = self.platform.check_screen_permission();
                 ui.horizontal(|ui| {
@@ -394,16 +414,16 @@ impl eframe::App for NullShotApp {
 
                         if has_perm {
                             egui::Frame::new()
-                                .fill(Color32::from_rgba_unmultiplied(16, 185, 129, 20))
+                                .fill(Color32::from_rgba_unmultiplied(16, 185, 129, 18))
                                 .corner_radius(CornerRadius::same(8))
                                 .stroke(Stroke::new(
                                     1.0,
-                                    Color32::from_rgba_unmultiplied(16, 185, 129, 60),
+                                    Color32::from_rgba_unmultiplied(16, 185, 129, 55),
                                 ))
                                 .inner_margin(egui::Margin::symmetric(9, 4))
                                 .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
                                         let (d, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
                                         ui.painter().circle_filled(d.center(), 3.2, palette::ACCENT_EMERALD);
                                         ui.label(
@@ -426,7 +446,7 @@ impl eframe::App for NullShotApp {
                     });
                 });
 
-                ui.add_space(16.0);
+                ui.add_space(14.0);
 
                 // ── 4 Primary Action Tiles ───────────────────────────────────
                 ui.columns(4, |cols| {
@@ -472,12 +492,12 @@ impl eframe::App for NullShotApp {
                     }
                 });
 
-                ui.add_space(14.0);
+                ui.add_space(12.0);
 
-                // ── Anti-AI Redaction Engine Card ────────────────────────────
+                // ── Full-Width Anti-AI Redaction Engine Card ─────────────────
                 surface_card(ui, |ui| {
                     ui.horizontal(|ui| {
-                        let (icon_r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                        let (icon_r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
                         draw_icon(ui.painter(), icon_r, IconKind::AutoShield, palette::ACCENT_EMERALD);
                         ui.label(
                             egui::RichText::new("防 AI 不可逆打码引擎")
@@ -485,20 +505,22 @@ impl eframe::App for NullShotApp {
                                 .size(13.0)
                                 .color(palette::TEXT_PRIMARY),
                         );
-                        egui::Frame::new()
-                            .fill(Color32::from_rgba_unmultiplied(16, 185, 129, 20))
-                            .corner_radius(CornerRadius::same(5))
-                            .inner_margin(egui::Margin::symmetric(6, 1))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    egui::RichText::new("零互信息 · 元数据净化")
-                                        .size(10.5)
-                                        .color(Color32::from_rgb(110, 231, 183)),
-                                );
-                            });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            egui::Frame::new()
+                                .fill(Color32::from_rgba_unmultiplied(16, 185, 129, 18))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(egui::Margin::symmetric(8, 2))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new("零互信息 · 元数据净化")
+                                            .size(10.5)
+                                            .color(Color32::from_rgb(110, 231, 183)),
+                                    );
+                                });
+                        });
                     });
 
-                    ui.add_space(8.0);
+                    ui.add_space(10.0);
 
                     ui.horizontal(|ui| {
                         ui.label(
@@ -506,33 +528,40 @@ impl eframe::App for NullShotApp {
                                 .size(12.0)
                                 .color(palette::TEXT_SECONDARY),
                         );
-                        ui.add_space(4.0);
-                        segmented_control(
-                            ui,
-                            &mut self.default_redact.mode,
-                            &[
-                                ("伪马赛克", RedactionMode::FakeMosaic),
-                                ("无痕擦除", RedactionMode::SmartErase),
-                                ("伪磨砂", RedactionMode::FrostedNoise),
-                                ("语义斜纹", RedactionMode::SemanticMask),
-                                ("纯色黑块", RedactionMode::SolidBlock),
-                            ],
-                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            segmented_control(
+                                ui,
+                                &mut self.default_redact.mode,
+                                &[
+                                    ("伪马赛克", RedactionMode::FakeMosaic),
+                                    ("无痕擦除", RedactionMode::SmartErase),
+                                    ("伪磨砂", RedactionMode::FrostedNoise),
+                                    ("语义斜纹", RedactionMode::SemanticMask),
+                                    ("纯色黑块", RedactionMode::SolidBlock),
+                                ],
+                            );
+                        });
                     });
 
                     ui.add_space(8.0);
+                    subtle_divider(ui);
+                    ui.add_space(8.0);
 
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new("OCR 防漏字吸附")
-                                .size(12.0)
-                                .color(palette::TEXT_SECONDARY),
-                        );
-                        mac_toggle(ui, &mut self.default_redact.snap_to_ocr);
-
-                        ui.add_space(18.0);
+                    // Perfectly aligned 2-column grid (50% / 50%)
+                    ui.columns(2, |cols| {
+                        cols[0].horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("OCR 防漏字吸附")
+                                    .size(12.0)
+                                    .color(palette::TEXT_SECONDARY),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.add_space(8.0);
+                                mac_toggle(ui, &mut self.default_redact.snap_to_ocr);
+                            });
+                        });
                         slim_int_slider(
-                            ui,
+                            &mut cols[1],
                             "安全边距",
                             &mut self.default_redact.safe_padding_px,
                             0,
@@ -541,47 +570,56 @@ impl eframe::App for NullShotApp {
                         );
                     });
 
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
 
-                    ui.horizontal(|ui| {
-                        let mut jitter = self.default_redact.length_jitter_px as i32;
-                        slim_int_slider(ui, "防字数推断扰动", &mut jitter, 0, 36, " px");
-                        self.default_redact.length_jitter_px = jitter.max(0) as u32;
-
-                        ui.add_space(18.0);
+                    ui.columns(2, |cols| {
+                        cols[0].horizontal(|ui| {
+                            ui.scope(|ui| {
+                                ui.set_width((ui.available_width() - 8.0).max(120.0));
+                                let mut jitter = self.default_redact.length_jitter_px as i32;
+                                slim_int_slider(ui, "长度扰动", &mut jitter, 0, 36, " px");
+                                self.default_redact.length_jitter_px = jitter.max(0) as u32;
+                            });
+                        });
                         let mut block = self.default_redact.block_size as i32;
-                        slim_int_slider(ui, "马赛克颗粒", &mut block, 8, 28, " px");
+                        slim_int_slider(&mut cols[1], "马赛克颗粒", &mut block, 8, 28, " px");
                         self.default_redact.block_size = block.max(6) as u32;
                     });
                 });
 
                 ui.add_space(10.0);
 
-                // ── Hardware Screen Recording Card ───────────────────────────
+                // ── Full-Width Hardware Screen Recording Card ────────────────
                 surface_card(ui, |ui| {
                     ui.horizontal(|ui| {
-                        let (icon_r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-                        draw_icon(ui.painter(), icon_r, IconKind::Record, palette::TEXT_SECONDARY);
+                        let (icon_r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                        draw_icon(ui.painter(), icon_r, IconKind::Record, palette::ACCENT_RED);
                         ui.label(
                             egui::RichText::new("录屏输出")
                                 .strong()
                                 .size(13.0)
                                 .color(palette::TEXT_PRIMARY),
                         );
-                        ui.add_space(6.0);
+                        ui.add_space(8.0);
                         segmented_control(
                             ui,
                             &mut self.record_format,
                             &[
-                                ("MP4 硬件 H.264", RecordingFormat::Mp4),
-                                ("GIF 轻量动图", RecordingFormat::Gif),
+                                ("MP4 硬件", RecordingFormat::Mp4),
+                                ("GIF 动图", RecordingFormat::Gif),
                             ],
                         );
-                        ui.add_space(8.0);
+                        ui.add_space(10.0);
                         segmented_control(
                             ui,
                             &mut self.record_fps,
-                            &[("15", 15), ("30", 30), ("60 fps", 60)],
+                            &[("15", 15), ("30", 30), ("60", 60)],
+                        );
+                        ui.label(
+                            egui::RichText::new("FPS")
+                                .monospace()
+                                .size(10.5)
+                                .color(palette::TEXT_MUTED),
                         );
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -624,13 +662,25 @@ impl eframe::App for NullShotApp {
     }
 }
 
+fn subtle_divider(ui: &mut egui::Ui) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().line_segment(
+        [Pos2::new(r.left(), r.center().y), Pos2::new(r.right(), r.center().y)],
+        Stroke::new(1.0, palette::BORDER_HAIRLINE),
+    );
+}
+
 fn surface_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let full_w = ui.available_width();
     egui::Frame::new()
         .fill(palette::BG_SURFACE)
         .corner_radius(CornerRadius::same(13))
         .stroke(Stroke::new(1.0, palette::BORDER_HAIRLINE))
-        .inner_margin(egui::Margin::symmetric(14, 12))
-        .show(ui, add_contents);
+        .inner_margin(egui::Margin::symmetric(16, 13))
+        .show(ui, |ui| {
+            ui.set_min_width((full_w - 32.0).max(100.0));
+            add_contents(ui);
+        });
 }
 
 fn action_tile(

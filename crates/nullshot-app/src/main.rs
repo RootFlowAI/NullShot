@@ -34,10 +34,12 @@ fn main() -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("NullShot")
-            .with_inner_size([680.0, 500.0])
-            .with_min_inner_size([620.0, 440.0])
+            .with_inner_size([680.0, 508.0])
+            .with_min_inner_size([640.0, 468.0])
             .with_resizable(true)
-            .with_transparent(true),
+            .with_fullsize_content_view(true)
+            .with_title_shown(false)
+            .with_titlebar_shown(false),
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };

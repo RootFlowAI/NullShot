@@ -32,7 +32,6 @@ pub mod palette {
     pub const PILL_LIGHT_BG: Color32 = Color32::from_rgba_premultiplied(243, 244, 247, 248);
     pub const PILL_LIGHT_BORDER: Color32 = Color32::from_rgba_premultiplied(3, 5, 8, 30);
     pub const PILL_ICON_DEFAULT: Color32 = Color32::from_rgb(48, 53, 64);
-    pub const PILL_ICON_MUTED: Color32 = Color32::from_rgb(184, 190, 200);
     pub const PILL_DIVIDER: Color32 = Color32::from_rgb(226, 230, 238);
 }
 
@@ -167,7 +166,7 @@ pub fn segmented_control<T: PartialEq + Copy>(
         .stroke(Stroke::new(1.0, palette::BORDER_HAIRLINE))
         .inner_margin(egui::Margin::same(3))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 for &(label, value) in options {
                     let selected = *current == value;
@@ -217,7 +216,7 @@ pub fn segmented_control<T: PartialEq + Copy>(
     changed
 }
 
-/// Clean Apple-style slim horizontal slider with tabular readout.
+/// Clean Apple-style slim horizontal slider that cleanly right-aligns its rail and tabular value.
 pub fn slim_int_slider(
     ui: &mut Ui,
     label: &str,
@@ -234,43 +233,53 @@ pub fn slim_int_slider(
                 .size(12.0),
         );
 
-        let track_w = 96.0;
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(track_w, 20.0), Sense::click_and_drag());
-        if resp.dragged() || resp.clicked() {
-            if let Some(pos) = resp.interact_pointer_pos() {
-                let t = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
-                *value = (min as f32 + t * (max - min) as f32).round() as i32;
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // Fixed-width tabular value badge on far right
+            let val_text = format!("{value}{suffix}");
+            let (val_r, _) = ui.allocate_exact_size(Vec2::new(38.0, 18.0), Sense::hover());
+            ui.painter().text(
+                Pos2::new(val_r.right(), val_r.center().y),
+                egui::Align2::RIGHT_CENTER,
+                val_text,
+                FontId::monospace(11.5),
+                palette::TEXT_PRIMARY,
+            );
+
+            let track_w = 104.0;
+            let (rect, resp) =
+                ui.allocate_exact_size(Vec2::new(track_w, 20.0), Sense::click_and_drag());
+            if resp.dragged() || resp.clicked() {
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    let t = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+                    *value = (min as f32 + t * (max - min) as f32).round() as i32;
+                }
             }
-        }
 
-        let t = ((*value - min) as f32 / (max - min).max(1) as f32).clamp(0.0, 1.0);
-        let cy = rect.center().y;
-        let rail = Rect::from_min_max(
-            Pos2::new(rect.left(), cy - 2.0),
-            Pos2::new(rect.right(), cy + 2.0),
-        );
-        ui.painter()
-            .rect_filled(rail, 2.0, Color32::from_rgb(44, 50, 64));
+            let t = ((*value - min) as f32 / (max - min).max(1) as f32).clamp(0.0, 1.0);
+            let cy = rect.center().y;
+            let rail = Rect::from_min_max(
+                Pos2::new(rect.left(), cy - 2.0),
+                Pos2::new(rect.right(), cy + 2.0),
+            );
+            ui.painter()
+                .rect_filled(rail, 2.0, Color32::from_rgb(44, 50, 64));
 
-        let fill_x = rect.left() + t * rect.width();
-        let active_rail = Rect::from_min_max(
-            Pos2::new(rect.left(), cy - 2.0),
-            Pos2::new(fill_x, cy + 2.0),
-        );
-        ui.painter()
-            .rect_filled(active_rail, 2.0, palette::ACCENT_BLUE);
+            let fill_x = rect.left() + t * rect.width();
+            let active_rail = Rect::from_min_max(
+                Pos2::new(rect.left(), cy - 2.0),
+                Pos2::new(fill_x, cy + 2.0),
+            );
+            ui.painter()
+                .rect_filled(active_rail, 2.0, palette::ACCENT_BLUE);
 
-        let knob = Pos2::new(fill_x, cy);
-        ui.painter().circle_filled(knob, 6.0, Color32::WHITE);
-        ui.painter()
-            .circle_stroke(knob, 6.0, Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 0, 0, 70)));
-
-        ui.label(
-            egui::RichText::new(format!("{value}{suffix}"))
-                .color(palette::TEXT_PRIMARY)
-                .monospace()
-                .size(11.5),
-        );
+            let knob = Pos2::new(fill_x, cy);
+            ui.painter().circle_filled(knob, 5.8, Color32::WHITE);
+            ui.painter().circle_stroke(
+                knob,
+                5.8,
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 0, 0, 80)),
+            );
+        });
     });
 }
 

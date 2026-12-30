@@ -316,4 +316,27 @@ pub trait PlatformBackend: Send + Sync {
     /// Registers a callback invoked when the OS asks to reopen the app (e.g. clicking macOS Dock icon
     /// or re-launching the app bundle while its main window is hidden in the menu bar).
     fn register_reopen_handler(&self, _handler: Box<dyn Fn() + Send + Sync>) {}
+
+    /// Shows native OS non-activating floating recording HUD + click-through red boundary frame.
+    /// Returns `true` if handled natively (caller skips winit child viewports).
+    #[allow(clippy::too_many_arguments)]
+    fn show_native_recording_hud(
+        &self,
+        _global_x: f32,
+        _global_y: f32,
+        _logical_w: f32,
+        _logical_h: f32,
+        _format: RecordingFormat,
+        _live_redaction_count: usize,
+        _has_watermark: bool,
+        _on_action: Box<dyn Fn(u8) + Send + Sync>,
+    ) -> bool {
+        false
+    }
+
+    /// Updates native recording HUD timer, frame count, and pause state.
+    fn update_native_recording_hud(&self, _elapsed_ms: u64, _frames_written: u64, _is_paused: bool) {}
+
+    /// Dismisses native recording HUD + click-through red boundary frame.
+    fn hide_native_recording_hud(&self) {}
 }

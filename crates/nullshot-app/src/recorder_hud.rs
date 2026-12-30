@@ -17,6 +17,7 @@ pub struct ActiveRecordingHud {
     pub format: RecordingFormat,
     pub live_redaction_count: usize,
     pub has_watermark: bool,
+    pub native_mode: bool,
     pub enhanced_frames: u8,
     pub last_front_keepalive: Instant,
 }

@@ -188,7 +188,7 @@ impl NullShotApp {
         self.overlay.is_some()
             || !self.pins.is_empty()
             || self.scroll_session.is_some()
-            || self.recording_hud.is_some()
+            || self.recording_hud.as_ref().is_some_and(|h| !h.native_mode)
             || self.cleanup_frames > 0
     }
 
@@ -261,8 +261,12 @@ impl NullShotApp {
 
     fn stop_active_recording(&mut self, ctx: &egui::Context) {
         if let Some(hud) = self.recording_hud.take() {
-            self.close_child_viewport(ctx, hud.viewport_id);
-            self.close_child_viewport(ctx, hud.frame_viewport_id);
+            if hud.native_mode {
+                self.platform.hide_native_recording_hud();
+            } else {
+                self.close_child_viewport(ctx, hud.viewport_id);
+                self.close_child_viewport(ctx, hud.frame_viewport_id);
+            }
             match self.platform.stop_recording() {
                 Ok(path) => {
                     self.push_history(format!("录屏已保存: {}", path.display()));
@@ -271,6 +275,23 @@ impl NullShotApp {
                     self.last_message = format!("停止录屏失败: {e}");
                 }
             }
+        }
+    }
+
+    fn toggle_pause_recording(&mut self) {
+        if self.recording_hud.is_some() {
+            let st = self.platform.recording_status();
+            if st.is_paused {
+                let _ = self.platform.resume_recording();
+            } else {
+                let _ = self.platform.pause_recording();
+            }
+            let updated = self.platform.recording_status();
+            self.platform.update_native_recording_hud(
+                updated.elapsed_ms,
+                updated.frames_written,
+                updated.is_paused,
+            );
         }
     }
 
@@ -294,6 +315,9 @@ impl NullShotApp {
                         self.launch_capture(ctx, CaptureIntent::Record(RecordingFormat::Gif));
                     }
                 }
+                AppCommand::TogglePauseRecording => {
+                    self.toggle_pause_recording();
+                }
                 AppCommand::StopRecording => {
                     self.stop_active_recording(ctx);
                 }
@@ -310,6 +334,7 @@ impl NullShotApp {
                         s.cancel();
                     }
                     if self.recording_hud.take().is_some() {
+                        self.platform.hide_native_recording_hud();
                         let _ = self.platform.stop_recording();
                     }
                     ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -474,6 +499,27 @@ impl NullShotApp {
                             } else {
                                 (dy + dh - 72.0).max(dy + 48.0)
                             };
+                            let action_tx = self.tray_hotkeys.tx.clone();
+                            let action_ctx = ctx.clone();
+                            let native_mode = self.platform.show_native_recording_hud(
+                                global_x,
+                                global_y,
+                                logical_w,
+                                logical_h,
+                                format,
+                                redaction_count,
+                                has_wm,
+                                Box::new(move |act| {
+                                    let cmd = if act == 1 {
+                                        AppCommand::TogglePauseRecording
+                                    } else {
+                                        AppCommand::StopRecording
+                                    };
+                                    let _ = action_tx.send(cmd);
+                                    action_ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
+                                    action_ctx.request_repaint();
+                                }),
+                            );
                             self.recording_hud = Some(ActiveRecordingHud {
                                 viewport_id: egui::ViewportId::from_hash_of(format!(
                                     "nullshot_rec_hud_{seq}"
@@ -486,10 +532,13 @@ impl NullShotApp {
                                 format,
                                 live_redaction_count: redaction_count,
                                 has_watermark: has_wm,
+                                native_mode,
                                 enhanced_frames: 0,
                                 last_front_keepalive: Instant::now(),
                             });
-                            self.platform.enhance_overlay_windows();
+                            if !native_mode {
+                                self.platform.enhance_overlay_windows();
+                            }
                             self.last_message = if has_wm {
                                 format!("正在录制 {:?}（已实时叠加防泄密水印）...", format)
                             } else {
@@ -566,30 +615,41 @@ impl NullShotApp {
         }
 
         if let Some(mut hud) = self.recording_hud.take() {
-            let vp_id = hud.viewport_id;
-            let frame_vp_id = hud.frame_viewport_id;
-            match show_recording_hud(ctx, &mut hud, &self.platform) {
-                RecordHudAction::Continue => {
-                    self.recording_hud = Some(hud);
-                }
-                RecordHudAction::TogglePause => {
-                    let st = self.platform.recording_status();
-                    if st.is_paused {
-                        let _ = self.platform.resume_recording();
-                    } else {
-                        let _ = self.platform.pause_recording();
+            if hud.native_mode {
+                let st = self.platform.recording_status();
+                self.platform.update_native_recording_hud(
+                    st.elapsed_ms,
+                    st.frames_written,
+                    st.is_paused,
+                );
+                ctx.request_repaint_after(Duration::from_millis(200));
+                self.recording_hud = Some(hud);
+            } else {
+                let vp_id = hud.viewport_id;
+                let frame_vp_id = hud.frame_viewport_id;
+                match show_recording_hud(ctx, &mut hud, &self.platform) {
+                    RecordHudAction::Continue => {
+                        self.recording_hud = Some(hud);
                     }
-                    self.recording_hud = Some(hud);
-                }
-                RecordHudAction::Stop => {
-                    self.close_child_viewport(ctx, vp_id);
-                    self.close_child_viewport(ctx, frame_vp_id);
-                    match self.platform.stop_recording() {
-                        Ok(path) => {
-                            self.push_history(format!("录屏已保存: {}", path.display()));
+                    RecordHudAction::TogglePause => {
+                        let st = self.platform.recording_status();
+                        if st.is_paused {
+                            let _ = self.platform.resume_recording();
+                        } else {
+                            let _ = self.platform.pause_recording();
                         }
-                        Err(e) => {
-                            self.last_message = format!("停止录屏失败: {e}");
+                        self.recording_hud = Some(hud);
+                    }
+                    RecordHudAction::Stop => {
+                        self.close_child_viewport(ctx, vp_id);
+                        self.close_child_viewport(ctx, frame_vp_id);
+                        match self.platform.stop_recording() {
+                            Ok(path) => {
+                                self.push_history(format!("录屏已保存: {}", path.display()));
+                            }
+                            Err(e) => {
+                                self.last_message = format!("停止录屏失败: {e}");
+                            }
                         }
                     }
                 }
@@ -642,6 +702,17 @@ impl eframe::App for NullShotApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.sync_system_appearance(ctx);
         self.process_commands(ctx);
+        if let Some(hud) = &self.recording_hud {
+            if hud.native_mode {
+                let st = self.platform.recording_status();
+                self.platform.update_native_recording_hud(
+                    st.elapsed_ms,
+                    st.frames_written,
+                    st.is_paused,
+                );
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
+        }
         // Official eframe 0.38 pattern: NEVER call show_viewport_immediate inside logic();
         // instead request a UI pass while the root Hub window stays hidden in the menu bar!
         if !self.hub_visible && self.has_active_child_viewports() {

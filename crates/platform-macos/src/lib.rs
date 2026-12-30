@@ -107,6 +107,19 @@ mod ffi {
         pub fn ns_activate_app();
         pub fn ns_show_main_window();
         pub fn ns_register_reopen_callback(cb: extern "C" fn());
+
+        pub fn ns_show_recording_panels(
+            global_x: f32,
+            global_y: f32,
+            logical_w: f32,
+            logical_h: f32,
+            format_label: *const c_char,
+            live_redaction_count: u32,
+            has_watermark: bool,
+            on_action: extern "C" fn(u8),
+        );
+        pub fn ns_update_recording_panels(elapsed_ms: u64, frames_written: u64, is_paused: bool);
+        pub fn ns_hide_recording_panels();
     }
 }
 
@@ -614,6 +627,60 @@ impl PlatformBackend for MacOsPlatform {
             }
         }
         unsafe { ffi::ns_register_reopen_callback(trampoline) };
+    }
+
+    fn show_native_recording_hud(
+        &self,
+        global_x: f32,
+        global_y: f32,
+        logical_w: f32,
+        logical_h: f32,
+        format: RecordingFormat,
+        live_redaction_count: usize,
+        has_watermark: bool,
+        on_action: Box<dyn Fn(u8) + Send + Sync>,
+    ) -> bool {
+        static REC_HUD_HANDLER: std::sync::OnceLock<Mutex<Option<Box<dyn Fn(u8) + Send + Sync>>>> =
+            std::sync::OnceLock::new();
+        let slot = REC_HUD_HANDLER.get_or_init(|| Mutex::new(None));
+        *slot.lock().unwrap() = Some(on_action);
+
+        extern "C" fn trampoline(action: u8) {
+            if let Some(slot) = REC_HUD_HANDLER.get() {
+                if let Ok(guard) = slot.lock() {
+                    if let Some(cb) = guard.as_ref() {
+                        cb(action);
+                    }
+                }
+            }
+        }
+
+        let fmt_cstr = CString::new(match format {
+            RecordingFormat::Mp4 => "MP4",
+            RecordingFormat::Gif => "GIF",
+        })
+        .unwrap();
+        unsafe {
+            ffi::ns_show_recording_panels(
+                global_x,
+                global_y,
+                logical_w,
+                logical_h,
+                fmt_cstr.as_ptr(),
+                live_redaction_count as u32,
+                has_watermark,
+                trampoline,
+            );
+        }
+        true
+    }
+
+    fn update_native_recording_hud(&self, elapsed_ms: u64, frames_written: u64, is_paused: bool) {
+        unsafe { ffi::ns_update_recording_panels(elapsed_ms, frames_written, is_paused) };
+    }
+
+    fn hide_native_recording_hud(&self) {
+        unsafe { ffi::ns_hide_recording_panels() };
     }
 }
 

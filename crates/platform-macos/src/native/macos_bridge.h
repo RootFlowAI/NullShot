@@ -81,4 +81,18 @@ void ns_activate_app(void);
 void ns_show_main_window(void);
 void ns_register_reopen_callback(void (*cb)(void));
 
+typedef void (*NsRecordHudActionCb)(uint8_t action); // 1 = toggle pause, 2 = stop
+void ns_show_recording_panels(
+    float global_x,
+    float global_y,
+    float logical_w,
+    float logical_h,
+    const char *format_label,
+    uint32_t live_redaction_count,
+    bool has_watermark,
+    NsRecordHudActionCb on_action
+);
+void ns_update_recording_panels(uint64_t elapsed_ms, uint64_t frames_written, bool is_paused);
+void ns_hide_recording_panels(void);
+
 #endif

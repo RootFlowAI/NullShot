@@ -1089,3 +1089,356 @@ void ns_register_reopen_callback(void (*cb)(void)) {
         }
     });
 }
+
+// ── Native Non-Activating NSPanel Recording HUD + Click-Through Red Viewfinder Frame ─────────
+// Using native AppKit NSPanel (NSWindowStyleMaskNonactivatingPanel + floatingPanel +
+// hidesOnDeactivate = NO + CGShieldingWindowLevel) guarantees the recording bar NEVER disappears
+// when clicking ANY other app or fullscreen video, can NEVER be accidentally resized, and handles
+// single-click Pause/Stop without stealing focus!
+
+@interface NullShotNonActivatingPanel : NSPanel
+@end
+
+@implementation NullShotNonActivatingPanel
+- (BOOL)canBecomeKeyWindow { return YES; }
+- (BOOL)canBecomeMainWindow { return NO; }
+@end
+
+@interface NullShotHudButton : NSButton
+@end
+
+@implementation NullShotHudButton
+- (BOOL)acceptsFirstMouse:(NSEvent *)event {
+    (void)event;
+    return YES;
+}
+@end
+
+@interface NullShotRecordFrameView : NSView
+@property (nonatomic, assign) BOOL paused;
+@end
+
+@implementation NullShotRecordFrameView
+- (BOOL)isOpaque { return NO; }
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    [[NSColor clearColor] set];
+    NSRectFill(self.bounds);
+
+    NSRect r = NSInsetRect(self.bounds, 1.5, 1.5);
+    if (r.size.width < 8 || r.size.height < 8) return;
+
+    // Subtle dark outer halo for crisp legibility on any background
+    NSBezierPath *halo = [NSBezierPath bezierPathWithRoundedRect:r xRadius:2.5 yRadius:2.5];
+    halo.lineWidth = 3.2;
+    [[NSColor colorWithCalibratedWhite:0.0 alpha:0.38] setStroke];
+    [halo stroke];
+
+    NSColor *borderCol = self.paused
+        ? [NSColor colorWithCalibratedRed:0.96 green:0.62 blue:0.04 alpha:0.92]
+        : [NSColor colorWithCalibratedRed:0.92 green:0.25 blue:0.20 alpha:0.90];
+    NSColor *cornerCol = self.paused
+        ? [NSColor colorWithCalibratedRed:0.99 green:0.75 blue:0.14 alpha:1.0]
+        : [NSColor colorWithCalibratedRed:1.0 green:0.27 blue:0.23 alpha:1.0];
+
+    NSBezierPath *outline = [NSBezierPath bezierPathWithRoundedRect:r xRadius:2.5 yRadius:2.5];
+    outline.lineWidth = 1.8;
+    [borderCol setStroke];
+    [outline stroke];
+
+    CGFloat arm = MIN(18.0, MIN(r.size.width * 0.25, r.size.height * 0.25));
+    CGFloat minX = NSMinX(r), maxX = NSMaxX(r), minY = NSMinY(r), maxY = NSMaxY(r);
+    NSBezierPath *corners = [NSBezierPath bezierPath];
+    corners.lineWidth = 3.0;
+    corners.lineCapStyle = NSLineCapStyleRound;
+    // Bottom-left
+    [corners moveToPoint:NSMakePoint(minX, minY + arm)];
+    [corners lineToPoint:NSMakePoint(minX, minY)];
+    [corners lineToPoint:NSMakePoint(minX + arm, minY)];
+    // Bottom-right
+    [corners moveToPoint:NSMakePoint(maxX - arm, minY)];
+    [corners lineToPoint:NSMakePoint(maxX, minY)];
+    [corners lineToPoint:NSMakePoint(maxX, minY + arm)];
+    // Top-left
+    [corners moveToPoint:NSMakePoint(minX, maxY - arm)];
+    [corners lineToPoint:NSMakePoint(minX, maxY)];
+    [corners lineToPoint:NSMakePoint(minX + arm, maxY)];
+    // Top-right
+    [corners moveToPoint:NSMakePoint(maxX - arm, maxY)];
+    [corners lineToPoint:NSMakePoint(maxX, maxY)];
+    [corners lineToPoint:NSMakePoint(maxX, maxY - arm)];
+    [cornerCol setStroke];
+    [corners stroke];
+}
+@end
+
+@interface NullShotRecordHudController : NSObject
+@property (nonatomic, strong) NullShotNonActivatingPanel *framePanel;
+@property (nonatomic, strong) NullShotRecordFrameView *frameView;
+@property (nonatomic, strong) NullShotNonActivatingPanel *hudPanel;
+@property (nonatomic, strong) NSView *dotView;
+@property (nonatomic, strong) NSTextField *timeLabel;
+@property (nonatomic, strong) NSTextField *metaLabel;
+@property (nonatomic, strong) NullShotHudButton *pauseBtn;
+@property (nonatomic, strong) NullShotHudButton *stopBtn;
+@property (nonatomic, copy) NSString *formatLabel;
+@property (nonatomic, copy) NSString *badgeSuffix;
+@property (nonatomic, assign) NsRecordHudActionCb actionCb;
+@property (nonatomic, strong) NSTimer *keepAliveTimer;
+@end
+
+@implementation NullShotRecordHudController
+- (void)onTogglePause:(id)sender {
+    (void)sender;
+    if (self.actionCb) {
+        self.actionCb(1);
+    }
+}
+- (void)onStop:(id)sender {
+    (void)sender;
+    if (self.actionCb) {
+        self.actionCb(2);
+    }
+}
+- (void)onKeepAlive:(NSTimer *)timer {
+    (void)timer;
+    if (self.framePanel) {
+        self.framePanel.level = (NSWindowLevel)(CGShieldingWindowLevel() - 1);
+        [self.framePanel orderFrontRegardless];
+    }
+    if (self.hudPanel) {
+        self.hudPanel.level = (NSWindowLevel)CGShieldingWindowLevel();
+        [self.hudPanel orderFrontRegardless];
+    }
+}
+@end
+
+static NullShotRecordHudController *gRecHudCtrl = nil;
+
+void ns_hide_recording_panels(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!gRecHudCtrl) return;
+        [gRecHudCtrl.keepAliveTimer invalidate];
+        gRecHudCtrl.keepAliveTimer = nil;
+        [gRecHudCtrl.hudPanel orderOut:nil];
+        [gRecHudCtrl.framePanel orderOut:nil];
+        gRecHudCtrl.hudPanel = nil;
+        gRecHudCtrl.framePanel = nil;
+        gRecHudCtrl = nil;
+    });
+}
+
+void ns_show_recording_panels(
+    float global_x,
+    float global_y,
+    float logical_w,
+    float logical_h,
+    const char *format_label,
+    uint32_t live_redaction_count,
+    bool has_watermark,
+    NsRecordHudActionCb on_action
+) {
+    NSString *fmtStr = format_label ? [NSString stringWithUTF8String:format_label] : @"MP4";
+    dispatch_async(dispatch_get_main_queue(), ^{
+        // Tear down any previous panels cleanly first
+        if (gRecHudCtrl) {
+            [gRecHudCtrl.keepAliveTimer invalidate];
+            [gRecHudCtrl.hudPanel orderOut:nil];
+            [gRecHudCtrl.framePanel orderOut:nil];
+            gRecHudCtrl = nil;
+        }
+
+        CGFloat primaryH = CGDisplayBounds(CGMainDisplayID()).size.height;
+        CGFloat primaryW = CGDisplayBounds(CGMainDisplayID()).size.width;
+        if (primaryH < 100.0) primaryH = 1080.0;
+        if (primaryW < 100.0) primaryW = 1440.0;
+
+        NSWindowCollectionBehavior behavior =
+            NSWindowCollectionBehaviorCanJoinAllSpaces |
+            NSWindowCollectionBehaviorFullScreenAuxiliary |
+            NSWindowCollectionBehaviorStationary |
+            NSWindowCollectionBehaviorIgnoresCycle;
+
+        NullShotRecordHudController *ctrl = [[NullShotRecordHudController alloc] init];
+        ctrl.formatLabel = fmtStr;
+        ctrl.actionCb = on_action;
+
+        NSMutableString *suffix = [NSMutableString string];
+        if (live_redaction_count > 0) {
+            [suffix appendFormat:@" · 🛡%u", live_redaction_count];
+        }
+        if (has_watermark) {
+            [suffix appendString:@" · 水印"];
+        }
+        ctrl.badgeSuffix = suffix;
+
+        // 1. Click-through red recording viewfinder frame hugging OUTSIDE the recorded region
+        CGFloat pad = 3.0;
+        CGFloat fx = (CGFloat)global_x - pad;
+        CGFloat fw = (CGFloat)logical_w + pad * 2.0;
+        CGFloat fh = (CGFloat)logical_h + pad * 2.0;
+        CGFloat fy = primaryH - ((CGFloat)global_y + (CGFloat)logical_h + pad);
+
+        NullShotNonActivatingPanel *framePanel = [[NullShotNonActivatingPanel alloc]
+            initWithContentRect:NSMakeRect(fx, fy, fw, fh)
+                      styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
+                        backing:NSBackingStoreBuffered
+                          defer:NO];
+        framePanel.opaque = NO;
+        framePanel.backgroundColor = [NSColor clearColor];
+        framePanel.hasShadow = NO;
+        framePanel.ignoresMouseEvents = YES;
+        framePanel.floatingPanel = YES;
+        framePanel.hidesOnDeactivate = NO;
+        framePanel.canHide = NO;
+        framePanel.level = (NSWindowLevel)(CGShieldingWindowLevel() - 1);
+        framePanel.collectionBehavior = behavior;
+
+        NullShotRecordFrameView *frameView = [[NullShotRecordFrameView alloc] initWithFrame:NSMakeRect(0, 0, fw, fh)];
+        frameView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        framePanel.contentView = frameView;
+        ctrl.framePanel = framePanel;
+        ctrl.frameView = frameView;
+
+        // 2. Fixed-size non-activating frosted recording control pill (364 x 44, draggable, NEVER resizable, NEVER hides!)
+        CGFloat hudW = 364.0;
+        CGFloat hudH = 44.0;
+        CGFloat hudX = MAX(16.0, MIN((CGFloat)global_x, primaryW - hudW - 16.0));
+        CGFloat hudTopY;
+        if (global_y >= 102.0) {
+            hudTopY = (CGFloat)global_y - hudH - 10.0;
+        } else if ((CGFloat)global_y + (CGFloat)logical_h + hudH + 14.0 <= primaryH) {
+            hudTopY = (CGFloat)global_y + (CGFloat)logical_h + 10.0;
+        } else {
+            hudTopY = primaryH - hudH - 28.0;
+        }
+        CGFloat hudAppKitY = primaryH - (hudTopY + hudH);
+
+        NullShotNonActivatingPanel *hudPanel = [[NullShotNonActivatingPanel alloc]
+            initWithContentRect:NSMakeRect(hudX, hudAppKitY, hudW, hudH)
+                      styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
+                        backing:NSBackingStoreBuffered
+                          defer:NO];
+        hudPanel.opaque = NO;
+        hudPanel.backgroundColor = [NSColor clearColor];
+        hudPanel.hasShadow = YES;
+        hudPanel.ignoresMouseEvents = NO;
+        hudPanel.floatingPanel = YES;
+        hudPanel.becomesKeyOnlyIfNeeded = YES;
+        hudPanel.hidesOnDeactivate = NO;
+        hudPanel.canHide = NO;
+        hudPanel.movableByWindowBackground = YES;
+        hudPanel.level = (NSWindowLevel)CGShieldingWindowLevel();
+        hudPanel.collectionBehavior = behavior;
+
+        NSVisualEffectView *bg = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, hudW, hudH)];
+        bg.material = NSVisualEffectMaterialHUDWindow;
+        bg.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+        bg.state = NSVisualEffectStateActive;
+        bg.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
+        bg.wantsLayer = YES;
+        bg.layer.cornerRadius = 13.0;
+        bg.layer.masksToBounds = YES;
+        bg.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.10 green:0.11 blue:0.14 alpha:0.86].CGColor;
+        bg.layer.borderWidth = 1.0;
+        bg.layer.borderColor = [NSColor colorWithCalibratedRed:0.92 green:0.25 blue:0.20 alpha:0.55].CGColor;
+
+        // Pulsing red recording dot
+        NSView *dot = [[NSView alloc] initWithFrame:NSMakeRect(14, 17, 10, 10)];
+        dot.wantsLayer = YES;
+        dot.layer.cornerRadius = 5.0;
+        dot.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.96 green:0.26 blue:0.21 alpha:1.0].CGColor;
+        [bg addSubview:dot];
+        ctrl.dotView = dot;
+
+        // Monospace timer
+        NSTextField *timeLbl = [NSTextField labelWithString:@"00:00"];
+        timeLbl.frame = NSMakeRect(30, 11, 56, 22);
+        timeLbl.font = [NSFont monospacedDigitSystemFontOfSize:14.5 weight:NSFontWeightSemibold];
+        timeLbl.textColor = [NSColor whiteColor];
+        [bg addSubview:timeLbl];
+        ctrl.timeLabel = timeLbl;
+
+        // Format + frame count + badge suffix
+        NSTextField *metaLbl = [NSTextField labelWithString:[NSString stringWithFormat:@"%@ · 0f%@", fmtStr, suffix]];
+        metaLbl.frame = NSMakeRect(86, 13, 146, 18);
+        metaLbl.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular];
+        metaLbl.textColor = [NSColor colorWithCalibratedWhite:0.78 alpha:1.0];
+        metaLbl.lineBreakMode = NSLineBreakByTruncatingTail;
+        [bg addSubview:metaLbl];
+        ctrl.metaLabel = metaLbl;
+
+        // Pause / Resume button (single-click works even when another app is active!)
+        NullShotHudButton *pauseBtn = [[NullShotHudButton alloc] initWithFrame:NSMakeRect(hudW - 126, 8, 54, 28)];
+        pauseBtn.bordered = NO;
+        pauseBtn.wantsLayer = YES;
+        pauseBtn.layer.cornerRadius = 7.0;
+        pauseBtn.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.22 green:0.23 blue:0.27 alpha:1.0].CGColor;
+        pauseBtn.attributedTitle = [[NSAttributedString alloc]
+            initWithString:@"暂停"
+                attributes:@{
+                    NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium],
+                    NSForegroundColorAttributeName: [NSColor whiteColor],
+                }];
+        pauseBtn.target = ctrl;
+        pauseBtn.action = @selector(onTogglePause:);
+        [bg addSubview:pauseBtn];
+        ctrl.pauseBtn = pauseBtn;
+
+        // Stop button
+        NullShotHudButton *stopBtn = [[NullShotHudButton alloc] initWithFrame:NSMakeRect(hudW - 66, 8, 54, 28)];
+        stopBtn.bordered = NO;
+        stopBtn.wantsLayer = YES;
+        stopBtn.layer.cornerRadius = 7.0;
+        stopBtn.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.92 green:0.25 blue:0.20 alpha:1.0].CGColor;
+        stopBtn.attributedTitle = [[NSAttributedString alloc]
+            initWithString:@"停止"
+                attributes:@{
+                    NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightSemibold],
+                    NSForegroundColorAttributeName: [NSColor whiteColor],
+                }];
+        stopBtn.target = ctrl;
+        stopBtn.action = @selector(onStop:);
+        [bg addSubview:stopBtn];
+        ctrl.stopBtn = stopBtn;
+
+        hudPanel.contentView = bg;
+        ctrl.hudPanel = hudPanel;
+
+        [framePanel orderFrontRegardless];
+        [hudPanel orderFrontRegardless];
+
+        ctrl.keepAliveTimer = [NSTimer scheduledTimerWithTimeInterval:0.25
+                                                               target:ctrl
+                                                             selector:@selector(onKeepAlive:)
+                                                             userInfo:nil
+                                                              repeats:YES];
+        gRecHudCtrl = ctrl;
+    });
+}
+
+void ns_update_recording_panels(uint64_t elapsed_ms, uint64_t frames_written, bool is_paused) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!gRecHudCtrl) return;
+        uint64_t secs = elapsed_ms / 1000;
+        uint64_t mins = secs / 60;
+        uint64_t rem = secs % 60;
+        gRecHudCtrl.timeLabel.stringValue = [NSString stringWithFormat:@"%02llu:%02llu", mins, rem];
+        gRecHudCtrl.metaLabel.stringValue = [NSString stringWithFormat:@"%@ · %lluf%@",
+            gRecHudCtrl.formatLabel, frames_written, gRecHudCtrl.badgeSuffix ?: @""];
+
+        if (gRecHudCtrl.frameView.paused != (is_paused ? YES : NO)) {
+            gRecHudCtrl.frameView.paused = is_paused ? YES : NO;
+            [gRecHudCtrl.frameView setNeedsDisplay:YES];
+        }
+        gRecHudCtrl.dotView.layer.backgroundColor = is_paused
+            ? [NSColor colorWithCalibratedRed:0.96 green:0.62 blue:0.04 alpha:1.0].CGColor
+            : [NSColor colorWithCalibratedRed:0.96 green:0.26 blue:0.21 alpha:1.0].CGColor;
+        gRecHudCtrl.pauseBtn.attributedTitle = [[NSAttributedString alloc]
+            initWithString:(is_paused ? @"继续" : @"暂停")
+                attributes:@{
+                    NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium],
+                    NSForegroundColorAttributeName: [NSColor whiteColor],
+                }];
+    });
+}

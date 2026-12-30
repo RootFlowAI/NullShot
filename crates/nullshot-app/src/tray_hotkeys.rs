@@ -16,6 +16,7 @@ pub enum AppCommand {
     StartScrollCapture,
     StartRecordMp4,
     StartRecordGif,
+    TogglePauseRecording,
     StopRecording,
     ShowHub,
     Quit,

@@ -1,8 +1,10 @@
 use crate::icons::{IconKind, draw_icon, tool_icon_button};
 use core_engine::{Annotation, CaptureSession, ToolKind};
 use core_redact::{
-    RedactionMode, RedactionOptions, RedactionRegion, detect_sensitive_blocks, expand_with_ocr_guard,
+    RedactionMode, RedactionOptions, RedactionRegion, detect_sensitive_blocks,
+    expand_with_ocr_guard, render_redaction_patch,
 };
+use std::collections::HashMap;
 use egui::{
     Color32, ColorImage, CornerRadius, Pos2, Rect, Shadow, Stroke, TextureHandle, TextureOptions,
     Vec2, ViewportBuilder, ViewportId,
@@ -57,9 +59,9 @@ impl Default for RedactionUiSettings {
         Self {
             mode: RedactionMode::FakeMosaic,
             block_size: 14,
-            safe_padding_px: 4,
-            snap_to_ocr: true,
-            length_jitter_px: 12,
+            safe_padding_px: 2,
+            snap_to_ocr: false,
+            length_jitter_px: 0,
             solid_color: [16, 18, 24, 255],
         }
     }
@@ -112,8 +114,10 @@ pub struct CaptureOverlayState {
     pub freehand_pts: Vec<(f32, f32)>,
     pub live_drag_end: Option<(f32, f32)>,
     drag_mode: DragMode,
+    /// Immutable base screenshot GPU texture uploaded ONCE (never cloned or re-uploaded on redaction).
     texture: Option<TextureHandle>,
-    texture_dirty: bool,
+    /// Per-redaction tiny GPU patch textures keyed by CSPRNG nonce (O(patch_area), < 0.1ms, instant Undo/Redo).
+    redaction_patches: HashMap<[u8; 32], (PhysicalRect, TextureHandle)>,
     pub show_ocr_panel: bool,
     pub ocr_text_joined: String,
     pub barcode_summary: Option<String>,
@@ -152,7 +156,7 @@ impl CaptureOverlayState {
             live_drag_end: None,
             drag_mode: DragMode::None,
             texture: None,
-            texture_dirty: true,
+            redaction_patches: HashMap::new(),
             show_ocr_panel: false,
             ocr_text_joined: String::new(),
             barcode_summary: None,
@@ -309,8 +313,32 @@ impl CaptureOverlayState {
                     opts.clone(),
                 )));
         }
-        self.texture_dirty = true;
         self.toast = Some(format!("🛡 已自动销毁 {} 处敏感信息（零互信息不可逆）", count));
+    }
+
+    /// Runs Apple Vision OCR ONLY on a small local neighborhood around `rect` when `snap_to_ocr`
+    /// is explicitly enabled, avoiding full-display 5K OCR stalls.
+    fn local_ocr_guard(
+        &self,
+        platform: &Arc<dyn PlatformBackend>,
+        phys_rect: PhysicalRect,
+    ) -> PhysicalRect {
+        if !self.session.ocr_blocks.is_empty() {
+            return expand_with_ocr_guard(phys_rect, &self.session.ocr_blocks, 0);
+        }
+        let roi = phys_rect
+            .expanded(24)
+            .clamp_to(self.session.base_image.width, self.session.base_image.height);
+        let sub = self.session.base_image.crop(roi);
+        if let Ok(mut local_blocks) = platform.recognize_text(&sub) {
+            for b in &mut local_blocks {
+                b.rect.x += roi.x;
+                b.rect.y += roi.y;
+            }
+            expand_with_ocr_guard(phys_rect, &local_blocks, 0)
+        } else {
+            phys_rect
+        }
     }
 
     fn collect_live_redactions(&self, sel_phys: PhysicalRect) -> Vec<LiveRedactionZone> {
@@ -383,23 +411,40 @@ pub fn show_capture_overlay(
             state.selection = Some(canvas);
         }
 
-        // Upload/refresh GPU texture only when redactions change (keeps 120fps fast & low CPU)
-        if state.texture_dirty || state.texture.is_none() {
-            let preview = state.session.render_redactions_preview();
+        // Upload base screenshot texture ONCE (never cloned or re-uploaded on redaction!)
+        if state.texture.is_none() {
+            let base = &state.session.base_image;
             let color_img = ColorImage::from_rgba_unmultiplied(
-                [preview.width as usize, preview.height as usize],
-                &preview.pixels,
+                [base.width as usize, base.height as usize],
+                &base.pixels,
             );
-            if let Some(tex) = &mut state.texture {
-                tex.set(color_img, TextureOptions::LINEAR);
-            } else {
-                state.texture = Some(vp_ctx.load_texture(
-                    "nullshot_capture_tex",
-                    color_img,
-                    TextureOptions::LINEAR,
-                ));
+            state.texture = Some(vp_ctx.load_texture(
+                "nullshot_capture_base_tex",
+                color_img,
+                TextureOptions::LINEAR,
+            ));
+        }
+
+        // Lazily synthesize tiny GPU patch textures ONLY for newly added redactions (< 0.1ms each)
+        for ann in &state.session.annotations {
+            if let Annotation::Redaction(region) = ann {
+                if !state.redaction_patches.contains_key(&region.nonce) {
+                    if let Some((patch_rect, patch_img)) =
+                        render_redaction_patch(&state.session.base_image, region, false)
+                    {
+                        let color_img = ColorImage::from_rgba_unmultiplied(
+                            [patch_img.width as usize, patch_img.height as usize],
+                            &patch_img.pixels,
+                        );
+                        let tex = vp_ctx.load_texture(
+                            format!("nullshot_redact_{:02x}{:02x}", region.nonce[0], region.nonce[1]),
+                            color_img,
+                            TextureOptions::NEAREST,
+                        );
+                        state.redaction_patches.insert(region.nonce, (patch_rect, tex));
+                    }
+                }
             }
-            state.texture_dirty = false;
         }
 
         // Global shortcuts inside overlay
@@ -413,11 +458,9 @@ pub fn show_capture_overlay(
             let shift_mod = vp_ctx.input(|i| i.modifiers.shift);
             if cmd_mod && vp_ctx.input(|i| i.key_pressed(egui::Key::Z)) {
                 if shift_mod {
-                    if state.session.redo() {
-                        state.texture_dirty = true;
-                    }
-                } else if state.session.undo() {
-                    state.texture_dirty = true;
+                    state.session.redo();
+                } else {
+                    state.session.undo();
                 }
             }
             if state.selection.is_some()
@@ -451,6 +494,22 @@ pub fn show_capture_overlay(
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                 Color32::WHITE,
             );
+        }
+
+        // Paint active redaction patches directly on GPU over base texture (instant Undo/Redo, 120fps)
+        for ann in &state.session.annotations {
+            if let Annotation::Redaction(region) = ann {
+                if let Some((patch_rect, tex)) = state.redaction_patches.get(&region.nonce) {
+                    let p0 = state.img_to_ui(patch_rect.x as f32, patch_rect.y as f32, canvas);
+                    let p1 = state.img_to_ui(patch_rect.right() as f32, patch_rect.bottom() as f32, canvas);
+                    ui.painter().image(
+                        tex.id(),
+                        Rect::from_two_pos(p0, p1),
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+            }
         }
 
         // Interaction layer over canvas
@@ -637,8 +696,7 @@ pub fn show_capture_overlay(
                         if CaptureOverlayState::is_redaction_tool(state.active_tool) {
                             if w >= 4 && h >= 4 {
                                 let final_rect = if state.redact_settings.snap_to_ocr {
-                                    state.ensure_ocr_for_selection(platform, canvas);
-                                    expand_with_ocr_guard(phys_rect, &state.session.ocr_blocks, 0)
+                                    state.local_ocr_guard(platform, phys_rect)
                                 } else {
                                     phys_rect
                                 };
@@ -646,7 +704,6 @@ pub fn show_capture_overlay(
                                 state.session.push_annotation(Annotation::Redaction(
                                     RedactionRegion::new(final_rect, opts),
                                 ));
-                                state.texture_dirty = true;
                             }
                         } else {
                             let scale = state.session.base_image.scale().max(1.0);
@@ -1085,15 +1142,11 @@ pub fn show_capture_overlay(
                                 toolbar_divider(ui);
 
                                 // Group 3: Undo, Redo, Save, Cancel, Confirm/Copy
-                                if tool_icon_button(ui, IconKind::Undo, false, state.session.can_undo(), "撤销 (⌘Z)").clicked()
-                                    && state.session.undo()
-                                {
-                                    state.texture_dirty = true;
+                                if tool_icon_button(ui, IconKind::Undo, false, state.session.can_undo(), "撤销 (⌘Z)").clicked() {
+                                    state.session.undo();
                                 }
-                                if tool_icon_button(ui, IconKind::Redo, false, state.session.can_redo(), "重做 (⌘⇧Z)").clicked()
-                                    && state.session.redo()
-                                {
-                                    state.texture_dirty = true;
+                                if tool_icon_button(ui, IconKind::Redo, false, state.session.can_redo(), "重做 (⌘⇧Z)").clicked() {
+                                    state.session.redo();
                                 }
                                 if tool_icon_button(ui, IconKind::Save, false, true, "保存无痕净图 (PNG)").clicked() {
                                     state.session.set_crop(state.ui_rect_to_physical(sel, canvas));

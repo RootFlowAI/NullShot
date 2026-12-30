@@ -73,6 +73,7 @@ char *ns_start_mp4_recording(
     const char *mic_device_id,
     bool capture_camera,
     const char *camera_device_id,
+    float camera_pip_scale,
     bool show_cursor,
     bool show_mouse_clicks,
     const char *output_path,

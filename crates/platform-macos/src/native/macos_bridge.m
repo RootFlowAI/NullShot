@@ -590,6 +590,9 @@ void ns_request_camera_permission(void) {
 @property (nonatomic, assign) CVPixelBufferRef latestCamPixelBuffer;
 @property (nonatomic, assign) BOOL hasCamera;
 @property (nonatomic, strong) NSPanel *camPreviewPanel;
+@property (nonatomic, assign) double camPipNormCx;
+@property (nonatomic, assign) double camPipNormCy;
+@property (nonatomic, assign) double camPipDiamRatio;
 @property (nonatomic, copy) NSString *outputPath;
 @property (nonatomic, assign) BOOL recording;
 @property (nonatomic, assign) BOOL paused;
@@ -730,7 +733,10 @@ static void composite_camera_circle_pip_bgra(
     size_t dstW,
     size_t dstH,
     size_t dstStride,
-    CVPixelBufferRef camBuf
+    CVPixelBufferRef camBuf,
+    double normCx,
+    double normCy,
+    double diamRatio
 ) {
     if (!camBuf) return;
     CVPixelBufferLockBaseAddress(camBuf, kCVPixelBufferLock_ReadOnly);
@@ -741,12 +747,12 @@ static void composite_camera_circle_pip_bgra(
 
     if (camBase && camW > 0 && camH > 0) {
         size_t minSide = MIN(dstW, dstH);
-        size_t diam = (size_t)MAX(96.0, MIN(320.0, round((double)minSide * 0.24)));
-        if (diam + 24 < dstW && diam + 24 < dstH) {
-            double margin = MAX(16.0, round((double)minSide * 0.025));
-            double cx = (double)dstW - margin - (double)diam * 0.5;
-            double cy = (double)dstH - margin - (double)diam * 0.5;
+        double ratio = MAX(0.10, MIN(0.65, diamRatio));
+        size_t diam = (size_t)MAX(64.0, MIN((double)minSide * 0.72, round((double)minSide * ratio)));
+        if (diam + 8 < dstW && diam + 8 < dstH) {
             double radius = (double)diam * 0.5;
+            double cx = MAX(radius + 4.0, MIN((double)dstW - radius - 4.0, normCx * (double)dstW));
+            double cy = MAX(radius + 4.0, MIN((double)dstH - radius - 4.0, normCy * (double)dstH));
             double innerR = radius - 3.0;
             double outerR = radius + 1.2;
 
@@ -903,13 +909,17 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
                 }
                 if (self.hasCamera) {
                     CVPixelBufferRef camSnap = NULL;
+                    double pCx = 0.86, pCy = 0.82, pRatio = 0.24;
                     [self.camLock lock];
                     if (self.latestCamPixelBuffer) {
                         camSnap = CVPixelBufferRetain(self.latestCamPixelBuffer);
                     }
+                    pCx = self.camPipNormCx;
+                    pCy = self.camPipNormCy;
+                    pRatio = self.camPipDiamRatio;
                     [self.camLock unlock];
                     if (camSnap) {
-                        composite_camera_circle_pip_bgra(dstBase, dstW, dstH, dstStride, camSnap);
+                        composite_camera_circle_pip_bgra(dstBase, dstW, dstH, dstStride, camSnap, pCx, pCy, pRatio);
                         CVPixelBufferRelease(camSnap);
                     }
                 }
@@ -966,6 +976,120 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
 @end
 
+// Interactive circular Camera PiP preview panel:
+// - Drag anywhere inside recording region to reposition (synced live to MP4 compositor!)
+// - Scroll wheel OR hover +/- buttons to resize live in real time!
+@interface NullShotCamPipPanel : NSPanel <NSWindowDelegate>
+@property (nonatomic, weak) NullShotMp4Recorder *recorder;
+@property (nonatomic, strong) CALayer *previewLayer;
+@property (nonatomic, strong) NSView *controlsBar;
+@property (nonatomic, assign) CGRect recGlobalCG; // top-left CG coordinates of recorded region
+@property (nonatomic, assign) CGFloat primaryHeight;
+- (void)syncToRecorder;
+- (void)adjustDiameterBy:(CGFloat)delta;
+@end
+
+@interface NullShotCamPipView : NSView
+@property (nonatomic, weak) NullShotCamPipPanel *ownerPanel;
+@end
+
+@implementation NullShotCamPipView
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    for (NSTrackingArea *ta in self.trackingAreas) {
+        [self removeTrackingArea:ta];
+    }
+    NSTrackingArea *area = [[NSTrackingArea alloc]
+        initWithRect:self.bounds
+             options:(NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect)
+               owner:self
+            userInfo:nil];
+    [self addTrackingArea:area];
+}
+- (void)mouseEntered:(NSEvent *)event {
+    (void)event;
+    self.ownerPanel.controlsBar.hidden = NO;
+}
+- (void)mouseExited:(NSEvent *)event {
+    (void)event;
+    self.ownerPanel.controlsBar.hidden = YES;
+}
+- (void)scrollWheel:(NSEvent *)event {
+    CGFloat dy = event.scrollingDeltaY;
+    if (fabs(dy) < 0.1) return;
+    CGFloat step = event.hasPreciseScrollingDeltas ? (dy * 0.65) : (dy * 6.0);
+    [self.ownerPanel adjustDiameterBy:step];
+}
+@end
+
+@implementation NullShotCamPipPanel
+- (BOOL)canBecomeKeyWindow { return YES; }
+- (BOOL)canBecomeMainWindow { return NO; }
+
+- (void)layoutCircleViews {
+    CGFloat d = self.frame.size.width;
+    self.contentView.layer.cornerRadius = d * 0.5;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.previewLayer.frame = self.contentView.bounds;
+    [CATransaction commit];
+    if (self.controlsBar) {
+        CGFloat bw = 56.0, bh = 22.0;
+        self.controlsBar.frame = NSMakeRect((d - bw) * 0.5, 8.0, bw, bh);
+    }
+}
+
+- (void)syncToRecorder {
+    NullShotMp4Recorder *rec = self.recorder;
+    if (!rec) return;
+    NSRect f = self.frame;
+    CGFloat d = f.size.width;
+    CGFloat cgCenterX = NSMidX(f);
+    CGFloat cgCenterY = self.primaryHeight - NSMidY(f);
+    double normCx = (cgCenterX - self.recGlobalCG.origin.x) / MAX(1.0, self.recGlobalCG.size.width);
+    double normCy = (cgCenterY - self.recGlobalCG.origin.y) / MAX(1.0, self.recGlobalCG.size.height);
+    double minLogical = MAX(1.0, MIN(self.recGlobalCG.size.width, self.recGlobalCG.size.height));
+    double ratio = (double)d / minLogical;
+
+    [rec.camLock lock];
+    rec.camPipNormCx = MAX(0.05, MIN(0.95, normCx));
+    rec.camPipNormCy = MAX(0.05, MIN(0.95, normCy));
+    rec.camPipDiamRatio = MAX(0.10, MIN(0.65, ratio));
+    [rec.camLock unlock];
+}
+
+- (void)adjustDiameterBy:(CGFloat)delta {
+    NSRect f = self.frame;
+    CGFloat minSide = MIN(self.recGlobalCG.size.width, self.recGlobalCG.size.height);
+    CGFloat minD = MAX(56.0, minSide * 0.12);
+    CGFloat maxD = MIN(340.0, minSide * 0.62);
+    CGFloat newD = MAX(minD, MIN(maxD, round(f.size.width + delta)));
+    if (fabs(newD - f.size.width) < 0.5) return;
+    CGFloat cx = NSMidX(f);
+    CGFloat cy = NSMidY(f);
+    NSRect nf = NSMakeRect(round(cx - newD * 0.5), round(cy - newD * 0.5), newD, newD);
+    [self setFrame:nf display:YES];
+    [self layoutCircleViews];
+    [self syncToRecorder];
+}
+
+- (void)onZoomOut:(id)sender {
+    (void)sender;
+    [self adjustDiameterBy:-20.0];
+}
+
+- (void)onZoomIn:(id)sender {
+    (void)sender;
+    [self adjustDiameterBy:20.0];
+}
+
+- (void)windowDidMove:(NSNotification *)notification {
+    (void)notification;
+    [self syncToRecorder];
+}
+@end
+
 static NullShotMp4Recorder *gRecorder = nil;
 
 char *ns_start_mp4_recording(
@@ -980,6 +1104,7 @@ char *ns_start_mp4_recording(
     const char *mic_device_id,
     bool capture_camera,
     const char *camera_device_id,
+    float camera_pip_scale,
     bool show_cursor,
     bool show_mouse_clicks,
     const char *output_path,
@@ -1207,51 +1332,112 @@ char *ns_start_mp4_recording(
                             [cs startRunning];
                         });
 
-                        // Show matching live circular PiP preview NSPanel (click-through, excluded from ScreenCaptureKit)
+                        // Initialize live Camera PiP geometry from user's chosen scale
                         CGRect dispBounds = CGDisplayBounds(target.displayID);
                         CGFloat primaryH = CGDisplayBounds(CGMainDisplayID()).size.height;
-                        CGFloat minLogical = MIN(w, h);
-                        CGFloat pipDiam = MAX(64.0, MIN(160.0, round(minLogical * 0.24)));
-                        if (pipDiam + 20.0 < w && pipDiam + 20.0 < h) {
-                            CGFloat margin = MAX(10.0, round(minLogical * 0.025));
-                            CGFloat gx = dispBounds.origin.x + x + w - margin - pipDiam;
-                            CGFloat gy = dispBounds.origin.y + y + h - margin - pipDiam;
-                            CGFloat appkitY = primaryH - (gy + pipDiam);
-                            dispatch_async(dispatch_get_main_queue(), ^{
-                                NSPanel *pip = [[NSPanel alloc]
-                                    initWithContentRect:NSMakeRect(gx, appkitY, pipDiam, pipDiam)
-                                              styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
-                                                backing:NSBackingStoreBuffered
-                                                  defer:NO];
-                                pip.opaque = NO;
-                                pip.backgroundColor = [NSColor clearColor];
-                                pip.hasShadow = YES;
-                                pip.ignoresMouseEvents = YES;
-                                pip.floatingPanel = YES;
-                                pip.hidesOnDeactivate = NO;
-                                pip.canHide = NO;
-                                pip.level = (NSWindowLevel)(CGShieldingWindowLevel() - 1);
-                                pip.collectionBehavior =
-                                    NSWindowCollectionBehaviorCanJoinAllSpaces |
-                                    NSWindowCollectionBehaviorFullScreenAuxiliary |
-                                    NSWindowCollectionBehaviorStationary |
-                                    NSWindowCollectionBehaviorIgnoresCycle;
-                                NSView *cv = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, pipDiam, pipDiam)];
-                                cv.wantsLayer = YES;
-                                cv.layer.cornerRadius = pipDiam * 0.5;
-                                cv.layer.masksToBounds = YES;
-                                cv.layer.borderWidth = 2.0;
-                                cv.layer.borderColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.92].CGColor;
-                                AVCaptureVideoPreviewLayer *pl = [AVCaptureVideoPreviewLayer layerWithSession:cs];
-                                pl.frame = cv.bounds;
-                                pl.videoGravity = AVLayerVideoGravityResizeAspectFill;
-                                pl.transform = CATransform3DMakeScale(-1.0, 1.0, 1.0); // mirrored self-view
-                                [cv.layer addSublayer:pl];
-                                pip.contentView = cv;
-                                [pip orderFrontRegardless];
-                                rec.camPreviewPanel = pip;
-                            });
+                        CGFloat minLogical = MIN((CGFloat)rw, (CGFloat)rh);
+                        double initRatio = (camera_pip_scale > 0.08f && camera_pip_scale < 0.70f)
+                            ? (double)camera_pip_scale
+                            : 0.24;
+                        CGFloat pipDiam = MAX(56.0, MIN(340.0, round(minLogical * initRatio)));
+                        if (pipDiam + 12.0 >= rw || pipDiam + 12.0 >= rh) {
+                            pipDiam = MAX(48.0, minLogical * 0.45);
                         }
+                        CGFloat margin = MAX(10.0, round(minLogical * 0.03));
+                        CGFloat localCx = (CGFloat)rw - margin - pipDiam * 0.5;
+                        CGFloat localCy = (CGFloat)rh - margin - pipDiam * 0.5;
+                        rec.camPipNormCx = MAX(0.05, MIN(0.95, localCx / MAX(1.0, (CGFloat)rw)));
+                        rec.camPipNormCy = MAX(0.05, MIN(0.95, localCy / MAX(1.0, (CGFloat)rh)));
+                        rec.camPipDiamRatio = (double)pipDiam / MAX(1.0, (double)minLogical);
+
+                        // Interactive live circular PiP preview panel (draggable + scroll/hover +/- resizable, excluded from SCK!)
+                        CGRect recGlobalCG = CGRectMake(dispBounds.origin.x + rx, dispBounds.origin.y + ry, rw, rh);
+                        CGFloat gx = recGlobalCG.origin.x + localCx - pipDiam * 0.5;
+                        CGFloat gy = recGlobalCG.origin.y + localCy - pipDiam * 0.5;
+                        CGFloat appkitY = primaryH - (gy + pipDiam);
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            NullShotCamPipPanel *pip = [[NullShotCamPipPanel alloc]
+                                initWithContentRect:NSMakeRect(gx, appkitY, pipDiam, pipDiam)
+                                          styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
+                                            backing:NSBackingStoreBuffered
+                                              defer:NO];
+                            pip.recorder = rec;
+                            pip.recGlobalCG = recGlobalCG;
+                            pip.primaryHeight = primaryH;
+                            pip.delegate = pip;
+                            pip.opaque = NO;
+                            pip.backgroundColor = [NSColor clearColor];
+                            pip.hasShadow = YES;
+                            pip.ignoresMouseEvents = NO;
+                            pip.movableByWindowBackground = YES;
+                            pip.floatingPanel = YES;
+                            pip.becomesKeyOnlyIfNeeded = YES;
+                            pip.hidesOnDeactivate = NO;
+                            pip.canHide = NO;
+                            pip.level = (NSWindowLevel)CGShieldingWindowLevel();
+                            pip.collectionBehavior =
+                                NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                NSWindowCollectionBehaviorFullScreenAuxiliary |
+                                NSWindowCollectionBehaviorStationary |
+                                NSWindowCollectionBehaviorIgnoresCycle;
+
+                            NullShotCamPipView *cv = [[NullShotCamPipView alloc] initWithFrame:NSMakeRect(0, 0, pipDiam, pipDiam)];
+                            cv.ownerPanel = pip;
+                            cv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+                            cv.wantsLayer = YES;
+                            cv.layer.cornerRadius = pipDiam * 0.5;
+                            cv.layer.masksToBounds = YES;
+                            cv.layer.borderWidth = 2.2;
+                            cv.layer.borderColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.92].CGColor;
+
+                            AVCaptureVideoPreviewLayer *pl = [AVCaptureVideoPreviewLayer layerWithSession:cs];
+                            pl.frame = cv.bounds;
+                            pl.videoGravity = AVLayerVideoGravityResizeAspectFill;
+                            pl.transform = CATransform3DMakeScale(-1.0, 1.0, 1.0); // mirrored self-view
+                            [cv.layer addSublayer:pl];
+                            pip.previewLayer = pl;
+
+                            // Hover-only compact [-][+] resize pill at bottom of circle
+                            CGFloat bw = 56.0, bh = 22.0;
+                            NSView *bar = [[NSView alloc] initWithFrame:NSMakeRect((pipDiam - bw) * 0.5, 8.0, bw, bh)];
+                            bar.wantsLayer = YES;
+                            bar.layer.cornerRadius = 11.0;
+                            bar.layer.backgroundColor = [NSColor colorWithCalibratedWhite:0.08 alpha:0.78].CGColor;
+                            bar.layer.borderWidth = 0.7;
+                            bar.layer.borderColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.25].CGColor;
+                            bar.hidden = YES;
+
+                            NSButton *minusBtn = [[NSButton alloc] initWithFrame:NSMakeRect(2, 0, 26, bh)];
+                            minusBtn.bordered = NO;
+                            minusBtn.attributedTitle = [[NSAttributedString alloc]
+                                initWithString:@"−"
+                                    attributes:@{
+                                        NSFontAttributeName: [NSFont systemFontOfSize:14.0 weight:NSFontWeightBold],
+                                        NSForegroundColorAttributeName: [NSColor whiteColor],
+                                    }];
+                            minusBtn.target = pip;
+                            minusBtn.action = @selector(onZoomOut:);
+                            [bar addSubview:minusBtn];
+
+                            NSButton *plusBtn = [[NSButton alloc] initWithFrame:NSMakeRect(28, 0, 26, bh)];
+                            plusBtn.bordered = NO;
+                            plusBtn.attributedTitle = [[NSAttributedString alloc]
+                                initWithString:@"+"
+                                    attributes:@{
+                                        NSFontAttributeName: [NSFont systemFontOfSize:14.0 weight:NSFontWeightBold],
+                                        NSForegroundColorAttributeName: [NSColor whiteColor],
+                                    }];
+                            plusBtn.target = pip;
+                            plusBtn.action = @selector(onZoomIn:);
+                            [bar addSubview:plusBtn];
+
+                            [cv addSubview:bar];
+                            pip.controlsBar = bar;
+
+                            pip.contentView = cv;
+                            [pip orderFrontRegardless];
+                            rec.camPreviewPanel = pip;
+                        });
                     }
                 }
             }
@@ -1936,8 +2122,12 @@ void ns_register_reopen_callback(void (*cb)(void)) {
         self.framePanel.level = (NSWindowLevel)(CGShieldingWindowLevel() - 1);
         [self.framePanel orderFrontRegardless];
     }
+    if (gRecorder && gRecorder.camPreviewPanel) {
+        gRecorder.camPreviewPanel.level = (NSWindowLevel)CGShieldingWindowLevel();
+        [gRecorder.camPreviewPanel orderFrontRegardless];
+    }
     if (self.hudPanel) {
-        self.hudPanel.level = (NSWindowLevel)CGShieldingWindowLevel();
+        self.hudPanel.level = (NSWindowLevel)(CGShieldingWindowLevel() + 1);
         [self.hudPanel orderFrontRegardless];
     }
 }

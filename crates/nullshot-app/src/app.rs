@@ -145,6 +145,7 @@ impl NullShotApp {
                 microphone_device_id: cfg.record_mic_id,
                 capture_camera: cfg.record_camera,
                 camera_device_id: cfg.record_camera_id,
+                camera_pip_scale: cfg.record_camera_pip_scale.clamp(0.14, 0.48),
                 show_cursor: cfg.record_show_cursor,
                 show_mouse_clicks: cfg.record_show_clicks,
             },
@@ -179,6 +180,7 @@ impl NullShotApp {
             record_mic_id: self.record_setup.microphone_device_id.clone(),
             record_camera: self.record_setup.capture_camera,
             record_camera_id: self.record_setup.camera_device_id.clone(),
+            record_camera_pip_scale: self.record_setup.camera_pip_scale,
             record_show_cursor: self.record_setup.show_cursor,
             record_show_clicks: self.record_setup.show_mouse_clicks,
             watermark: self.watermark.clone(),
@@ -500,6 +502,7 @@ impl NullShotApp {
                         microphone_device_id: settings.microphone_device_id.clone(),
                         capture_camera: settings.capture_camera,
                         camera_device_id: settings.camera_device_id.clone(),
+                        camera_pip_scale: settings.camera_pip_scale,
                         show_cursor: settings.show_cursor,
                         show_mouse_clicks: settings.show_mouse_clicks,
                         format,
@@ -1852,10 +1855,19 @@ impl NullShotApp {
                 }
             });
             inset_divider(ui, p);
-            setting_row(ui, "默认开启摄像头画中画", Some("右下角圆形自拍画中画，支持切换摄像头设备"), p, |ui| {
-                if mac_toggle(ui, &mut self.record_setup.capture_camera, p).changed() {
-                    self.persist_config();
-                }
+            setting_row(ui, "默认开启摄像头画中画", Some("录制中可在圆形自拍窗上滚轮缩放或拖动位置"), p, |ui| {
+                ui.horizontal(|ui| {
+                    let mut pct = (self.record_setup.camera_pip_scale * 100.0).round() as i32;
+                    let old = pct;
+                    mac_slider(ui, &mut pct, 14, 48, "%", p);
+                    if pct != old {
+                        self.record_setup.camera_pip_scale = pct as f32 / 100.0;
+                        self.persist_config();
+                    }
+                    if mac_toggle(ui, &mut self.record_setup.capture_camera, p).changed() {
+                        self.persist_config();
+                    }
+                });
             });
             inset_divider(ui, p);
             setting_row(ui, "显示鼠标指针 / 点击光圈", Some("支持原生 macOS 点击光圈高亮"), p, |ui| {

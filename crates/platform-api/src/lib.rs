@@ -245,6 +245,8 @@ pub struct RecordingConfig {
     pub microphone_device_id: Option<String>,
     pub capture_camera: bool,
     pub camera_device_id: Option<String>,
+    /// Camera PiP diameter as a fraction of the recording's shorter side (`0.14..=0.45`, default `0.24`).
+    pub camera_pip_scale: f32,
     pub show_cursor: bool,
     pub show_mouse_clicks: bool,
     pub format: RecordingFormat,

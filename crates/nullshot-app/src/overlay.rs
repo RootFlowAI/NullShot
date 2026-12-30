@@ -84,6 +84,7 @@ pub struct RecordSetupSettings {
     pub microphone_device_id: Option<String>,
     pub capture_camera: bool,
     pub camera_device_id: Option<String>,
+    pub camera_pip_scale: f32,
     pub show_cursor: bool,
     pub show_mouse_clicks: bool,
 }
@@ -97,6 +98,7 @@ impl Default for RecordSetupSettings {
             microphone_device_id: None,
             capture_camera: false,
             camera_device_id: None,
+            camera_pip_scale: 0.24,
             show_cursor: true,
             show_mouse_clicks: false,
         }
@@ -2153,6 +2155,34 @@ pub fn show_capture_overlay(
                                                     }
                                                 });
                                             });
+                                            ui.separator();
+                                            ui.horizontal(|ui| {
+                                                ui.label(egui::RichText::new("大小").size(11.5).color(p.text_secondary));
+                                                for (lbl, val) in [("小", 0.17f32), ("中", 0.24f32), ("大", 0.35f32)] {
+                                                    let on = (state.record_setup.camera_pip_scale - val).abs() < 0.03;
+                                                    let b = egui::Button::new(
+                                                        egui::RichText::new(lbl)
+                                                            .size(11.0)
+                                                            .color(if on { Color32::WHITE } else { p.text_primary }),
+                                                    )
+                                                    .fill(if on { p.accent } else { p.track_bg })
+                                                    .corner_radius(CornerRadius::same(5));
+                                                    if ui.add(b).clicked() {
+                                                        state.record_setup.camera_pip_scale = val;
+                                                    }
+                                                }
+                                            });
+                                            ui.add_space(3.0);
+                                            ui.horizontal(|ui| {
+                                                let mut pct = (state.record_setup.camera_pip_scale * 100.0).round() as i32;
+                                                mac_slider(ui, &mut pct, 14, 48, "%", &p);
+                                                state.record_setup.camera_pip_scale = pct as f32 / 100.0;
+                                            });
+                                            ui.label(
+                                                egui::RichText::new("录制中也可在圆圈上滚轮缩放 / 拖动位置")
+                                                    .size(10.0)
+                                                    .color(p.text_muted),
+                                            );
                                             ui.separator();
                                             if state.available_cameras.is_empty() {
                                                 ui.label(egui::RichText::new("未检测到摄像头设备").size(11.5).color(p.text_muted));

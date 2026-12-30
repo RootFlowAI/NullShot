@@ -753,10 +753,10 @@ impl eframe::App for NullShotApp {
             }
         }
         // Official eframe 0.38 pattern: NEVER call show_viewport_immediate inside logic();
-        // instead request a UI pass while the root Hub window stays hidden in the menu bar!
+        // request a UI pass ONLY when events arrive (NEVER unconditional request_repaint(),
+        // which would spin a 3456x2234 transparent Metal layer at 120fps and peg WindowServer!).
         if !self.hub_visible && self.has_active_child_viewports() {
             ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
-            ctx.request_repaint();
         }
     }
 

@@ -985,27 +985,40 @@ NsRecordingStatus ns_mp4_recording_status(void) {
 
 void ns_enhance_overlay_windows(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        [NSApp activateIgnoringOtherApps:YES];
+        BOOL hasCaptureOverlay = NO;
         for (NSWindow *win in [NSApp windows]) {
             if (win.styleMask == NSWindowStyleMaskBorderless) {
                 win.opaque = NO;
                 win.backgroundColor = [NSColor clearColor];
                 win.hasShadow = NO;
-                win.ignoresMouseEvents = NO;
                 win.collectionBehavior |=
                     NSWindowCollectionBehaviorCanJoinAllSpaces |
                     NSWindowCollectionBehaviorFullScreenAuxiliary;
                 if ([win.title isEqualToString:@"NullShot Capture"]) {
+                    hasCaptureOverlay = YES;
+                    win.ignoresMouseEvents = NO;
                     // Place above macOS menu bar & Dock so (0, 0) matches display (0, 0) with 0px offset!
                     win.level = NSScreenSaverWindowLevel;
                     NSScreen *scr = win.screen ?: [NSScreen screens].firstObject;
                     if (scr && !NSEqualRects(win.frame, scr.frame)) {
                         [win setFrame:scr.frame display:YES];
                     }
+                } else if ([win.title isEqualToString:@"NullShot Record Frame"]) {
+                    // Click-through red recording border: 100% visible to user, 100% invisible to ScreenCaptureKit!
+                    win.ignoresMouseEvents = YES;
+                    win.level = NSScreenSaverWindowLevel;
+                } else if ([win.title isEqualToString:@"NullShot 录屏中"]) {
+                    win.ignoresMouseEvents = NO;
+                    win.level = NSScreenSaverWindowLevel;
+                } else {
+                    win.ignoresMouseEvents = NO;
                 }
             } else if ((win.styleMask & NSWindowStyleMaskTitled) != 0) {
                 win.opaque = YES;
             }
+        }
+        if (hasCaptureOverlay) {
+            [NSApp activateIgnoringOtherApps:YES];
         }
     });
 }

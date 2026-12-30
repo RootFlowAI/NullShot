@@ -425,13 +425,42 @@ impl NullShotApp {
                         Ok(()) => {
                             info!("Recording started -> {:?}", out_path);
                             let seq = self.alloc_seq();
+                            let disp_opt = self
+                                .platform
+                                .displays()
+                                .ok()
+                                .and_then(|ds| ds.into_iter().find(|d| d.id == display_id));
+                            let (dx, dy, dw, dh) = disp_opt
+                                .map(|d| (d.logical_x, d.logical_y, d.logical_width, d.logical_height))
+                                .unwrap_or((0.0, 0.0, 1728.0, 1117.0));
+                            let global_x = dx + logical_x;
+                            let global_y = dy + logical_y;
+                            let region_rect = Rect::from_min_size(
+                                Pos2::new(global_x, global_y),
+                                Vec2::new(logical_w, logical_h),
+                            );
+                            // Place HUD cleanly above the recording box, or below if near top/notch, or bottom-center if full-screen
+                            let hud_x = global_x.clamp(dx + 16.0, (dx + dw - 428.0).max(dx + 16.0));
+                            let hud_y = if logical_y >= 100.0 {
+                                global_y - 60.0
+                            } else if logical_y + logical_h + 64.0 <= dh {
+                                global_y + logical_h + 12.0
+                            } else {
+                                dy + dh - 76.0
+                            };
                             self.recording_hud = Some(ActiveRecordingHud {
                                 viewport_id: egui::ViewportId::from_hash_of(format!(
                                     "nullshot_rec_hud_{seq}"
                                 )),
-                                hud_pos: egui::pos2((logical_x + 12.0).max(20.0), (logical_y - 60.0).max(36.0)),
+                                frame_viewport_id: egui::ViewportId::from_hash_of(format!(
+                                    "nullshot_rec_frame_{seq}"
+                                )),
+                                region_rect,
+                                hud_pos: Pos2::new(hud_x, hud_y),
                                 format,
                                 live_redaction_count: redaction_count,
+                                has_watermark: has_wm,
+                                enhanced_frames: 0,
                             });
                             self.platform.enhance_overlay_windows();
                             self.last_message = if has_wm {
@@ -509,9 +538,10 @@ impl NullShotApp {
             }
         }
 
-        if let Some(hud) = self.recording_hud.take() {
+        if let Some(mut hud) = self.recording_hud.take() {
             let vp_id = hud.viewport_id;
-            match show_recording_hud(ctx, &hud, &self.platform) {
+            let frame_vp_id = hud.frame_viewport_id;
+            match show_recording_hud(ctx, &mut hud, &self.platform) {
                 RecordHudAction::Continue => {
                     self.recording_hud = Some(hud);
                 }
@@ -526,6 +556,7 @@ impl NullShotApp {
                 }
                 RecordHudAction::Stop => {
                     self.close_child_viewport(ctx, vp_id);
+                    self.close_child_viewport(ctx, frame_vp_id);
                     match self.platform.stop_recording() {
                         Ok(path) => {
                             self.push_history(format!("录屏已保存: {}", path.display()));

@@ -227,22 +227,44 @@ static NsImageBuffer capture_via_sck(uint32_t display_id, bool has_region, CGRec
             float scale = scale_for_display(targetDisplay.displayID);
             SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
             cfg.showsCursor = NO;
-            cfg.scalesToFit = NO;
+            cfg.scalesToFit = YES;
+            cfg.width = (size_t)MAX(1.0, round((double)targetDisplay.width * scale));
+            cfg.height = (size_t)MAX(1.0, round((double)targetDisplay.height * scale));
 
-            if (has_region) {
-                cfg.sourceRect = region;
-                cfg.width = (size_t)MAX(1.0, round(region.size.width * scale));
-                cfg.height = (size_t)MAX(1.0, round(region.size.height * scale));
-            } else {
-                cfg.width = (size_t)MAX(1.0, round((double)targetDisplay.width * scale));
-                cfg.height = (size_t)MAX(1.0, round((double)targetDisplay.height * scale));
-            }
+            double dispLogicalW = (double)targetDisplay.width;
+            double dispLogicalH = (double)targetDisplay.height;
 
             [SCScreenshotManager captureImageWithFilter:filter
                                           configuration:cfg
                                       completionHandler:^(CGImageRef sampleImage, NSError *capErr) {
                 if (capErr || !sampleImage) {
                     result.error = ns_dup_nsstring(capErr ? capErr.localizedDescription : @"SCScreenshotManager returned nil");
+                } else if (has_region) {
+                    // Zero-copy exact pixel-space crop via CGImageCreateWithImageInRect (top-left origin),
+                    // immune to SCStreamConfiguration.sourceRect / scalesToFit / Retina notch quirks!
+                    size_t imgW = CGImageGetWidth(sampleImage);
+                    size_t imgH = CGImageGetHeight(sampleImage);
+                    double sx = (dispLogicalW > 0.0) ? ((double)imgW / dispLogicalW) : (double)scale;
+                    double sy = (dispLogicalH > 0.0) ? ((double)imgH / dispLogicalH) : (double)scale;
+                    CGRect fullBounds = CGRectMake(0.0, 0.0, (double)imgW, (double)imgH);
+                    CGRect pxRect = CGRectIntegral(CGRectMake(
+                        region.origin.x * sx,
+                        region.origin.y * sy,
+                        region.size.width * sx,
+                        region.size.height * sy
+                    ));
+                    pxRect = CGRectIntersection(pxRect, fullBounds);
+                    if (CGRectIsEmpty(pxRect) || pxRect.size.width < 1.0 || pxRect.size.height < 1.0) {
+                        result.error = strdup("Capture region is outside display bounds");
+                    } else {
+                        CGImageRef cropped = CGImageCreateWithImageInRect(sampleImage, pxRect);
+                        if (!cropped) {
+                            result.error = strdup("Failed to crop captured display CGImage");
+                        } else {
+                            result = cgimage_to_rgba_buffer(cropped, (float)sx);
+                            CGImageRelease(cropped);
+                        }
+                    }
                 } else {
                     result = cgimage_to_rgba_buffer(sampleImage, scale);
                 }
@@ -913,8 +935,8 @@ void ns_enhance_overlay_windows(void) {
                 if ([win.title isEqualToString:@"NullShot Capture"]) {
                     // Place above macOS menu bar & Dock so (0, 0) matches display (0, 0) with 0px offset!
                     win.level = NSScreenSaverWindowLevel;
-                    NSScreen *scr = win.screen ?: [NSScreen mainScreen];
-                    if (scr) {
+                    NSScreen *scr = win.screen ?: [NSScreen screens].firstObject;
+                    if (scr && !NSEqualRects(win.frame, scr.frame)) {
                         [win setFrame:scr.frame display:YES];
                     }
                 }

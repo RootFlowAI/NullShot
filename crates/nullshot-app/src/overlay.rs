@@ -160,6 +160,7 @@ pub struct CaptureOverlayState {
     pub toast: Option<String>,
     pub record_format_choice: RecordingFormat,
     pub save_dir: std::path::PathBuf,
+    window_enhanced: bool,
 }
 
 impl CaptureOverlayState {
@@ -211,6 +212,7 @@ impl CaptureOverlayState {
             toast: None,
             record_format_choice,
             save_dir,
+            window_enhanced: false,
         }
     }
 
@@ -702,6 +704,11 @@ pub fn show_capture_overlay(
 
     ctx.show_viewport_immediate(state.viewport_id, builder, |ui, _class| {
         let vp_ctx = ui.ctx().clone();
+        if !state.window_enhanced {
+            platform.enhance_overlay_windows();
+            state.window_enhanced = true;
+            vp_ctx.request_repaint();
+        }
         let viewport_rect = ui.max_rect();
         // Exact OS-reported window origin in logical screen points (eliminates any menu-bar/notch offset!)
         let win_origin = vp_ctx
@@ -1320,7 +1327,7 @@ pub fn show_capture_overlay(
         // Top-center Quick Mode Switcher Pill during Live Selection (zero extra keys needed!)
         if state.session.is_none() && !state.is_standalone_image {
             let mode_w = 340.0;
-            let mode_pos = Pos2::new((viewport_rect.center().x - mode_w * 0.5).max(12.0), 22.0);
+            let mode_pos = Pos2::new((viewport_rect.center().x - mode_w * 0.5).max(12.0), 44.0);
             egui::Area::new(egui::Id::unique("nullshot_top_mode_bar"))
                 .fixed_pos(mode_pos)
                 .order(egui::Order::Foreground)

@@ -3,7 +3,8 @@ use crate::config::{
 };
 use crate::icons::{IconKind, draw_icon};
 use crate::overlay::{
-    CaptureIntent, CaptureOverlayState, OverlayOutcome, RedactionUiSettings, show_capture_overlay,
+    CaptureIntent, CaptureOverlayState, OverlayOutcome, RecordSetupSettings, RedactionUiSettings,
+    show_capture_overlay,
 };
 use crate::pin_window::{PinWindow, show_pin_window};
 use crate::recorder_hud::{ActiveRecordingHud, RecordHudAction, show_recording_hud};
@@ -64,8 +65,7 @@ pub struct NullShotApp {
     default_redact: RedactionUiSettings,
     watermark: WatermarkSettings,
     record_fps: u32,
-    record_audio: bool,
-    record_format: RecordingFormat,
+    record_setup: RecordSetupSettings,
     save_dir: PathBuf,
     last_message: String,
     recent_outputs: Vec<String>,
@@ -137,8 +137,16 @@ impl NullShotApp {
             default_redact: cfg.to_redact_settings(),
             watermark: cfg.watermark,
             record_fps: cfg.record_fps,
-            record_audio: cfg.record_audio,
-            record_format: cfg.record_format,
+            record_setup: RecordSetupSettings {
+                format: cfg.record_format,
+                capture_system_audio: cfg.record_audio,
+                capture_microphone: cfg.record_mic,
+                microphone_device_id: cfg.record_mic_id,
+                capture_camera: cfg.record_camera,
+                camera_device_id: cfg.record_camera_id,
+                show_cursor: cfg.record_show_cursor,
+                show_mouse_clicks: cfg.record_show_clicks,
+            },
             save_dir: cfg.save_dir,
             last_message: "就绪 · 关闭窗口后自动常驻菜单栏".into(),
             recent_outputs: Vec::new(),
@@ -163,9 +171,15 @@ impl NullShotApp {
             redact_safe_padding_px: self.default_redact.safe_padding_px,
             redact_snap_to_ocr: self.default_redact.snap_to_ocr,
             redact_length_jitter_px: self.default_redact.length_jitter_px,
-            record_format: self.record_format,
+            record_format: self.record_setup.format,
             record_fps: self.record_fps,
-            record_audio: self.record_audio,
+            record_audio: self.record_setup.capture_system_audio,
+            record_mic: self.record_setup.capture_microphone,
+            record_mic_id: self.record_setup.microphone_device_id.clone(),
+            record_camera: self.record_setup.capture_camera,
+            record_camera_id: self.record_setup.camera_device_id.clone(),
+            record_show_cursor: self.record_setup.show_cursor,
+            record_show_clicks: self.record_setup.show_mouse_clicks,
             watermark: self.watermark.clone(),
         };
         cfg.set_appearance_enum(self.appearance_pref);
@@ -235,6 +249,7 @@ impl NullShotApp {
             intent,
             self.default_redact.clone(),
             self.watermark.clone(),
+            self.record_setup.clone(),
             self.save_dir.clone(),
         ));
         self.platform.enhance_overlay_windows();
@@ -420,11 +435,16 @@ impl NullShotApp {
                     logical_y,
                     logical_w,
                     logical_h,
-                    format,
+                    settings,
                     live_redactions,
                     watermark_override,
                 } => {
                     self.close_child_viewport(ctx, vp_id);
+                    // Remember user's chosen recording format / audio / mic / camera / mouse settings
+                    self.record_setup = settings.clone();
+                    self.persist_config();
+
+                    let format = settings.format;
                     let out_path = self.default_recording_path(format);
                     let redaction_count = live_redactions.len();
 
@@ -466,7 +486,13 @@ impl NullShotApp {
                         logical_width: logical_w,
                         logical_height: logical_h,
                         fps: self.record_fps,
-                        capture_system_audio: self.record_audio,
+                        capture_system_audio: settings.capture_system_audio,
+                        capture_microphone: settings.capture_microphone,
+                        microphone_device_id: settings.microphone_device_id.clone(),
+                        capture_camera: settings.capture_camera,
+                        camera_device_id: settings.camera_device_id.clone(),
+                        show_cursor: settings.show_cursor,
+                        show_mouse_clicks: settings.show_mouse_clicks,
                         format,
                         output_path: out_path.clone(),
                         live_redactions,
@@ -606,6 +632,7 @@ impl NullShotApp {
                             stitched,
                             self.default_redact.clone(),
                             self.watermark.clone(),
+                            self.record_setup.clone(),
                             self.save_dir.clone(),
                         ));
                         self.platform.enhance_overlay_windows();
@@ -1780,10 +1807,10 @@ impl NullShotApp {
         ui.add_space(14.0);
 
         inset_group(ui, p, |ui| {
-            setting_row(ui, "输出格式", Some("MP4 走硬件编码，GIF 适合短动图分享"), p, |ui| {
+            setting_row(ui, "默认输出格式", Some("MP4 走硬件编码，GIF 适合短动图分享"), p, |ui| {
                 if segmented_control(
                     ui,
-                    &mut self.record_format,
+                    &mut self.record_setup.format,
                     &[("MP4 (H.264)", RecordingFormat::Mp4), ("GIF", RecordingFormat::Gif)],
                     p,
                     false,
@@ -1804,10 +1831,36 @@ impl NullShotApp {
                 }
             });
             inset_divider(ui, p);
-            setting_row(ui, "录制系统音频", Some("同步采集桌面应用声音（仅 MP4）"), p, |ui| {
-                if mac_toggle(ui, &mut self.record_audio, p).changed() {
+            setting_row(ui, "默认录制系统音频（扬声器）", Some("同步采集桌面应用声音（仅 MP4）"), p, |ui| {
+                if mac_toggle(ui, &mut self.record_setup.capture_system_audio, p).changed() {
                     self.persist_config();
                 }
+            });
+            inset_divider(ui, p);
+            setting_row(ui, "默认录制麦克风", Some("支持在录屏准备面板随时切换具体麦克风设备"), p, |ui| {
+                if mac_toggle(ui, &mut self.record_setup.capture_microphone, p).changed() {
+                    self.persist_config();
+                }
+            });
+            inset_divider(ui, p);
+            setting_row(ui, "默认开启摄像头画中画", Some("右下角圆形自拍画中画，支持切换摄像头设备"), p, |ui| {
+                if mac_toggle(ui, &mut self.record_setup.capture_camera, p).changed() {
+                    self.persist_config();
+                }
+            });
+            inset_divider(ui, p);
+            setting_row(ui, "显示鼠标指针 / 点击光圈", Some("支持原生 macOS 点击光圈高亮"), p, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("指针").size(11.5).color(p.text_secondary));
+                    if mac_toggle(ui, &mut self.record_setup.show_cursor, p).changed() {
+                        self.persist_config();
+                    }
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new("点击光圈").size(11.5).color(p.text_secondary));
+                    if mac_toggle(ui, &mut self.record_setup.show_mouse_clicks, p).changed() {
+                        self.persist_config();
+                    }
+                });
             });
             inset_divider(ui, p);
             setting_row(

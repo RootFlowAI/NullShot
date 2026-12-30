@@ -225,6 +225,13 @@ pub struct LiveRedactionZone {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaDeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecordingConfig {
     pub display_id: u32,
     /// Region in display logical points (top-left origin of the display).
@@ -234,6 +241,12 @@ pub struct RecordingConfig {
     pub logical_height: f32,
     pub fps: u32,
     pub capture_system_audio: bool,
+    pub capture_microphone: bool,
+    pub microphone_device_id: Option<String>,
+    pub capture_camera: bool,
+    pub camera_device_id: Option<String>,
+    pub show_cursor: bool,
+    pub show_mouse_clicks: bool,
     pub format: RecordingFormat,
     pub output_path: PathBuf,
     pub live_redactions: Vec<LiveRedactionZone>,
@@ -296,6 +309,16 @@ pub trait PlatformBackend: Send + Sync {
 
     /// Injects a vertical scroll wheel event at global logical coordinates (negative = scroll down).
     fn inject_scroll(&self, logical_x: f32, logical_y: f32, delta_lines: i32) -> PlatformResult<()>;
+
+    /// Enumerates available audio input (microphone) devices.
+    fn microphones(&self) -> Vec<MediaDeviceInfo> {
+        Vec::new()
+    }
+
+    /// Enumerates available video input (camera) devices.
+    fn cameras(&self) -> Vec<MediaDeviceInfo> {
+        Vec::new()
+    }
 
     /// Hardware-accelerated screen recording lifecycle.
     fn start_recording(&self, config: RecordingConfig) -> PlatformResult<()>;

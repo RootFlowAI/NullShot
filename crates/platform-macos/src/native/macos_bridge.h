@@ -41,6 +41,8 @@ bool ns_request_screen_permission(void);
 
 char *ns_list_displays_json(void);
 char *ns_list_windows_json(void);
+char *ns_list_microphones_json(void);
+char *ns_list_cameras_json(void);
 
 NsImageBuffer ns_capture_display(uint32_t display_id);
 NsImageBuffer ns_capture_region(uint32_t display_id, float x, float y, float w, float h);
@@ -64,6 +66,12 @@ char *ns_start_mp4_recording(
     float h,
     uint32_t fps,
     bool capture_audio,
+    bool capture_mic,
+    const char *mic_device_id,
+    bool capture_camera,
+    const char *camera_device_id,
+    bool show_cursor,
+    bool show_mouse_clicks,
     const char *output_path,
     const NsLiveRedaction *redactions,
     size_t redaction_count,

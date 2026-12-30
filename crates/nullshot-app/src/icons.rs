@@ -30,6 +30,10 @@ pub enum IconKind {
     Confirm,
     Sliders,
     SunMoon,
+    Speaker,
+    Mic,
+    Camera,
+    CursorClick,
 }
 
 fn svg_markup(kind: IconKind) -> &'static str {
@@ -155,6 +159,25 @@ fn svg_markup(kind: IconKind) -> &'static str {
         IconKind::SunMoon => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="12" cy="12" r="4"/>
             <path d="M12 3v2M12 19v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M3 12h2M19 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>
+        </svg>"##,
+        IconKind::Speaker => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="11 5 6 9 2.5 9 2.5 15 6 15 11 19 11 5"/>
+            <path d="M15.5 8.5a5 5 0 0 1 0 7"/>
+            <path d="M18.8 5.8a9 9 0 0 1 0 12.4"/>
+        </svg>"##,
+        IconKind::Mic => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="9" y="3" width="6" height="11" rx="3"/>
+            <path d="M5.5 10.5a6.5 6.5 0 0 0 13 0"/>
+            <line x1="12" y1="17" x2="12" y2="21"/>
+            <line x1="8.5" y1="21" x2="15.5" y2="21"/>
+        </svg>"##,
+        IconKind::Camera => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2.5" y="6.5" width="13.5" height="11" rx="2.2"/>
+            <path d="m16 10.2 5.2-3a.6.6 0 0 1 .9.52v8.56a.6.6 0 0 1-.9.52L16 13.8"/>
+        </svg>"##,
+        IconKind::CursorClick => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M5.5 4.5 11.2 19l2.4-5.2L19 11.4z"/>
+            <path d="M14.2 14.2 19.5 19.5"/>
         </svg>"##,
     }
 }

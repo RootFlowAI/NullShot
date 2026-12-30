@@ -14,8 +14,8 @@ use egui::{
     TextureHandle, TextureOptions, Vec2, ViewportBuilder, ViewportId,
 };
 use platform_api::{
-    DisplayInfo, LiveRedactionZone, OcrTextBlock, PhysicalRect, PlatformBackend, RecordingFormat,
-    RgbaImage, WindowInfo,
+    DisplayInfo, LiveRedactionZone, MediaDeviceInfo, OcrTextBlock, PhysicalRect, PlatformBackend,
+    RecordingFormat, RgbaImage, WindowInfo,
 };
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap};
@@ -76,6 +76,41 @@ impl Default for RedactionUiSettings {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct RecordSetupSettings {
+    pub format: RecordingFormat,
+    pub capture_system_audio: bool,
+    pub capture_microphone: bool,
+    pub microphone_device_id: Option<String>,
+    pub capture_camera: bool,
+    pub camera_device_id: Option<String>,
+    pub show_cursor: bool,
+    pub show_mouse_clicks: bool,
+}
+
+impl Default for RecordSetupSettings {
+    fn default() -> Self {
+        Self {
+            format: RecordingFormat::Mp4,
+            capture_system_audio: false,
+            capture_microphone: false,
+            microphone_device_id: None,
+            capture_camera: false,
+            camera_device_id: None,
+            show_cursor: true,
+            show_mouse_clicks: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecordSetupMenu {
+    None,
+    Microphone,
+    Camera,
+    Mouse,
+}
+
 pub enum OverlayOutcome {
     Active,
     Cancelled,
@@ -99,7 +134,7 @@ pub enum OverlayOutcome {
         logical_y: f32,
         logical_w: f32,
         logical_h: f32,
-        format: RecordingFormat,
+        settings: RecordSetupSettings,
         live_redactions: Vec<LiveRedactionZone>,
         watermark_override: Option<WatermarkSettings>,
     },
@@ -172,6 +207,12 @@ pub struct CaptureOverlayState {
     pub barcode_summary: Option<String>,
     pub toast: Option<String>,
     pub record_format_choice: RecordingFormat,
+    pub record_setup: RecordSetupSettings,
+    pub record_setup_mode: bool,
+    record_setup_menu: RecordSetupMenu,
+    available_mics: Vec<MediaDeviceInfo>,
+    available_cameras: Vec<MediaDeviceInfo>,
+    devices_loaded: bool,
     pub save_dir: std::path::PathBuf,
     pub watermark: WatermarkSettings,
     pub show_watermark_panel: bool,
@@ -189,11 +230,15 @@ impl CaptureOverlayState {
         intent: CaptureIntent,
         default_redact: RedactionUiSettings,
         default_watermark: WatermarkSettings,
+        mut default_record: RecordSetupSettings,
         save_dir: std::path::PathBuf,
     ) -> Self {
         let record_format_choice = match intent {
-            CaptureIntent::Record(fmt) => fmt,
-            _ => RecordingFormat::Mp4,
+            CaptureIntent::Record(fmt) => {
+                default_record.format = fmt;
+                fmt
+            }
+            _ => default_record.format,
         };
         let mut watermark = default_watermark;
         watermark.visible_enabled = watermark.auto_visible_on_capture;
@@ -234,6 +279,12 @@ impl CaptureOverlayState {
             barcode_summary: None,
             toast: None,
             record_format_choice,
+            record_setup: default_record,
+            record_setup_mode: false,
+            record_setup_menu: RecordSetupMenu::None,
+            available_mics: Vec::new(),
+            available_cameras: Vec::new(),
+            devices_loaded: false,
             save_dir,
             watermark,
             show_watermark_panel: false,
@@ -249,6 +300,7 @@ impl CaptureOverlayState {
         stitched_image: RgbaImage,
         default_redact: RedactionUiSettings,
         default_watermark: WatermarkSettings,
+        default_record: RecordSetupSettings,
         save_dir: std::path::PathBuf,
     ) -> Self {
         let mut s = Self::new_live_selector(
@@ -258,6 +310,7 @@ impl CaptureOverlayState {
             CaptureIntent::Standard,
             default_redact,
             default_watermark,
+            default_record,
             save_dir,
         );
         let mut session = CaptureSession::new(stitched_image);
@@ -940,9 +993,36 @@ pub fn show_capture_overlay(
         );
         let pointer_pos = vp_ctx.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
 
-        if state.session.is_none() && state.drag_mode == DragMode::None && !state.is_standalone_image {
+        if state.session.is_none()
+            && !state.record_setup_mode
+            && state.drag_mode == DragMode::None
+            && !state.is_standalone_image
+        {
             if let Some(pos) = pointer_pos {
                 state.update_hover_snap(platform, pos, win_origin, viewport_rect);
+            }
+        }
+
+        // Enter shortcut inside Pre-Record Setup Card starts recording immediately!
+        if state.record_setup_mode && vp_ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+            if let Some(sel) = state.selection {
+                let disp_x = (win_origin.x - state.display.logical_x) + sel.left();
+                let disp_y = (win_origin.y - state.display.logical_y) + sel.top();
+                outcome = OverlayOutcome::StartRecord {
+                    display_id: state.display.id,
+                    logical_x: disp_x,
+                    logical_y: disp_y,
+                    logical_w: sel.width(),
+                    logical_h: sel.height(),
+                    settings: state.record_setup.clone(),
+                    live_redactions: state.collect_live_redactions(),
+                    watermark_override: if state.watermark.visible_enabled {
+                        Some(state.watermark.clone())
+                    } else {
+                        None
+                    },
+                };
+                return;
             }
         }
 
@@ -954,7 +1034,29 @@ pub fn show_capture_overlay(
         if canvas_has_pointer {
             if interact_resp.drag_started() {
                 if let Some(pos) = interact_resp.interact_pointer_pos() {
-                    if let (Some(sel), Some(img_rect)) = (state.selection, pre_img_rect) {
+                    if state.record_setup_mode {
+                        if let Some(sel) = state.selection {
+                            let mut hit_handle = None;
+                            for (h, hpos) in handle_positions(sel) {
+                                if pos.distance(hpos) <= 10.0 {
+                                    hit_handle = Some(h);
+                                    break;
+                                }
+                            }
+                            if let Some(handle) = hit_handle {
+                                state.drag_mode = DragMode::Resizing { handle };
+                            } else if sel.contains(pos) {
+                                state.drag_mode = DragMode::MovingSelection {
+                                    offset: pos - sel.min,
+                                };
+                            } else {
+                                state.record_setup_mode = false;
+                                state.record_setup_menu = RecordSetupMenu::None;
+                                state.drag_mode = DragMode::Selecting { anchor: pos };
+                                state.selection = Some(Rect::from_two_pos(pos, pos));
+                            }
+                        }
+                    } else if let (Some(sel), Some(img_rect)) = (state.selection, pre_img_rect) {
                         let mut hit_handle = None;
                         for (h, hpos) in handle_positions(sel) {
                             if pos.distance(hpos) <= 9.0 {
@@ -1010,7 +1112,11 @@ pub fn show_capture_overlay(
                         }
                         DragMode::Resizing { handle } => {
                             if let Some(mut sel) = state.selection {
-                                let bounds = state.capture_origin_rect.unwrap_or(viewport_rect);
+                                let bounds = if state.record_setup_mode {
+                                    viewport_rect
+                                } else {
+                                    state.capture_origin_rect.unwrap_or(viewport_rect)
+                                };
                                 match handle {
                                     ResizeHandle::TopLeft => {
                                         sel.min.x = pos.x.clamp(bounds.left(), sel.max.x - 16.0);
@@ -1081,21 +1187,15 @@ pub fn show_capture_overlay(
                                     return;
                                 }
                                 CaptureIntent::Record(fmt) => {
-                                    outcome = OverlayOutcome::StartRecord {
-                                        display_id: state.display.id,
-                                        logical_x: disp_x,
-                                        logical_y: disp_y,
-                                        logical_w: sel.width(),
-                                        logical_h: sel.height(),
-                                        format: fmt,
-                                        live_redactions: Vec::new(),
-                                        watermark_override: if state.watermark.visible_enabled {
-                                            Some(state.watermark.clone())
-                                        } else {
-                                            None
-                                        },
-                                    };
-                                    return;
+                                    state.record_setup.format = fmt;
+                                    state.record_format_choice = fmt;
+                                    state.record_setup_mode = true;
+                                    state.record_setup_menu = RecordSetupMenu::None;
+                                    if !state.devices_loaded {
+                                        state.available_mics = platform.microphones();
+                                        state.available_cameras = platform.cameras();
+                                        state.devices_loaded = true;
+                                    }
                                 }
                                 CaptureIntent::QuickOcr => {
                                     if state.capture_selected_region(platform, sel, win_origin) {
@@ -1214,21 +1314,15 @@ pub fn show_capture_overlay(
                                     return;
                                 }
                                 CaptureIntent::Record(fmt) => {
-                                    outcome = OverlayOutcome::StartRecord {
-                                        display_id: state.display.id,
-                                        logical_x: disp_x,
-                                        logical_y: disp_y,
-                                        logical_w: sel.width(),
-                                        logical_h: sel.height(),
-                                        format: fmt,
-                                        live_redactions: Vec::new(),
-                                        watermark_override: if state.watermark.visible_enabled {
-                                            Some(state.watermark.clone())
-                                        } else {
-                                            None
-                                        },
-                                    };
-                                    return;
+                                    state.record_setup.format = fmt;
+                                    state.record_format_choice = fmt;
+                                    state.record_setup_mode = true;
+                                    state.record_setup_menu = RecordSetupMenu::None;
+                                    if !state.devices_loaded {
+                                        state.available_mics = platform.microphones();
+                                        state.available_cameras = platform.cameras();
+                                        state.devices_loaded = true;
+                                    }
                                 }
                                 CaptureIntent::QuickOcr => {
                                     if state.capture_selected_region(platform, sel, win_origin) {
@@ -1466,8 +1560,8 @@ pub fn show_capture_overlay(
                 StrokeKind::Outside,
             );
 
-            // Clean white-centered blue-ring selection handles once captured
-            if state.session.is_some() {
+            // Clean white-centered blue-ring selection handles once captured OR in Pre-Record Setup mode
+            if state.session.is_some() || state.record_setup_mode {
                 for (_, hpos) in handle_positions(sel) {
                     ui.painter().circle_filled(hpos, 4.3, Color32::WHITE);
                     ui.painter().circle_stroke(hpos, 4.3, Stroke::new(1.8, overlay_palette::APPLE_BLUE));
@@ -1607,8 +1701,8 @@ pub fn show_capture_overlay(
             }
         }
 
-        // Top-center Quick Mode Switcher Pill during Live Selection (zero extra keys needed!)
-        if state.session.is_none() && !state.is_standalone_image {
+        // Top-center Quick Mode Switcher Pill during Live Selection (hidden once Pre-Record Setup Card is open)
+        if state.session.is_none() && !state.record_setup_mode && !state.is_standalone_image {
             let mode_w = 340.0;
             let mode_pos = Pos2::new((viewport_rect.center().x - mode_w * 0.5).max(12.0), 44.0);
             egui::Area::new(egui::Id::unique("nullshot_top_mode_bar"))
@@ -1740,8 +1834,357 @@ pub fn show_capture_overlay(
                 });
         }
 
-        // ── Adaptive Frosted Pill Toolbar (shown once region is captured) ────
+        // ── Pre-Record Setup Card (matches native screenshot/recording UX: Start button, MP4/GIF, Speaker/Mic/Camera/Mouse!) ──
+        if state.record_setup_mode {
+            if let Some(sel) = state.selection {
+                let card_w = 326.0;
+                let card_h = 164.0;
+                let fits_inside = sel.width() >= card_w + 18.0 && sel.height() >= card_h + 18.0;
+                let card_pos = if fits_inside {
+                    Pos2::new(
+                        sel.center().x - card_w * 0.5,
+                        sel.center().y - card_h * 0.5,
+                    )
+                } else {
+                    let cx = (sel.center().x - card_w * 0.5)
+                        .clamp(16.0, (viewport_rect.right() - card_w - 16.0).max(16.0));
+                    let below = sel.bottom() + 14.0;
+                    let cy = if below + card_h + 16.0 <= viewport_rect.bottom() {
+                        below
+                    } else if sel.top() - card_h - 14.0 >= 46.0 {
+                        sel.top() - card_h - 14.0
+                    } else {
+                        (viewport_rect.center().y - card_h * 0.5).max(46.0)
+                    };
+                    Pos2::new(cx, cy)
+                };
+
+                egui::Area::new(egui::Id::unique("nullshot_prerecord_card"))
+                    .fixed_pos(card_pos)
+                    .order(egui::Order::Foreground)
+                    .show(&vp_ctx, |ui| {
+                        egui::Frame::new()
+                            .fill(p.pill_bg)
+                            .corner_radius(CornerRadius::same(13))
+                            .stroke(Stroke::new(0.8, p.pill_border))
+                            .shadow(Shadow {
+                                offset: [0, 10],
+                                blur: 32,
+                                spread: 0,
+                                color: Color32::from_rgba_unmultiplied(0, 0, 0, 56),
+                            })
+                            .inner_margin(egui::Margin::symmetric(16, 14))
+                            .show(ui, |ui| {
+                                ui.set_width(card_w - 32.0);
+
+                                // 1. Prominent Full-Width "开始录制" Primary Button
+                                let start_btn = egui::Button::new(
+                                    egui::RichText::new("开始录制")
+                                        .size(14.5)
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(Color32::from_rgb(16, 68, 214))
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(Vec2::new(card_w - 32.0, 38.0));
+                                if ui.add(start_btn).on_hover_text("开始录制当前选区 (Enter)").clicked() {
+                                    let disp_x = (win_origin.x - state.display.logical_x) + sel.left();
+                                    let disp_y = (win_origin.y - state.display.logical_y) + sel.top();
+                                    outcome = OverlayOutcome::StartRecord {
+                                        display_id: state.display.id,
+                                        logical_x: disp_x,
+                                        logical_y: disp_y,
+                                        logical_w: sel.width(),
+                                        logical_h: sel.height(),
+                                        settings: state.record_setup.clone(),
+                                        live_redactions: state.collect_live_redactions(),
+                                        watermark_override: if state.watermark.visible_enabled {
+                                            Some(state.watermark.clone())
+                                        } else {
+                                            None
+                                        },
+                                    };
+                                }
+
+                                ui.add_space(12.0);
+
+                                // 2. Format Radio Row: 选择格式   ● MP4   ○ GIF
+                                ui.horizontal(|ui| {
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        egui::RichText::new("选择格式")
+                                            .size(12.5)
+                                            .color(p.text_secondary),
+                                    );
+                                    ui.add_space(14.0);
+                                    for (label, fmt) in [
+                                        ("MP4", RecordingFormat::Mp4),
+                                        ("GIF", RecordingFormat::Gif),
+                                    ] {
+                                        let selected = state.record_setup.format == fmt;
+                                        let (r, resp) = ui.allocate_exact_size(Vec2::new(66.0, 22.0), Sense::click());
+                                        let c = Pos2::new(r.left() + 8.0, r.center().y);
+                                        if selected {
+                                            ui.painter().circle_filled(c, 7.2, Color32::from_rgb(16, 68, 214));
+                                            ui.painter().circle_filled(c, 2.8, Color32::WHITE);
+                                        } else {
+                                            ui.painter().circle_stroke(c, 6.8, Stroke::new(1.3, p.text_muted));
+                                        }
+                                        ui.painter().text(
+                                            Pos2::new(r.left() + 21.0, r.center().y),
+                                            egui::Align2::LEFT_CENTER,
+                                            label,
+                                            FontId::proportional(12.5),
+                                            if selected { p.text_primary } else { p.text_secondary },
+                                        );
+                                        if resp.clicked() {
+                                            state.record_setup.format = fmt;
+                                            state.record_format_choice = fmt;
+                                        }
+                                    }
+                                });
+
+                                ui.add_space(11.0);
+                                let sep_y = ui.cursor().min.y;
+                                ui.painter().line_segment(
+                                    [Pos2::new(ui.min_rect().left(), sep_y), Pos2::new(ui.min_rect().right(), sep_y)],
+                                    Stroke::new(0.6, p.border),
+                                );
+                                ui.add_space(10.0);
+
+                                // 3. Bottom 4 Media & Mouse Controls: 扬声器 / 麦克风⌄ / 摄像头⌄ / 鼠标设置⌄
+                                let is_mp4 = state.record_setup.format == RecordingFormat::Mp4;
+                                let col_w = (card_w - 32.0) / 4.0;
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+
+                                    // Control 1: 扬声器 (System Audio)
+                                    let spk_on = is_mp4 && state.record_setup.capture_system_audio;
+                                    let (spk_r, spk_resp) = ui.allocate_exact_size(Vec2::new(col_w, 46.0), Sense::click());
+                                    draw_record_toggle_tile(
+                                        ui.painter(),
+                                        spk_r,
+                                        IconKind::Speaker,
+                                        "扬声器",
+                                        spk_on,
+                                        false,
+                                        spk_resp.hovered(),
+                                        &p,
+                                    );
+                                    if spk_resp
+                                        .on_hover_text(if is_mp4 {
+                                            "开关系统音频录制（扬声器）"
+                                        } else {
+                                            "GIF 格式不支持音频，请切换到 MP4"
+                                        })
+                                        .clicked()
+                                        && is_mp4
+                                    {
+                                        state.record_setup.capture_system_audio =
+                                            !state.record_setup.capture_system_audio;
+                                    }
+
+                                    // Control 2: 麦克风 ⌄
+                                    let mic_on = is_mp4 && state.record_setup.capture_microphone;
+                                    let (mic_r, mic_resp) = ui.allocate_exact_size(Vec2::new(col_w, 46.0), Sense::click());
+                                    draw_record_toggle_tile(
+                                        ui.painter(),
+                                        mic_r,
+                                        IconKind::Mic,
+                                        "麦克风",
+                                        mic_on,
+                                        true,
+                                        mic_resp.hovered() || state.record_setup_menu == RecordSetupMenu::Microphone,
+                                        &p,
+                                    );
+                                    let mic_resp = mic_resp.on_hover_text("左键开关麦克风；点击右侧下拉箭头选择设备");
+                                    if mic_resp.clicked() && is_mp4 {
+                                        let clicked_chevron = mic_resp
+                                            .interact_pointer_pos()
+                                            .is_some_and(|pt| pt.x > mic_r.center().x + 10.0);
+                                        if clicked_chevron {
+                                            state.record_setup_menu =
+                                                if state.record_setup_menu == RecordSetupMenu::Microphone {
+                                                    RecordSetupMenu::None
+                                                } else {
+                                                    RecordSetupMenu::Microphone
+                                                };
+                                        } else {
+                                            state.record_setup.capture_microphone =
+                                                !state.record_setup.capture_microphone;
+                                        }
+                                    }
+
+                                    // Control 3: 摄像头 ⌄
+                                    let cam_on = is_mp4 && state.record_setup.capture_camera;
+                                    let (cam_r, cam_resp) = ui.allocate_exact_size(Vec2::new(col_w, 46.0), Sense::click());
+                                    draw_record_toggle_tile(
+                                        ui.painter(),
+                                        cam_r,
+                                        IconKind::Camera,
+                                        "摄像头",
+                                        cam_on,
+                                        true,
+                                        cam_resp.hovered() || state.record_setup_menu == RecordSetupMenu::Camera,
+                                        &p,
+                                    );
+                                    let cam_resp = cam_resp.on_hover_text("左键开关圆形摄像头画中画；点击右侧箭头选择摄像头");
+                                    if cam_resp.clicked() && is_mp4 {
+                                        let clicked_chevron = cam_resp
+                                            .interact_pointer_pos()
+                                            .is_some_and(|pt| pt.x > cam_r.center().x + 10.0);
+                                        if clicked_chevron {
+                                            state.record_setup_menu =
+                                                if state.record_setup_menu == RecordSetupMenu::Camera {
+                                                    RecordSetupMenu::None
+                                                } else {
+                                                    RecordSetupMenu::Camera
+                                                };
+                                        } else {
+                                            state.record_setup.capture_camera =
+                                                !state.record_setup.capture_camera;
+                                        }
+                                    }
+
+                                    // Control 4: 鼠标设置 ⌄
+                                    let mouse_on = state.record_setup.show_cursor
+                                        || state.record_setup.show_mouse_clicks;
+                                    let (ms_r, ms_resp) = ui.allocate_exact_size(Vec2::new(col_w, 46.0), Sense::click());
+                                    draw_record_toggle_tile(
+                                        ui.painter(),
+                                        ms_r,
+                                        IconKind::CursorClick,
+                                        "鼠标设置",
+                                        mouse_on,
+                                        true,
+                                        ms_resp.hovered() || state.record_setup_menu == RecordSetupMenu::Mouse,
+                                        &p,
+                                    );
+                                    if ms_resp.on_hover_text("配置录制时是否显示鼠标指针与点击光圈").clicked() {
+                                        state.record_setup_menu =
+                                            if state.record_setup_menu == RecordSetupMenu::Mouse {
+                                                RecordSetupMenu::None
+                                            } else {
+                                                RecordSetupMenu::Mouse
+                                            };
+                                    }
+                                });
+                            });
+                    });
+
+                // Dropdown popover for 麦克风 / 摄像头 / 鼠标设置
+                if state.record_setup_menu != RecordSetupMenu::None {
+                    let pop_w = 232.0;
+                    let col_offset = match state.record_setup_menu {
+                        RecordSetupMenu::Microphone => 56.0,
+                        RecordSetupMenu::Camera => 110.0,
+                        RecordSetupMenu::Mouse => card_w - pop_w,
+                        RecordSetupMenu::None => 0.0,
+                    };
+                    let pop_pos = Pos2::new(
+                        (card_pos.x + col_offset).clamp(14.0, (viewport_rect.right() - pop_w - 14.0).max(14.0)),
+                        (card_pos.y + card_h + 6.0).min(viewport_rect.bottom() - 130.0),
+                    );
+                    egui::Area::new(egui::Id::unique("nullshot_prerecord_menu"))
+                        .fixed_pos(pop_pos)
+                        .order(egui::Order::Tooltip)
+                        .show(&vp_ctx, |ui| {
+                            egui::Frame::new()
+                                .fill(p.pill_bg)
+                                .corner_radius(CornerRadius::same(10))
+                                .stroke(Stroke::new(0.8, p.pill_border))
+                                .shadow(Shadow {
+                                    offset: [0, 8],
+                                    blur: 22,
+                                    spread: 0,
+                                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 50),
+                                })
+                                .inner_margin(egui::Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(pop_w - 20.0);
+                                    match state.record_setup_menu {
+                                        RecordSetupMenu::Microphone => {
+                                            ui.horizontal(|ui| {
+                                                ui.label(egui::RichText::new("启用麦克风").size(12.0).color(p.text_primary));
+                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                    mac_toggle(ui, &mut state.record_setup.capture_microphone, &p);
+                                                });
+                                            });
+                                            ui.separator();
+                                            if state.available_mics.is_empty() {
+                                                ui.label(egui::RichText::new("未检测到麦克风设备").size(11.5).color(p.text_muted));
+                                            } else {
+                                                for dev in &state.available_mics {
+                                                    let selected = state.record_setup.microphone_device_id.as_deref()
+                                                        == Some(dev.id.as_str())
+                                                        || (state.record_setup.microphone_device_id.is_none() && dev.is_default);
+                                                    let label = if selected {
+                                                        format!("✓ {}", dev.name)
+                                                    } else {
+                                                        format!("   {}", dev.name)
+                                                    };
+                                                    if ui.selectable_label(selected, label).clicked() {
+                                                        state.record_setup.microphone_device_id = Some(dev.id.clone());
+                                                        state.record_setup.capture_microphone = true;
+                                                        state.record_setup_menu = RecordSetupMenu::None;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        RecordSetupMenu::Camera => {
+                                            ui.horizontal(|ui| {
+                                                ui.label(egui::RichText::new("启用圆形画中画摄像头").size(12.0).color(p.text_primary));
+                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                    mac_toggle(ui, &mut state.record_setup.capture_camera, &p);
+                                                });
+                                            });
+                                            ui.separator();
+                                            if state.available_cameras.is_empty() {
+                                                ui.label(egui::RichText::new("未检测到摄像头设备").size(11.5).color(p.text_muted));
+                                            } else {
+                                                for dev in &state.available_cameras {
+                                                    let selected = state.record_setup.camera_device_id.as_deref()
+                                                        == Some(dev.id.as_str())
+                                                        || (state.record_setup.camera_device_id.is_none() && dev.is_default);
+                                                    let label = if selected {
+                                                        format!("✓ {}", dev.name)
+                                                    } else {
+                                                        format!("   {}", dev.name)
+                                                    };
+                                                    if ui.selectable_label(selected, label).clicked() {
+                                                        state.record_setup.camera_device_id = Some(dev.id.clone());
+                                                        state.record_setup.capture_camera = true;
+                                                        state.record_setup_menu = RecordSetupMenu::None;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        RecordSetupMenu::Mouse => {
+                                            ui.horizontal(|ui| {
+                                                ui.label(egui::RichText::new("显示鼠标指针").size(12.0).color(p.text_primary));
+                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                    mac_toggle(ui, &mut state.record_setup.show_cursor, &p);
+                                                });
+                                            });
+                                            ui.add_space(6.0);
+                                            ui.horizontal(|ui| {
+                                                ui.label(egui::RichText::new("显示点击光圈动画").size(12.0).color(p.text_primary));
+                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                    mac_toggle(ui, &mut state.record_setup.show_mouse_clicks, &p);
+                                                });
+                                            });
+                                        }
+                                        RecordSetupMenu::None => {}
+                                    }
+                                });
+                        });
+                }
+            }
+        }
+
+        // ── Adaptive Frosted Pill Toolbar (shown once region is captured, hidden during Pre-Record Setup) ────
         if let (Some(sel), Some(_)) = (state.selection, &state.session) {
+            if !state.record_setup_mode {
             let toolbar_w = 830.0;
             let base_x = (sel.right() - toolbar_w)
                 .clamp(14.0, (viewport_rect.width() - toolbar_w - 14.0).max(14.0));
@@ -1974,26 +2417,19 @@ pub fn show_capture_overlay(
                                         false,
                                         Some(overlay_palette::APPLE_RED),
                                         &p,
-                                        "录制当前选区（打码框与水印将实时烧录进视频）",
+                                        "进入录屏准备面板（可配置 MP4/GIF、扬声器、麦克风、摄像头与鼠标）",
                                     )
                                     .clicked()
                                     {
-                                        let disp_x = (win_origin.x - state.display.logical_x) + sel.left();
-                                        let disp_y = (win_origin.y - state.display.logical_y) + sel.top();
-                                        outcome = OverlayOutcome::StartRecord {
-                                            display_id: state.display.id,
-                                            logical_x: disp_x,
-                                            logical_y: disp_y,
-                                            logical_w: sel.width(),
-                                            logical_h: sel.height(),
-                                            format: state.record_format_choice,
-                                            live_redactions: state.collect_live_redactions(),
-                                            watermark_override: if state.watermark.visible_enabled {
-                                                Some(state.watermark.clone())
-                                            } else {
-                                                None
-                                            },
-                                        };
+                                        state.record_setup_mode = true;
+                                        state.record_setup_menu = RecordSetupMenu::None;
+                                        state.show_watermark_panel = false;
+                                        state.show_ocr_panel = false;
+                                        if !state.devices_loaded {
+                                            state.available_mics = platform.microphones();
+                                            state.available_cameras = platform.cameras();
+                                            state.devices_loaded = true;
+                                        }
                                     }
                                 }
 
@@ -2161,6 +2597,7 @@ pub fn show_capture_overlay(
                             });
                     }
                 });
+            }
         }
 
         // Compact Frosted Watermark Popover inside Capture Overlay
@@ -2467,6 +2904,57 @@ fn sub_pill_chip(ui: &mut egui::Ui, label: &str, active: bool, p: &Palette) -> b
     }
     ui.painter().galley(rect.center() - galley.size() * 0.5, galley, fg);
     resp.clicked()
+}
+
+fn draw_record_toggle_tile(
+    painter: &egui::Painter,
+    rect: Rect,
+    icon: IconKind,
+    label: &str,
+    enabled: bool,
+    has_dropdown: bool,
+    hovered: bool,
+    p: &Palette,
+) {
+    if hovered {
+        painter.rect_filled(rect.shrink2(Vec2::new(2.0, 0.0)), CornerRadius::same(8), p.row_hover);
+    }
+    let icon_col = if enabled {
+        Color32::from_rgb(16, 68, 214)
+    } else {
+        p.text_muted
+    };
+    let icon_rect = Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + 14.0), Vec2::splat(22.0));
+    draw_icon(painter, icon_rect, icon, icon_col);
+
+    // Signature red diagonal slash when OFF (matches reference design!)
+    if !enabled {
+        let slash = Stroke::new(1.7, Color32::from_rgb(220, 53, 69));
+        painter.line_segment(
+            [
+                Pos2::new(icon_rect.left() + 3.5, icon_rect.top() + 3.5),
+                Pos2::new(icon_rect.right() - 3.5, icon_rect.bottom() - 3.5),
+            ],
+            slash,
+        );
+    }
+
+    // Small downward chevron next to icon when device/options menu is available
+    if has_dropdown {
+        let cx = icon_rect.right() + 5.5;
+        let cy = icon_rect.center().y + 1.0;
+        let cs = Stroke::new(1.2, p.text_muted);
+        painter.line_segment([Pos2::new(cx - 2.8, cy - 1.5), Pos2::new(cx, cy + 1.5)], cs);
+        painter.line_segment([Pos2::new(cx, cy + 1.5), Pos2::new(cx + 2.8, cy - 1.5)], cs);
+    }
+
+    painter.text(
+        Pos2::new(rect.center().x, rect.bottom() - 9.0),
+        egui::Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(11.0),
+        if enabled { p.text_primary } else { p.text_secondary },
+    );
 }
 
 fn toolbar_divider(ui: &mut egui::Ui, p: &Palette) {

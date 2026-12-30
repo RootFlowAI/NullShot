@@ -33,6 +33,12 @@ pub struct AppConfig {
     pub record_format: RecordingFormat,
     pub record_fps: u32,
     pub record_audio: bool,
+    pub record_mic: bool,
+    pub record_mic_id: Option<String>,
+    pub record_camera: bool,
+    pub record_camera_id: Option<String>,
+    pub record_show_cursor: bool,
+    pub record_show_clicks: bool,
     pub watermark: WatermarkSettings,
 }
 
@@ -50,6 +56,12 @@ impl Default for AppConfig {
             record_format: RecordingFormat::Mp4,
             record_fps: 30,
             record_audio: false,
+            record_mic: false,
+            record_mic_id: None,
+            record_camera: false,
+            record_camera_id: None,
+            record_show_cursor: true,
+            record_show_clicks: false,
             watermark: WatermarkSettings::default(),
         }
     }

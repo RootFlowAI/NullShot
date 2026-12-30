@@ -50,6 +50,10 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
     <true/>
     <key>NSScreenCaptureUsageDescription</key>
     <string>NullShot needs Screen Recording access to capture screenshots, scrolling captures, and hardware-accelerated screen recordings.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>NullShot uses Microphone access when you enable microphone narration during screen recording.</string>
+    <key>NSCameraUsageDescription</key>
+    <string>NullShot uses Camera access when you enable picture-in-picture webcam overlay during screen recording.</string>
     <key>NSAccessibilityUsageDescription</key>
     <string>NullShot optionally uses Accessibility access for UI element snapping and auto-scroll capture.</string>
 </dict>

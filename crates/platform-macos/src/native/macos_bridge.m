@@ -501,17 +501,76 @@ bool ns_inject_scroll(float logical_x, float logical_y, int32_t delta_lines) {
     return true;
 }
 
+char *ns_list_microphones_json(void) {
+    @autoreleasepool {
+        NSMutableArray *arr = [NSMutableArray array];
+        AVCaptureDevice *def = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeAudio];
+        NSString *defId = def.uniqueID ?: @"";
+
+        NSMutableArray<AVCaptureDeviceType> *types = [NSMutableArray arrayWithObject:AVCaptureDeviceTypeMicrophone];
+        if (@available(macOS 14.0, *)) {
+            [types addObject:AVCaptureDeviceTypeExternal];
+        }
+        AVCaptureDeviceDiscoverySession *disc =
+            [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:types
+                                                                   mediaType:AVMediaTypeAudio
+                                                                    position:AVCaptureDevicePositionUnspecified];
+        for (AVCaptureDevice *d in disc.devices) {
+            [arr addObject:@{
+                @"id": d.uniqueID ?: @"",
+                @"name": d.localizedName ?: @"Microphone",
+                @"is_default": [NSNumber numberWithBool:[d.uniqueID isEqualToString:defId]],
+            }];
+        }
+        return ns_json_from_object(arr);
+    }
+}
+
+char *ns_list_cameras_json(void) {
+    @autoreleasepool {
+        NSMutableArray *arr = [NSMutableArray array];
+        AVCaptureDevice *def = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
+        NSString *defId = def.uniqueID ?: @"";
+
+        NSMutableArray<AVCaptureDeviceType> *types =
+            [NSMutableArray arrayWithObject:AVCaptureDeviceTypeBuiltInWideAngleCamera];
+        if (@available(macOS 14.0, *)) {
+            [types addObject:AVCaptureDeviceTypeExternal];
+            [types addObject:AVCaptureDeviceTypeContinuityCamera];
+        }
+        AVCaptureDeviceDiscoverySession *disc =
+            [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:types
+                                                                   mediaType:AVMediaTypeVideo
+                                                                    position:AVCaptureDevicePositionUnspecified];
+        for (AVCaptureDevice *d in disc.devices) {
+            [arr addObject:@{
+                @"id": d.uniqueID ?: @"",
+                @"name": d.localizedName ?: @"Camera",
+                @"is_default": [NSNumber numberWithBool:[d.uniqueID isEqualToString:defId]],
+            }];
+        }
+        return ns_json_from_object(arr);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Hardware-accelerated ScreenCaptureKit + VideoToolbox MP4 Recorder with Live Redaction
 // ---------------------------------------------------------------------------
 
-@interface NullShotMp4Recorder : NSObject <SCStreamOutput, SCStreamDelegate>
+@interface NullShotMp4Recorder : NSObject <SCStreamOutput, SCStreamDelegate, AVCaptureVideoDataOutputSampleBufferDelegate>
 @property (nonatomic, strong) SCStream *stream;
 @property (nonatomic, strong) AVAssetWriter *writer;
 @property (nonatomic, strong) AVAssetWriterInput *videoInput;
 @property (nonatomic, strong) AVAssetWriterInputPixelBufferAdaptor *pixelAdaptor;
 @property (nonatomic, strong) AVAssetWriterInput *audioInput;
+@property (nonatomic, strong) AVAssetWriterInput *micInput;
 @property (nonatomic, strong) dispatch_queue_t sampleQueue;
+@property (nonatomic, strong) AVCaptureSession *camSession;
+@property (nonatomic, strong) dispatch_queue_t camQueue;
+@property (nonatomic, strong) NSLock *camLock;
+@property (nonatomic, assign) CVPixelBufferRef latestCamPixelBuffer;
+@property (nonatomic, assign) BOOL hasCamera;
+@property (nonatomic, strong) NSPanel *camPreviewPanel;
 @property (nonatomic, copy) NSString *outputPath;
 @property (nonatomic, assign) BOOL recording;
 @property (nonatomic, assign) BOOL paused;
@@ -629,6 +688,80 @@ static void blend_watermark_rgba_onto_bgra(
     }
 }
 
+static void composite_camera_circle_pip_bgra(
+    uint8_t *dstBase,
+    size_t dstW,
+    size_t dstH,
+    size_t dstStride,
+    CVPixelBufferRef camBuf
+) {
+    if (!camBuf) return;
+    CVPixelBufferLockBaseAddress(camBuf, kCVPixelBufferLock_ReadOnly);
+    size_t camW = CVPixelBufferGetWidth(camBuf);
+    size_t camH = CVPixelBufferGetHeight(camBuf);
+    size_t camStride = CVPixelBufferGetBytesPerRow(camBuf);
+    const uint8_t *camBase = (const uint8_t *)CVPixelBufferGetBaseAddress(camBuf);
+
+    if (camBase && camW > 0 && camH > 0) {
+        size_t minSide = MIN(dstW, dstH);
+        size_t diam = (size_t)MAX(96.0, MIN(320.0, round((double)minSide * 0.24)));
+        if (diam + 24 < dstW && diam + 24 < dstH) {
+            double margin = MAX(16.0, round((double)minSide * 0.025));
+            double cx = (double)dstW - margin - (double)diam * 0.5;
+            double cy = (double)dstH - margin - (double)diam * 0.5;
+            double radius = (double)diam * 0.5;
+            double innerR = radius - 3.0;
+            double outerR = radius + 1.2;
+
+            size_t cropSide = MIN(camW, camH);
+            size_t cropX0 = (camW - cropSide) / 2;
+            size_t cropY0 = (camH - cropSide) / 2;
+
+            int32_t yStart = MAX(0, (int32_t)floor(cy - outerR));
+            int32_t yEnd = MIN((int32_t)dstH - 1, (int32_t)ceil(cy + outerR));
+            int32_t xStart = MAX(0, (int32_t)floor(cx - outerR));
+            int32_t xEnd = MIN((int32_t)dstW - 1, (int32_t)ceil(cx + outerR));
+
+            for (int32_t y = yStart; y <= yEnd; y++) {
+                double dy = (double)y + 0.5 - cy;
+                uint8_t *dRow = dstBase + (size_t)y * dstStride;
+                for (int32_t x = xStart; x <= xEnd; x++) {
+                    double dx = (double)x + 0.5 - cx;
+                    double dist = sqrt(dx * dx + dy * dy);
+                    if (dist > outerR) continue;
+
+                    uint8_t *d = dRow + (size_t)x * 4;
+                    if (dist >= innerR) {
+                        // Crisp white ring border with smooth outer anti-aliasing
+                        double alpha = 1.0;
+                        if (dist > radius) {
+                            alpha = MAX(0.0, MIN(1.0, (outerR - dist) / (outerR - radius)));
+                        }
+                        uint32_t a = (uint32_t)round(alpha * 245.0);
+                        uint32_t inv = 255 - a;
+                        d[0] = (uint8_t)((255 * a + d[0] * inv + 127) / 255);
+                        d[1] = (uint8_t)((255 * a + d[1] * inv + 127) / 255);
+                        d[2] = (uint8_t)((255 * a + d[2] * inv + 127) / 255);
+                        d[3] = 255;
+                    } else {
+                        // Horizontal mirror (natural FaceTime-like self-view) + center-square crop
+                        double u = 1.0 - ((dx + innerR) / (2.0 * innerR));
+                        double v = (dy + innerR) / (2.0 * innerR);
+                        size_t sx = cropX0 + (size_t)MAX(0.0, MIN((double)(cropSide - 1), u * (double)(cropSide - 1)));
+                        size_t sy = cropY0 + (size_t)MAX(0.0, MIN((double)(cropSide - 1), v * (double)(cropSide - 1)));
+                        const uint8_t *s = camBase + sy * camStride + sx * 4;
+                        d[0] = s[0];
+                        d[1] = s[1];
+                        d[2] = s[2];
+                        d[3] = 255;
+                    }
+                }
+            }
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(camBuf, kCVPixelBufferLock_ReadOnly);
+}
+
 @implementation NullShotMp4Recorder
 
 - (void)dealloc {
@@ -640,6 +773,27 @@ static void blend_watermark_rgba_onto_bgra(
         free(self.watermarkRgba);
         self.watermarkRgba = NULL;
     }
+    if (self.latestCamPixelBuffer) {
+        CVPixelBufferRelease(self.latestCamPixelBuffer);
+        self.latestCamPixelBuffer = NULL;
+    }
+}
+
+- (void)captureOutput:(AVCaptureOutput *)output
+didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
+       fromConnection:(AVCaptureConnection *)connection {
+    (void)output;
+    (void)connection;
+    if (!self.recording) return;
+    CVImageBufferRef pb = CMSampleBufferGetImageBuffer(sampleBuffer);
+    if (!pb) return;
+    CVPixelBufferRetain(pb);
+    [self.camLock lock];
+    if (self.latestCamPixelBuffer) {
+        CVPixelBufferRelease(self.latestCamPixelBuffer);
+    }
+    self.latestCamPixelBuffer = pb;
+    [self.camLock unlock];
 }
 
 - (void)stream:(SCStream *)stream
@@ -684,7 +838,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         if (!self.sessionStarted || self.writer.status != AVAssetWriterStatusWriting) return;
         if (!self.videoInput.isReadyForMoreMediaData) return;
 
-        if ((self.redactionCount > 0 || self.watermarkRgba != NULL) && self.pixelAdaptor.pixelBufferPool) {
+        if ((self.redactionCount > 0 || self.watermarkRgba != NULL || self.hasCamera) && self.pixelAdaptor.pixelBufferPool) {
             CVPixelBufferRef dstBuf = NULL;
             if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, self.pixelAdaptor.pixelBufferPool, &dstBuf) == kCVReturnSuccess && dstBuf) {
                 CVPixelBufferLockBaseAddress(imgBuf, kCVPixelBufferLock_ReadOnly);
@@ -710,6 +864,18 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
                 if (self.watermarkRgba != NULL) {
                     blend_watermark_rgba_onto_bgra(dstBase, dstW, dstH, dstStride, self.watermarkRgba, self.watermarkW, self.watermarkH);
                 }
+                if (self.hasCamera) {
+                    CVPixelBufferRef camSnap = NULL;
+                    [self.camLock lock];
+                    if (self.latestCamPixelBuffer) {
+                        camSnap = CVPixelBufferRetain(self.latestCamPixelBuffer);
+                    }
+                    [self.camLock unlock];
+                    if (camSnap) {
+                        composite_camera_circle_pip_bgra(dstBase, dstW, dstH, dstStride, camSnap);
+                        CVPixelBufferRelease(camSnap);
+                    }
+                }
 
                 CVPixelBufferUnlockBaseAddress(dstBuf, 0);
                 CVPixelBufferUnlockBaseAddress(imgBuf, kCVPixelBufferLock_ReadOnly);
@@ -727,6 +893,14 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     } else if (type == SCStreamOutputTypeAudio && self.audioInput && self.sessionStarted) {
         if (self.writer.status == AVAssetWriterStatusWriting && self.audioInput.isReadyForMoreMediaData) {
             [self.audioInput appendSampleBuffer:sampleBuffer];
+        }
+    } else {
+        if (@available(macOS 15.0, *)) {
+            if (type == SCStreamOutputTypeMicrophone && self.micInput && self.sessionStarted) {
+                if (self.writer.status == AVAssetWriterStatusWriting && self.micInput.isReadyForMoreMediaData) {
+                    [self.micInput appendSampleBuffer:sampleBuffer];
+                }
+            }
         }
     }
 }
@@ -749,6 +923,12 @@ char *ns_start_mp4_recording(
     float h,
     uint32_t fps,
     bool capture_audio,
+    bool capture_mic,
+    const char *mic_device_id,
+    bool capture_camera,
+    const char *camera_device_id,
+    bool show_cursor,
+    bool show_mouse_clicks,
     const char *output_path,
     const NsLiveRedaction *redactions,
     size_t redaction_count,
@@ -763,8 +943,36 @@ char *ns_start_mp4_recording(
         if (!output_path) return strdup("Output path is null");
 
         NSString *pathStr = [NSString stringWithUTF8String:output_path];
+        NSString *micIdStr = (mic_device_id && strlen(mic_device_id) > 0)
+            ? [NSString stringWithUTF8String:mic_device_id]
+            : nil;
+        NSString *camIdStr = (camera_device_id && strlen(camera_device_id) > 0)
+            ? [NSString stringWithUTF8String:camera_device_id]
+            : nil;
         NSURL *outURL = [NSURL fileURLWithPath:pathStr];
         [[NSFileManager defaultManager] removeItemAtURL:outURL error:nil];
+
+        // Trigger TCC prompt upfront if Microphone or Camera is enabled for the first time
+        if (capture_mic) {
+            if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] == AVAuthorizationStatusNotDetermined) {
+                dispatch_semaphore_t msem = dispatch_semaphore_create(0);
+                [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
+                    (void)granted;
+                    dispatch_semaphore_signal(msem);
+                }];
+                dispatch_semaphore_wait(msem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)));
+            }
+        }
+        if (capture_camera) {
+            if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo] == AVAuthorizationStatusNotDetermined) {
+                dispatch_semaphore_t csem = dispatch_semaphore_create(0);
+                [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo completionHandler:^(BOOL granted) {
+                    (void)granted;
+                    dispatch_semaphore_signal(csem);
+                }];
+                dispatch_semaphore_wait(csem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)));
+            }
+        }
 
         __block char *errOut = NULL;
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
@@ -814,9 +1022,18 @@ char *ns_start_mp4_recording(
             cfg.height = outH;
             cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)clampedFps);
             cfg.pixelFormat = kCVPixelFormatType_32BGRA;
-            cfg.showsCursor = YES;
+            cfg.showsCursor = show_cursor ? YES : NO;
             cfg.queueDepth = 5;
             cfg.capturesAudio = capture_audio ? YES : NO;
+            if (@available(macOS 15.0, *)) {
+                cfg.showMouseClicks = show_mouse_clicks ? YES : NO;
+                if (capture_mic) {
+                    cfg.captureMicrophone = YES;
+                    if (micIdStr) {
+                        cfg.microphoneCaptureDeviceID = micIdStr;
+                    }
+                }
+            }
 
             NSError *writerErr = nil;
             AVAssetWriter *writer = [[AVAssetWriter alloc] initWithURL:outURL fileType:AVFileTypeMPEG4 error:&writerErr];
@@ -867,16 +1084,114 @@ char *ns_start_mp4_recording(
                 }
             }
 
+            AVAssetWriterInput *mInput = nil;
+            if (capture_mic) {
+                if (@available(macOS 15.0, *)) {
+                    NSDictionary *micSettings = @{
+                        AVFormatIDKey: @(kAudioFormatMPEG4AAC),
+                        AVNumberOfChannelsKey: @(1),
+                        AVSampleRateKey: @(48000),
+                        AVEncoderBitRateKey: @(128000),
+                    };
+                    mInput = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio outputSettings:micSettings];
+                    mInput.expectsMediaDataInRealTime = YES;
+                    if ([writer canAddInput:mInput]) {
+                        [writer addInput:mInput];
+                    }
+                }
+            }
+
             NullShotMp4Recorder *rec = [[NullShotMp4Recorder alloc] init];
             rec.writer = writer;
             rec.videoInput = vInput;
             rec.pixelAdaptor = adaptor;
             rec.audioInput = aInput;
+            rec.micInput = mInput;
             rec.outputPath = pathStr;
             rec.sampleQueue = dispatch_queue_create("com.nullshot.recorder.samples", DISPATCH_QUEUE_SERIAL);
             rec.pausedOffset = kCMTimeZero;
             rec.outWidth = outW;
             rec.outHeight = outH;
+            rec.camLock = [[NSLock alloc] init];
+
+            if (capture_camera) {
+                AVCaptureDevice *camDev = camIdStr
+                    ? [AVCaptureDevice deviceWithUniqueID:camIdStr]
+                    : [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
+                if (!camDev) {
+                    camDev = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
+                }
+                if (camDev) {
+                    NSError *camErr = nil;
+                    AVCaptureDeviceInput *camIn = [AVCaptureDeviceInput deviceInputWithDevice:camDev error:&camErr];
+                    if (camIn && !camErr) {
+                        AVCaptureSession *cs = [[AVCaptureSession alloc] init];
+                        if ([cs canSetSessionPreset:AVCaptureSessionPreset640x480]) {
+                            cs.sessionPreset = AVCaptureSessionPreset640x480;
+                        }
+                        if ([cs canAddInput:camIn]) {
+                            [cs addInput:camIn];
+                        }
+                        AVCaptureVideoDataOutput *vOut = [[AVCaptureVideoDataOutput alloc] init];
+                        vOut.videoSettings = @{(id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA)};
+                        vOut.alwaysDiscardsLateVideoFrames = YES;
+                        rec.camQueue = dispatch_queue_create("com.nullshot.recorder.camera", DISPATCH_QUEUE_SERIAL);
+                        [vOut setSampleBufferDelegate:rec queue:rec.camQueue];
+                        if ([cs canAddOutput:vOut]) {
+                            [cs addOutput:vOut];
+                        }
+                        rec.camSession = cs;
+                        rec.hasCamera = YES;
+                        [cs startRunning];
+
+                        // Show matching live circular PiP preview NSPanel (click-through, excluded from ScreenCaptureKit)
+                        CGRect dispBounds = CGDisplayBounds(target.displayID);
+                        CGFloat primaryH = CGDisplayBounds(CGMainDisplayID()).size.height;
+                        CGFloat minLogical = MIN(w, h);
+                        CGFloat pipDiam = MAX(64.0, MIN(160.0, round(minLogical * 0.24)));
+                        if (pipDiam + 20.0 < w && pipDiam + 20.0 < h) {
+                            CGFloat margin = MAX(10.0, round(minLogical * 0.025));
+                            CGFloat gx = dispBounds.origin.x + x + w - margin - pipDiam;
+                            CGFloat gy = dispBounds.origin.y + y + h - margin - pipDiam;
+                            CGFloat appkitY = primaryH - (gy + pipDiam);
+                            dispatch_async(dispatch_get_main_queue(), ^{
+                                NSPanel *pip = [[NSPanel alloc]
+                                    initWithContentRect:NSMakeRect(gx, appkitY, pipDiam, pipDiam)
+                                              styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
+                                                backing:NSBackingStoreBuffered
+                                                  defer:NO];
+                                pip.opaque = NO;
+                                pip.backgroundColor = [NSColor clearColor];
+                                pip.hasShadow = YES;
+                                pip.ignoresMouseEvents = YES;
+                                pip.floatingPanel = YES;
+                                pip.hidesOnDeactivate = NO;
+                                pip.canHide = NO;
+                                pip.level = (NSWindowLevel)(CGShieldingWindowLevel() - 1);
+                                pip.collectionBehavior =
+                                    NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                    NSWindowCollectionBehaviorFullScreenAuxiliary |
+                                    NSWindowCollectionBehaviorStationary |
+                                    NSWindowCollectionBehaviorIgnoresCycle;
+                                NSView *cv = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, pipDiam, pipDiam)];
+                                cv.wantsLayer = YES;
+                                cv.layer.cornerRadius = pipDiam * 0.5;
+                                cv.layer.masksToBounds = YES;
+                                cv.layer.borderWidth = 2.0;
+                                cv.layer.borderColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.92].CGColor;
+                                AVCaptureVideoPreviewLayer *pl = [AVCaptureVideoPreviewLayer layerWithSession:cs];
+                                pl.frame = cv.bounds;
+                                pl.videoGravity = AVLayerVideoGravityResizeAspectFill;
+                                pl.transform = CATransform3DMakeScale(-1.0, 1.0, 1.0); // mirrored self-view
+                                [cv.layer addSublayer:pl];
+                                pip.contentView = cv;
+                                [pip orderFrontRegardless];
+                                rec.camPreviewPanel = pip;
+                            });
+                        }
+                    }
+                }
+            }
 
             if (redactions && redaction_count > 0) {
                 rec.redactions = (NsLiveRedaction *)calloc(redaction_count, sizeof(NsLiveRedaction));
@@ -903,6 +1218,11 @@ char *ns_start_mp4_recording(
             }
             if (capture_audio) {
                 [stream addStreamOutput:rec type:SCStreamOutputTypeAudio sampleHandlerQueue:rec.sampleQueue error:nil];
+            }
+            if (capture_mic && mInput) {
+                if (@available(macOS 15.0, *)) {
+                    [stream addStreamOutput:rec type:SCStreamOutputTypeMicrophone sampleHandlerQueue:rec.sampleQueue error:nil];
+                }
             }
 
             rec.stream = stream;
@@ -946,6 +1266,18 @@ char *ns_stop_mp4_recording(void) {
         gRecorder = nil;
         rec.recording = NO;
 
+        if (rec.camSession) {
+            [rec.camSession stopRunning];
+            rec.camSession = nil;
+        }
+        if (rec.camPreviewPanel) {
+            NSPanel *pip = rec.camPreviewPanel;
+            rec.camPreviewPanel = nil;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [pip orderOut:nil];
+            });
+        }
+
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
         [rec.stream stopCaptureWithCompletionHandler:^(NSError *stopErr) {
             (void)stopErr;
@@ -953,6 +1285,7 @@ char *ns_stop_mp4_recording(void) {
                 if (rec.sessionStarted && rec.writer.status == AVAssetWriterStatusWriting) {
                     [rec.videoInput markAsFinished];
                     if (rec.audioInput) [rec.audioInput markAsFinished];
+                    if (rec.micInput) [rec.micInput markAsFinished];
                     [rec.writer finishWritingWithCompletionHandler:^{
                         dispatch_semaphore_signal(sem);
                     }];

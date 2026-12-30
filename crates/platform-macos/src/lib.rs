@@ -1,8 +1,8 @@
 use core_engine::export_gif_animation;
 use core_redact::{RedactionMode, RedactionOptions, RedactionRegion, apply_redaction};
 use platform_api::{
-    BarcodeResult, DisplayInfo, OcrTextBlock, PlatformBackend, PlatformError, PlatformResult,
-    RecordingConfig, RecordingFormat, RecordingStatus, RgbaImage, WindowInfo,
+    BarcodeResult, DisplayInfo, MediaDeviceInfo, OcrTextBlock, PlatformBackend, PlatformError,
+    PlatformResult, RecordingConfig, RecordingFormat, RecordingStatus, RgbaImage, WindowInfo,
 };
 use std::ffi::{CStr, CString};
 use std::path::PathBuf;
@@ -55,6 +55,8 @@ mod ffi {
 
         pub fn ns_list_displays_json() -> *mut c_char;
         pub fn ns_list_windows_json() -> *mut c_char;
+        pub fn ns_list_microphones_json() -> *mut c_char;
+        pub fn ns_list_cameras_json() -> *mut c_char;
 
         pub fn ns_capture_display(display_id: u32) -> NsImageBuffer;
         pub fn ns_capture_region(
@@ -91,6 +93,12 @@ mod ffi {
             h: f32,
             fps: u32,
             capture_audio: bool,
+            capture_mic: bool,
+            mic_device_id: *const c_char,
+            capture_camera: bool,
+            camera_device_id: *const c_char,
+            show_cursor: bool,
+            show_mouse_clicks: bool,
             output_path: *const c_char,
             redactions: *const NsLiveRedaction,
             redaction_count: usize,
@@ -385,11 +393,31 @@ impl PlatformBackend for MacOsPlatform {
         }
     }
 
+    fn microphones(&self) -> Vec<MediaDeviceInfo> {
+        let json = Self::take_c_string(unsafe { ffi::ns_list_microphones_json() })
+            .unwrap_or_else(|| "[]".into());
+        serde_json::from_str(&json).unwrap_or_default()
+    }
+
+    fn cameras(&self) -> Vec<MediaDeviceInfo> {
+        let json = Self::take_c_string(unsafe { ffi::ns_list_cameras_json() })
+            .unwrap_or_else(|| "[]".into());
+        serde_json::from_str(&json).unwrap_or_default()
+    }
+
     fn start_recording(&self, config: RecordingConfig) -> PlatformResult<()> {
         match config.format {
             RecordingFormat::Mp4 => {
                 let c_path = CString::new(config.output_path.to_string_lossy().as_ref())
                     .map_err(|e| PlatformError::RecordingFailed(e.to_string()))?;
+                let c_mic = config
+                    .microphone_device_id
+                    .as_deref()
+                    .and_then(|s| CString::new(s).ok());
+                let c_cam = config
+                    .camera_device_id
+                    .as_deref()
+                    .and_then(|s| CString::new(s).ok());
                 let c_redactions: Vec<ffi::NsLiveRedaction> = config
                     .live_redactions
                     .iter()
@@ -422,6 +450,12 @@ impl PlatformBackend for MacOsPlatform {
                         config.logical_height,
                         config.fps,
                         config.capture_system_audio,
+                        config.capture_microphone,
+                        c_mic.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+                        config.capture_camera,
+                        c_cam.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+                        config.show_cursor,
+                        config.show_mouse_clicks,
                         c_path.as_ptr(),
                         if c_redactions.is_empty() {
                             std::ptr::null()

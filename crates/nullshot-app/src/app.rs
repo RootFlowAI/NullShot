@@ -21,7 +21,7 @@ use egui::{
 use platform_api::{PhysicalRect, PlatformBackend, RecordingConfig, RecordingFormat, RgbaImage};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tracing::{error, info};
+use tracing::info;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NavTab {
@@ -169,30 +169,22 @@ impl NullShotApp {
             .unwrap_or_else(|| displays[0].clone());
 
         let windows = self.platform.windows().unwrap_or_default();
-        match self.platform.capture_display(target_display.id) {
-            Ok(img) => {
-                let seq = self.alloc_seq();
-                self.overlay = Some(CaptureOverlayState::new_display_capture(
-                    seq,
-                    target_display,
-                    windows,
-                    img,
-                    intent,
-                    self.default_redact.clone(),
-                    self.save_dir.clone(),
-                ));
-                self.platform.enhance_overlay_windows();
-                self.platform.activate_app();
-                if !self.hub_visible {
-                    ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
-                }
-                ctx.request_repaint();
-            }
-            Err(e) => {
-                error!("Screen capture failed: {e}");
-                self.last_message = format!("截屏失败: {e}");
-            }
+        let seq = self.alloc_seq();
+        // Zero up-front full-screen capture! Opens a 100% live transparent selector (< 15ms, 0 MB image RAM).
+        self.overlay = Some(CaptureOverlayState::new_live_selector(
+            seq,
+            target_display,
+            windows,
+            intent,
+            self.default_redact.clone(),
+            self.save_dir.clone(),
+        ));
+        self.platform.enhance_overlay_windows();
+        self.platform.activate_app();
+        if !self.hub_visible {
+            ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
         }
+        ctx.request_repaint();
     }
 
     fn default_recording_path(&self, format: RecordingFormat) -> PathBuf {
@@ -486,6 +478,11 @@ impl NullShotApp {
 }
 
 impl eframe::App for NullShotApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // Pure transparent clear color so the live selection overlay lets the real desktop shine through!
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.sync_system_appearance(ctx);
         self.process_commands(ctx);

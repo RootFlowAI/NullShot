@@ -14,12 +14,17 @@ use tray_icon::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppCommand {
     StartCapture,
+    StartCaptureDelayed(u8),
     StartQuickOcr,
     StartScrollCapture,
+    PinClipboard,
     StartRecordMp4,
     StartRecordGif,
     TogglePauseRecording,
     StopRecording,
+    ScrollToggleAuto,
+    ScrollFinish,
+    ScrollCancel,
     ShowHub,
     Quit,
 }
@@ -30,14 +35,16 @@ pub enum HotkeySlot {
     Scroll,
     Record,
     Ocr,
+    PinClipboard,
 }
 
 impl HotkeySlot {
-    pub const ALL: [HotkeySlot; 4] = [
+    pub const ALL: [HotkeySlot; 5] = [
         HotkeySlot::Capture,
         HotkeySlot::Scroll,
         HotkeySlot::Record,
         HotkeySlot::Ocr,
+        HotkeySlot::PinClipboard,
     ];
 
     pub fn title(self) -> &'static str {
@@ -46,6 +53,7 @@ impl HotkeySlot {
             HotkeySlot::Scroll => "滚动长截图",
             HotkeySlot::Record => "开始 / 停止录屏",
             HotkeySlot::Ocr => "极速离线 OCR",
+            HotkeySlot::PinClipboard => "剪贴板一键贴图",
         }
     }
 
@@ -55,6 +63,7 @@ impl HotkeySlot {
             HotkeySlot::Scroll => "自动或手动滚动拼接长网页 / 长聊天记录",
             HotkeySlot::Record => "未录制时启动区域录屏，录制中再按立即停止并保存",
             HotkeySlot::Ocr => "框选即刻提取文字并复制到剪贴板",
+            HotkeySlot::PinClipboard => "直接将系统剪贴板里的图片置顶贴在屏幕上",
         }
     }
 
@@ -64,6 +73,7 @@ impl HotkeySlot {
             HotkeySlot::Scroll => AppCommand::StartScrollCapture,
             HotkeySlot::Record => AppCommand::StartRecordMp4,
             HotkeySlot::Ocr => AppCommand::StartQuickOcr,
+            HotkeySlot::PinClipboard => AppCommand::PinClipboard,
         }
     }
 }
@@ -177,6 +187,7 @@ pub struct HotkeyConfig {
     pub scroll: Option<HotkeySpec>,
     pub record: Option<HotkeySpec>,
     pub ocr: Option<HotkeySpec>,
+    pub pin_clipboard: Option<HotkeySpec>,
 }
 
 impl Default for HotkeyConfig {
@@ -186,6 +197,7 @@ impl Default for HotkeyConfig {
             scroll: Some(HotkeySpec::default_for_key("S")),
             record: Some(HotkeySpec::default_for_key("R")),
             ocr: Some(HotkeySpec::default_for_key("O")),
+            pin_clipboard: Some(HotkeySpec::default_for_key("P")),
         }
     }
 }
@@ -197,6 +209,7 @@ impl HotkeyConfig {
             HotkeySlot::Scroll => self.scroll.as_ref(),
             HotkeySlot::Record => self.record.as_ref(),
             HotkeySlot::Ocr => self.ocr.as_ref(),
+            HotkeySlot::PinClipboard => self.pin_clipboard.as_ref(),
         }
     }
 
@@ -221,6 +234,7 @@ impl HotkeyConfig {
             HotkeySlot::Scroll => self.scroll = spec,
             HotkeySlot::Record => self.record = spec,
             HotkeySlot::Ocr => self.ocr = spec,
+            HotkeySlot::PinClipboard => self.pin_clipboard = spec,
         }
     }
 
@@ -434,6 +448,7 @@ pub struct TrayAndHotkeys {
     m_scroll: MenuItem,
     m_rec_mp4: MenuItem,
     m_ocr: MenuItem,
+    m_pin_clip: MenuItem,
     pub tx: mpsc::Sender<AppCommand>,
     pub rx: mpsc::Receiver<AppCommand>,
 }
@@ -511,6 +526,8 @@ impl TrayAndHotkeys {
             true,
             None,
         );
+        let m_delay3 = MenuItem::new("延时 3 秒截图", true, None);
+        let m_delay5 = MenuItem::new("延时 5 秒截图", true, None);
         let m_scroll = MenuItem::new(
             format_menu_label("滚动长截图", hotkeys.scroll.as_ref()),
             true,
@@ -522,9 +539,15 @@ impl TrayAndHotkeys {
             None,
         );
         let m_rec_gif = MenuItem::new("区域录屏 GIF", true, None);
+        let m_pause_rec = MenuItem::new("⏸ 暂停 / 继续录屏", true, None);
         let m_stop_rec = MenuItem::new("⏹ 停止当前录屏并保存", true, None);
         let m_ocr = MenuItem::new(
             format_menu_label("极速 OCR 文本提取", hotkeys.ocr.as_ref()),
+            true,
+            None,
+        );
+        let m_pin_clip = MenuItem::new(
+            format_menu_label("📌 剪贴板一键贴图", hotkeys.pin_clipboard.as_ref()),
             true,
             None,
         );
@@ -532,20 +555,30 @@ impl TrayAndHotkeys {
         let m_quit = MenuItem::new("退出 NullShot", true, None);
 
         let id_m_capture: MenuId = m_capture.id().clone();
+        let id_m_delay3: MenuId = m_delay3.id().clone();
+        let id_m_delay5: MenuId = m_delay5.id().clone();
         let id_m_scroll: MenuId = m_scroll.id().clone();
         let id_m_rec_mp4: MenuId = m_rec_mp4.id().clone();
         let id_m_rec_gif: MenuId = m_rec_gif.id().clone();
+        let id_m_pause_rec: MenuId = m_pause_rec.id().clone();
         let id_m_stop_rec: MenuId = m_stop_rec.id().clone();
         let id_m_ocr: MenuId = m_ocr.id().clone();
+        let id_m_pin_clip: MenuId = m_pin_clip.id().clone();
         let id_m_hub: MenuId = m_hub.id().clone();
         let id_m_quit: MenuId = m_quit.id().clone();
 
         let _ = menu.append(&m_capture);
+        let _ = menu.append(&m_delay3);
+        let _ = menu.append(&m_delay5);
         let _ = menu.append(&m_scroll);
+        let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&m_rec_mp4);
         let _ = menu.append(&m_rec_gif);
+        let _ = menu.append(&m_pause_rec);
         let _ = menu.append(&m_stop_rec);
+        let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&m_ocr);
+        let _ = menu.append(&m_pin_clip);
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&m_hub);
         let _ = menu.append(&m_quit);
@@ -555,16 +588,24 @@ impl TrayAndHotkeys {
         MenuEvent::set_event_handler(Some(Arc::new(move |ev: MenuEvent| {
             let cmd = if ev.id == id_m_capture {
                 Some(AppCommand::StartCapture)
+            } else if ev.id == id_m_delay3 {
+                Some(AppCommand::StartCaptureDelayed(3))
+            } else if ev.id == id_m_delay5 {
+                Some(AppCommand::StartCaptureDelayed(5))
             } else if ev.id == id_m_scroll {
                 Some(AppCommand::StartScrollCapture)
             } else if ev.id == id_m_rec_mp4 {
                 Some(AppCommand::StartRecordMp4)
             } else if ev.id == id_m_rec_gif {
                 Some(AppCommand::StartRecordGif)
+            } else if ev.id == id_m_pause_rec {
+                Some(AppCommand::TogglePauseRecording)
             } else if ev.id == id_m_stop_rec {
                 Some(AppCommand::StopRecording)
             } else if ev.id == id_m_ocr {
                 Some(AppCommand::StartQuickOcr)
+            } else if ev.id == id_m_pin_clip {
+                Some(AppCommand::PinClipboard)
             } else if ev.id == id_m_hub {
                 Some(AppCommand::ShowHub)
             } else if ev.id == id_m_quit {
@@ -596,6 +637,7 @@ impl TrayAndHotkeys {
             m_scroll,
             m_rec_mp4,
             m_ocr,
+            m_pin_clip,
             tx,
             rx,
         };
@@ -628,6 +670,10 @@ impl TrayAndHotkeys {
             .set_text(format_menu_label("开始 / 停止录屏 MP4", cfg.record.as_ref()));
         self.m_ocr
             .set_text(format_menu_label("极速 OCR 文本提取", cfg.ocr.as_ref()));
+        self.m_pin_clip.set_text(format_menu_label(
+            "📌 剪贴板一键贴图",
+            cfg.pin_clipboard.as_ref(),
+        ));
 
         let Some(ref mgr) = self.hotkey_manager else {
             return errors;

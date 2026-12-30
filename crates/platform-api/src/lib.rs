@@ -249,6 +249,7 @@ pub struct RecordingConfig {
     pub camera_pip_scale: f32,
     pub show_cursor: bool,
     pub show_mouse_clicks: bool,
+    pub show_keystrokes: bool,
     pub format: RecordingFormat,
     pub output_path: PathBuf,
     pub live_redactions: Vec<LiveRedactionZone>,
@@ -272,7 +273,22 @@ pub trait PlatformBackend: Send + Sync {
     fn check_screen_permission(&self) -> bool;
     fn request_screen_permission(&self) -> bool;
 
+    fn check_accessibility_permission(&self) -> bool {
+        true
+    }
+    fn request_accessibility_permission(&self) {}
+    fn check_microphone_permission(&self) -> bool {
+        true
+    }
+    fn check_camera_permission(&self) -> bool {
+        true
+    }
+
     fn displays(&self) -> PlatformResult<Vec<DisplayInfo>>;
+    /// Returns the display ID currently containing the mouse pointer (for multi-display capture).
+    fn cursor_display_id(&self) -> Option<u32> {
+        None
+    }
     fn windows(&self) -> PlatformResult<Vec<WindowInfo>>;
 
     /// Captures the full specified display in physical pixels.
@@ -306,6 +322,13 @@ pub trait PlatformBackend: Send + Sync {
     /// Copies a clean encoded PNG (and native TIFF/DIB fallback) to the system clipboard.
     fn copy_image_to_clipboard(&self, png_bytes: &[u8]) -> PlatformResult<()>;
 
+    /// Reads an image (PNG/TIFF/bitmap) from the system clipboard (used for instant Pin from clipboard).
+    fn read_image_from_clipboard(&self) -> PlatformResult<RgbaImage> {
+        Err(PlatformError::ClipboardFailed(
+            "clipboard image read not supported on this platform".into(),
+        ))
+    }
+
     /// Copies UTF-8 text to the system clipboard.
     fn copy_text_to_clipboard(&self, text: &str) -> PlatformResult<()>;
 
@@ -338,6 +361,11 @@ pub trait PlatformBackend: Send + Sync {
     /// Enhances native overlay window properties (e.g. macOS join all Spaces / float over fullscreen).
     fn enhance_overlay_windows(&self) {}
 
+    /// Same as `enhance_overlay_windows`, ensuring `"NullShot Capture"` covers the exact specified display.
+    fn enhance_overlay_windows_for_display(&self, _display_id: u32) {
+        self.enhance_overlay_windows();
+    }
+
     /// Brings the application to the foreground when triggered via global hotkey or menu bar tray.
     fn activate_app(&self) {}
 
@@ -348,6 +376,63 @@ pub trait PlatformBackend: Send + Sync {
     /// `NSApplicationActivationPolicyRegular` vs `NSApplicationActivationPolicyAccessory`).
     /// Setting `false` when hidden to the menu bar removes the zombie Dock / Cmd+Tab entry cleanly.
     fn set_dock_icon_visible(&self, _visible: bool) {}
+
+    /// Queries and toggles OS Launch at Login (macOS SMAppService / LaunchAgent).
+    fn is_launch_at_login(&self) -> bool {
+        false
+    }
+    fn set_launch_at_login(&self, _enabled: bool) -> PlatformResult<()> {
+        Err(PlatformError::Unsupported(
+            "launch at login not supported on this platform".into(),
+        ))
+    }
+
+    /// Toggles mouse click-through on a floating Pin window by title.
+    fn set_pin_window_click_through(&self, _pin_title: &str, _click_through: bool) {}
+
+    /// Shows native OS non-activating scroll capture HUD + click-through green viewfinder frame.
+    /// `on_action`: `1 = toggle auto-scroll`, `2 = finish`, `3 = cancel`.
+    #[allow(clippy::too_many_arguments)]
+    fn show_native_scroll_hud(
+        &self,
+        _global_x: f32,
+        _global_y: f32,
+        _logical_w: f32,
+        _logical_h: f32,
+        _auto_scroll: bool,
+        _on_action: Box<dyn Fn(u8) + Send + Sync>,
+    ) -> bool {
+        false
+    }
+
+    /// Updates native scroll capture HUD live statistics.
+    fn update_native_scroll_hud(
+        &self,
+        _width: u32,
+        _total_height: u32,
+        _frames: u32,
+        _status: &str,
+        _auto_scroll: bool,
+    ) {
+    }
+
+    /// Dismisses native scroll capture HUD + viewfinder frame.
+    fn hide_native_scroll_hud(&self) {}
+
+    /// Shows a non-activating floating countdown badge (e.g. 3-2-1 for delayed capture / recording).
+    fn show_countdown_overlay(
+        &self,
+        _global_x: f32,
+        _global_y: f32,
+        _logical_w: f32,
+        _logical_h: f32,
+        _seconds_left: u8,
+        _label: &str,
+    ) {
+    }
+
+    /// Dismisses the floating countdown badge.
+    fn hide_countdown_overlay(&self) {}
 
     /// Registers a callback invoked when the OS asks to reopen the app (e.g. clicking macOS Dock icon
     /// or re-launching the app bundle while its main window is hidden in the menu bar).

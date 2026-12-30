@@ -2586,6 +2586,7 @@ dependencies = [
  "eframe",
  "egui",
  "global-hotkey",
+ "image",
  "platform-api",
  "platform-macos",
  "platform-windows",

@@ -63,8 +63,13 @@ mod ffi {
 
         pub fn ns_check_screen_permission() -> bool;
         pub fn ns_request_screen_permission() -> bool;
+        pub fn ns_check_accessibility_permission() -> bool;
+        pub fn ns_request_accessibility_permission();
+        pub fn ns_check_mic_permission() -> bool;
+        pub fn ns_check_camera_permission() -> bool;
 
         pub fn ns_list_displays_json() -> *mut c_char;
+        pub fn ns_cursor_display_id() -> u32;
         pub fn ns_list_windows_json() -> *mut c_char;
         pub fn ns_list_microphones_json() -> *mut c_char;
         pub fn ns_list_cameras_json() -> *mut c_char;
@@ -94,6 +99,7 @@ mod ffi {
         pub fn ns_detect_barcodes_json(rgba: *const u8, width: u32, height: u32) -> *mut c_char;
 
         pub fn ns_copy_png_to_clipboard(png_bytes: *const u8, len: usize) -> bool;
+        pub fn ns_read_image_from_clipboard() -> NsImageBuffer;
         pub fn ns_copy_text_to_clipboard(utf8_text: *const c_char) -> bool;
         pub fn ns_copy_file_to_clipboard(file_path: *const c_char) -> bool;
 
@@ -114,6 +120,7 @@ mod ffi {
             camera_pip_scale: f32,
             show_cursor: bool,
             show_mouse_clicks: bool,
+            show_keystrokes: bool,
             output_path: *const c_char,
             redactions: *const NsLiveRedaction,
             redaction_count: usize,
@@ -133,8 +140,12 @@ mod ffi {
             w: f32,
             h: f32,
             fps: u32,
+            capture_camera: bool,
+            camera_device_id: *const c_char,
+            camera_pip_scale: f32,
             show_cursor: bool,
             show_mouse_clicks: bool,
+            show_keystrokes: bool,
             redactions: *const NsLiveRedaction,
             redaction_count: usize,
             watermark_rgba: *const u8,
@@ -148,10 +159,42 @@ mod ffi {
         pub fn ns_gif_recording_status() -> NsRecordingStatus;
 
         pub fn ns_enhance_overlay_windows();
+        pub fn ns_enhance_overlay_windows_for_display(display_id: u32);
         pub fn ns_activate_app();
         pub fn ns_show_main_window();
         pub fn ns_set_dock_icon_visible(visible: bool);
+        pub fn ns_is_launch_at_login() -> bool;
+        pub fn ns_set_launch_at_login(enabled: bool) -> bool;
+        pub fn ns_activate_existing_instance() -> bool;
+        pub fn ns_set_pin_window_click_through(title: *const c_char, click_through: bool);
         pub fn ns_register_reopen_callback(cb: extern "C" fn());
+
+        pub fn ns_show_scroll_panels(
+            global_x: f32,
+            global_y: f32,
+            logical_w: f32,
+            logical_h: f32,
+            auto_scroll: bool,
+            on_action: extern "C" fn(u8),
+        );
+        pub fn ns_update_scroll_panels(
+            width: u32,
+            total_height: u32,
+            frames: u32,
+            status: *const c_char,
+            auto_scroll: bool,
+        );
+        pub fn ns_hide_scroll_panels();
+
+        pub fn ns_show_countdown_overlay(
+            global_x: f32,
+            global_y: f32,
+            logical_w: f32,
+            logical_h: f32,
+            seconds_left: u8,
+            label: *const c_char,
+        );
+        pub fn ns_hide_countdown_overlay();
 
         pub fn ns_show_recording_panels(
             global_x: f32,
@@ -226,6 +269,12 @@ impl Default for MacOsPlatform {
     }
 }
 
+/// Checks if another NullShot instance is already running; if so, activates it and returns true.
+#[cfg(target_os = "macos")]
+pub fn activate_existing_instance() -> bool {
+    unsafe { ffi::ns_activate_existing_instance() }
+}
+
 impl MacOsPlatform {
     pub fn new() -> Self {
         Self {
@@ -278,9 +327,30 @@ impl PlatformBackend for MacOsPlatform {
         unsafe { ffi::ns_request_screen_permission() }
     }
 
+    fn check_accessibility_permission(&self) -> bool {
+        unsafe { ffi::ns_check_accessibility_permission() }
+    }
+
+    fn request_accessibility_permission(&self) {
+        unsafe { ffi::ns_request_accessibility_permission() };
+    }
+
+    fn check_microphone_permission(&self) -> bool {
+        unsafe { ffi::ns_check_mic_permission() }
+    }
+
+    fn check_camera_permission(&self) -> bool {
+        unsafe { ffi::ns_check_camera_permission() }
+    }
+
     fn displays(&self) -> PlatformResult<Vec<DisplayInfo>> {
         let json = Self::take_c_string(unsafe { ffi::ns_list_displays_json() }).unwrap_or_default();
         serde_json::from_str(&json).map_err(|e| PlatformError::CaptureFailed(e.to_string()))
+    }
+
+    fn cursor_display_id(&self) -> Option<u32> {
+        let id = unsafe { ffi::ns_cursor_display_id() };
+        if id != 0 { Some(id) } else { None }
     }
 
     fn windows(&self) -> PlatformResult<Vec<WindowInfo>> {
@@ -502,6 +572,7 @@ impl PlatformBackend for MacOsPlatform {
                         config.camera_pip_scale,
                         config.show_cursor,
                         config.show_mouse_clicks,
+                        config.show_keystrokes,
                         c_path.as_ptr(),
                         if c_redactions.is_empty() {
                             std::ptr::null()
@@ -549,6 +620,10 @@ impl PlatformBackend for MacOsPlatform {
                     _ => (std::ptr::null(), 0u32, 0u32),
                 };
 
+                let c_cam = config
+                    .camera_device_id
+                    .as_deref()
+                    .and_then(|s| CString::new(s).ok());
                 let err_ptr = unsafe {
                     ffi::ns_start_gif_recording(
                         config.display_id,
@@ -557,8 +632,12 @@ impl PlatformBackend for MacOsPlatform {
                         config.logical_width,
                         config.logical_height,
                         config.fps.min(15),
+                        config.capture_camera,
+                        c_cam.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+                        config.camera_pip_scale,
                         config.show_cursor,
                         config.show_mouse_clicks,
+                        config.show_keystrokes,
                         if c_redactions.is_empty() {
                             std::ptr::null()
                         } else {
@@ -660,6 +739,10 @@ impl PlatformBackend for MacOsPlatform {
         unsafe { ffi::ns_enhance_overlay_windows() };
     }
 
+    fn enhance_overlay_windows_for_display(&self, display_id: u32) {
+        unsafe { ffi::ns_enhance_overlay_windows_for_display(display_id) };
+    }
+
     fn activate_app(&self) {
         unsafe { ffi::ns_activate_app() };
     }
@@ -670,6 +753,112 @@ impl PlatformBackend for MacOsPlatform {
 
     fn set_dock_icon_visible(&self, visible: bool) {
         unsafe { ffi::ns_set_dock_icon_visible(visible) };
+    }
+
+    fn is_launch_at_login(&self) -> bool {
+        unsafe { ffi::ns_is_launch_at_login() }
+    }
+
+    fn set_launch_at_login(&self, enabled: bool) -> PlatformResult<()> {
+        let ok = unsafe { ffi::ns_set_launch_at_login(enabled) };
+        if ok {
+            Ok(())
+        } else {
+            Err(PlatformError::Unsupported(
+                "failed to update macOS Launch at Login setting".into(),
+            ))
+        }
+    }
+
+    fn read_image_from_clipboard(&self) -> PlatformResult<RgbaImage> {
+        let buf = unsafe { ffi::ns_read_image_from_clipboard() };
+        Self::take_image_buffer(buf)
+    }
+
+    fn set_pin_window_click_through(&self, pin_title: &str, click_through: bool) {
+        if let Ok(c) = CString::new(pin_title) {
+            unsafe { ffi::ns_set_pin_window_click_through(c.as_ptr(), click_through) };
+        }
+    }
+
+    fn show_native_scroll_hud(
+        &self,
+        global_x: f32,
+        global_y: f32,
+        logical_w: f32,
+        logical_h: f32,
+        auto_scroll: bool,
+        on_action: Box<dyn Fn(u8) + Send + Sync>,
+    ) -> bool {
+        static SCROLL_HUD_HANDLER: std::sync::OnceLock<Mutex<Option<Box<dyn Fn(u8) + Send + Sync>>>> =
+            std::sync::OnceLock::new();
+        let slot = SCROLL_HUD_HANDLER.get_or_init(|| Mutex::new(None));
+        *slot.lock().unwrap() = Some(on_action);
+
+        extern "C" fn trampoline(action: u8) {
+            if let Some(slot) = SCROLL_HUD_HANDLER.get() {
+                if let Ok(guard) = slot.lock() {
+                    if let Some(cb) = guard.as_ref() {
+                        cb(action);
+                    }
+                }
+            }
+        }
+        unsafe {
+            ffi::ns_show_scroll_panels(
+                global_x,
+                global_y,
+                logical_w,
+                logical_h,
+                auto_scroll,
+                trampoline,
+            );
+        }
+        true
+    }
+
+    fn update_native_scroll_hud(
+        &self,
+        width: u32,
+        total_height: u32,
+        frames: u32,
+        status: &str,
+        auto_scroll: bool,
+    ) {
+        if let Ok(c) = CString::new(status) {
+            unsafe { ffi::ns_update_scroll_panels(width, total_height, frames, c.as_ptr(), auto_scroll) };
+        }
+    }
+
+    fn hide_native_scroll_hud(&self) {
+        unsafe { ffi::ns_hide_scroll_panels() };
+    }
+
+    fn show_countdown_overlay(
+        &self,
+        global_x: f32,
+        global_y: f32,
+        logical_w: f32,
+        logical_h: f32,
+        seconds_left: u8,
+        label: &str,
+    ) {
+        if let Ok(c) = CString::new(label) {
+            unsafe {
+                ffi::ns_show_countdown_overlay(
+                    global_x,
+                    global_y,
+                    logical_w,
+                    logical_h,
+                    seconds_left,
+                    c.as_ptr(),
+                );
+            }
+        }
+    }
+
+    fn hide_countdown_overlay(&self) {
+        unsafe { ffi::ns_hide_countdown_overlay() };
     }
 
     fn register_reopen_handler(&self, handler: Box<dyn Fn() + Send + Sync>) {

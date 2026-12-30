@@ -1,12 +1,21 @@
 use crate::icons::{IconKind, draw_icon};
 use crate::theme::overlay_palette;
-use core_engine::export_clean_png;
+use core_engine::{Annotation, CaptureSession, export_clean_png};
+use core_redact::{RedactionMode, RedactionOptions, RedactionRegion};
 use egui::{
-    Color32, ColorImage, CornerRadius, FontId, Rect, Sense, Stroke, StrokeKind, TextureHandle,
-    TextureOptions, Vec2, ViewportBuilder, ViewportCommand, ViewportId,
+    Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind,
+    TextureHandle, TextureOptions, Vec2, ViewportBuilder, ViewportCommand, ViewportId,
 };
-use platform_api::{PlatformBackend, RgbaImage};
+use platform_api::{PhysicalRect, PlatformBackend, RgbaImage};
+use std::path::PathBuf;
 use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PinTool {
+    Move,
+    Draw,
+    Redact,
+}
 
 pub struct PinWindow {
     pub id: u64,
@@ -15,12 +24,18 @@ pub struct PinWindow {
     pub texture: Option<TextureHandle>,
     pub zoom: f32,
     pub opacity: f32,
-    pub initial_pos: egui::Pos2,
+    pub initial_pos: Pos2,
     pub status_hint: Option<String>,
+    pub click_through: bool,
+    tool: PinTool,
+    stroke_pts: Vec<(f32, f32)>,
+    redact_start: Option<(f32, f32)>,
+    redact_curr: Option<(f32, f32)>,
+    undo_snapshots: Vec<RgbaImage>,
 }
 
 impl PinWindow {
-    pub fn new(id: u64, image: RgbaImage, initial_pos: egui::Pos2) -> Self {
+    pub fn new(id: u64, image: RgbaImage, initial_pos: Pos2) -> Self {
         Self {
             id,
             viewport_id: ViewportId::from_hash_of(format!("nullshot_pin_{id}")),
@@ -30,15 +45,32 @@ impl PinWindow {
             opacity: 1.0,
             initial_pos,
             status_hint: None,
+            click_through: false,
+            tool: PinTool::Move,
+            stroke_pts: Vec::new(),
+            redact_start: None,
+            redact_curr: None,
+            undo_snapshots: Vec::new(),
         }
+    }
+
+    pub fn title(&self) -> String {
+        format!("NullShot Pin #{}", self.id)
     }
 
     pub fn logical_size(&self) -> Vec2 {
         let scale = self.image.scale().max(1.0);
         Vec2::new(
-            (self.image.width as f32 / scale * self.zoom).clamp(80.0, 2200.0),
-            (self.image.height as f32 / scale * self.zoom).clamp(60.0, 1600.0),
+            (self.image.width as f32 / scale * self.zoom).clamp(120.0, 2200.0),
+            (self.image.height as f32 / scale * self.zoom).clamp(80.0, 1600.0),
         )
+    }
+
+    fn push_undo(&mut self) {
+        self.undo_snapshots.push(self.image.clone());
+        if self.undo_snapshots.len() > 12 {
+            self.undo_snapshots.remove(0);
+        }
     }
 }
 
@@ -46,11 +78,13 @@ pub fn show_pin_window(
     ctx: &egui::Context,
     pin: &mut PinWindow,
     platform: &Arc<dyn PlatformBackend>,
+    save_dir: &PathBuf,
 ) -> bool {
     let mut keep_open = true;
     let size = pin.logical_size();
+    let title = pin.title();
     let builder = ViewportBuilder::default()
-        .with_title(format!("NullShot Pin #{}", pin.id))
+        .with_title(title.clone())
         .with_decorations(false)
         .with_always_on_top()
         .with_transparent(true)
@@ -63,12 +97,119 @@ pub fn show_pin_window(
             keep_open = false;
             return;
         }
+        // Cmd+Z inside pin window undoes last quick draw/redaction
+        if vp_ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z)) {
+            if let Some(prev) = pin.undo_snapshots.pop() {
+                pin.image = prev;
+                pin.texture = None;
+                pin.status_hint = Some("已撤销".into());
+            }
+        }
 
         let scroll_y = vp_ctx.input(|i| i.smooth_scroll_delta.y);
-        if scroll_y.abs() > 0.5 {
+        if scroll_y.abs() > 0.5 && pin.tool == PinTool::Move {
             let factor = if scroll_y > 0.0 { 1.08 } else { 0.92 };
             pin.zoom = (pin.zoom * factor).clamp(0.25, 3.0);
             vp_ctx.send_viewport_cmd(ViewportCommand::InnerSize(pin.logical_size()));
+        }
+
+        let full_rect = ui.max_rect();
+        let hovered = ui.rect_contains_pointer(full_rect);
+        let bar_w = 248.0;
+        let bar_rect = Rect::from_min_size(
+            egui::pos2(
+                (full_rect.right() - bar_w - 8.0).max(full_rect.left() + 6.0),
+                full_rect.top() + 8.0,
+            ),
+            Vec2::new(bar_w, 30.0),
+        );
+        let pointer_in_bar = hovered
+            && vp_ctx
+                .input(|i| i.pointer.hover_pos())
+                .is_some_and(|p| bar_rect.contains(p));
+
+        let sense_resp = ui.interact(
+            full_rect,
+            ui.scope_id().with("pin_drag"),
+            Sense::click_and_drag(),
+        );
+
+        let to_img = |p: Pos2| -> (f32, f32) {
+            let fx = ((p.x - full_rect.left()) / full_rect.width().max(1.0)).clamp(0.0, 1.0);
+            let fy = ((p.y - full_rect.top()) / full_rect.height().max(1.0)).clamp(0.0, 1.0);
+            (fx * pin.image.width as f32, fy * pin.image.height as f32)
+        };
+
+        if !pointer_in_bar {
+            match pin.tool {
+                PinTool::Move => {
+                    if sense_resp.drag_started() {
+                        vp_ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                    }
+                    if sense_resp.double_clicked() {
+                        keep_open = false;
+                        return;
+                    }
+                }
+                PinTool::Draw => {
+                    if sense_resp.drag_started() {
+                        pin.stroke_pts.clear();
+                        if let Some(p) = sense_resp.interact_pointer_pos() {
+                            pin.stroke_pts.push(to_img(p));
+                        }
+                    } else if sense_resp.dragged() {
+                        if let Some(p) = sense_resp.interact_pointer_pos() {
+                            pin.stroke_pts.push(to_img(p));
+                        }
+                    } else if sense_resp.drag_stopped() && !pin.stroke_pts.is_empty() {
+                        pin.push_undo();
+                        let pts = std::mem::take(&mut pin.stroke_pts);
+                        let mut sess = CaptureSession::new(pin.image.clone());
+                        sess.push_annotation(Annotation::Freehand {
+                            points: pts,
+                            color: [239, 68, 68, 255],
+                            stroke_width: (3.5 * pin.image.scale().max(1.0)),
+                        });
+                        pin.image = sess.render_flattened(false);
+                        pin.texture = None;
+                    }
+                }
+                PinTool::Redact => {
+                    if sense_resp.drag_started() {
+                        if let Some(p) = sense_resp.interact_pointer_pos() {
+                            let pt = to_img(p);
+                            pin.redact_start = Some(pt);
+                            pin.redact_curr = Some(pt);
+                        }
+                    } else if sense_resp.dragged() {
+                        if let Some(p) = sense_resp.interact_pointer_pos() {
+                            pin.redact_curr = Some(to_img(p));
+                        }
+                    } else if sense_resp.drag_stopped() {
+                        if let (Some(a), Some(b)) = (pin.redact_start.take(), pin.redact_curr.take()) {
+                            let x0 = a.0.min(b.0).floor() as i32;
+                            let y0 = a.1.min(b.1).floor() as i32;
+                            let w = (a.0.max(b.0) - a.0.min(b.0)).ceil().max(8.0) as u32;
+                            let h = (a.1.max(b.1) - a.1.min(b.1)).ceil().max(8.0) as u32;
+                            pin.push_undo();
+                            let mut sess = CaptureSession::new(pin.image.clone());
+                            sess.push_annotation(Annotation::Redaction(RedactionRegion::new(
+                                PhysicalRect::new(x0, y0, w, h),
+                                RedactionOptions {
+                                    mode: RedactionMode::FakeMosaic,
+                                    block_size: 14,
+                                    safe_padding_px: 2,
+                                    max_length_jitter_px: 0,
+                                    ..Default::default()
+                                },
+                            )));
+                            pin.image = sess.render_flattened(false);
+                            pin.texture = None;
+                            pin.status_hint = Some("已防 AI 打码".into());
+                        }
+                    }
+                }
+            }
         }
 
         let tex = pin.texture.get_or_insert_with(|| {
@@ -82,48 +223,59 @@ pub fn show_pin_window(
                 TextureOptions::LINEAR,
             )
         });
-
-        let full_rect = ui.max_rect();
-        let hovered = ui.rect_contains_pointer(full_rect);
-        let sense_resp = ui.interact(full_rect, ui.scope_id().with("pin_drag"), Sense::click_and_drag());
-        if sense_resp.drag_started() {
-            vp_ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-        }
-        if sense_resp.double_clicked() {
-            keep_open = false;
-            return;
-        }
-
+        let tex_id = tex.id();
         let tint = Color32::from_rgba_unmultiplied(255, 255, 255, (pin.opacity * 255.0) as u8);
         ui.painter().image(
-            tex.id(),
+            tex_id,
             full_rect,
             Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
             tint,
         );
 
-        // Subtle hairline border (crisp accent only on hover)
+        // Live preview of in-progress draw/redact inside pin
+        let from_img = |ix: f32, iy: f32| -> Pos2 {
+            Pos2::new(
+                full_rect.left() + (ix / pin.image.width.max(1) as f32) * full_rect.width(),
+                full_rect.top() + (iy / pin.image.height.max(1) as f32) * full_rect.height(),
+            )
+        };
+        if pin.stroke_pts.len() >= 2 {
+            let pts: Vec<Pos2> = pin.stroke_pts.iter().map(|&(x, y)| from_img(x, y)).collect();
+            ui.painter()
+                .add(egui::Shape::line(pts, Stroke::new(3.0, Color32::from_rgb(239, 68, 68))));
+        }
+        if let (Some(a), Some(b)) = (pin.redact_start, pin.redact_curr) {
+            let r = Rect::from_two_pos(from_img(a.0, a.1), from_img(b.0, b.1));
+            ui.painter().rect_filled(
+                r,
+                2.0,
+                Color32::from_rgba_unmultiplied(239, 68, 68, 48),
+            );
+            ui.painter().rect_stroke(
+                r,
+                2.0,
+                Stroke::new(1.5, Color32::from_rgb(239, 68, 68)),
+                StrokeKind::Inside,
+            );
+        }
+
+        // Hairline border
+        let border_col = if pin.tool != PinTool::Move {
+            Color32::from_rgb(245, 158, 11)
+        } else if hovered {
+            Color32::from_rgba_unmultiplied(59, 130, 246, 200)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 45)
+        };
         ui.painter().rect_stroke(
             full_rect.shrink(0.5),
             4.0,
-            Stroke::new(
-                if hovered { 1.5 } else { 1.0 },
-                if hovered {
-                    Color32::from_rgba_unmultiplied(59, 130, 246, 200)
-                } else {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 45)
-                },
-            ),
+            Stroke::new(if hovered || pin.tool != PinTool::Move { 1.5 } else { 1.0 }, border_col),
             StrokeKind::Inside,
         );
 
         // Floating glass micro-toolbar on hover
         if hovered {
-            let bar_w = 148.0;
-            let bar_rect = Rect::from_min_size(
-                egui::pos2((full_rect.right() - bar_w - 8.0).max(full_rect.left() + 6.0), full_rect.top() + 8.0),
-                Vec2::new(bar_w, 30.0),
-            );
             ui.painter().rect_filled(
                 bar_rect,
                 CornerRadius::same(9),
@@ -136,56 +288,125 @@ pub fn show_pin_window(
                 StrokeKind::Inside,
             );
 
-            ui.scope_builder(egui::UiBuilder::new().max_rect(bar_rect.shrink2(Vec2::new(6.0, 3.0))), |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    if pin_micro_icon(ui, IconKind::Confirm, "复制贴图") {
-                        if let Ok(png) = export_clean_png(&pin.image) {
-                            let _ = platform.copy_image_to_clipboard(&png);
-                            pin.status_hint = Some("已复制".into());
+            ui.scope_builder(
+                egui::UiBuilder::new().max_rect(bar_rect.shrink2(Vec2::new(6.0, 3.0))),
+                |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        if pin_micro_icon(
+                            ui,
+                            IconKind::Brush,
+                            pin.tool == PinTool::Draw,
+                            "在贴图上画笔标注（再次点击切回拖动）",
+                        ) {
+                            pin.tool = if pin.tool == PinTool::Draw {
+                                PinTool::Move
+                            } else {
+                                PinTool::Draw
+                            };
                         }
-                    }
-                    if pin_micro_icon(ui, IconKind::Ocr, "OCR 提取文字") {
-                        if let Ok(blocks) = platform.recognize_text(&pin.image) {
-                            let text: String = blocks.into_iter().map(|b| b.text).collect::<Vec<_>>().join("\n");
-                            if !text.is_empty() {
-                                let _ = platform.copy_text_to_clipboard(&text);
-                                pin.status_hint = Some("OCR 已复制".into());
+                        if pin_micro_icon(
+                            ui,
+                            IconKind::FakeMosaic,
+                            pin.tool == PinTool::Redact,
+                            "在贴图上防 AI 打码（再次点击切回拖动）",
+                        ) {
+                            pin.tool = if pin.tool == PinTool::Redact {
+                                PinTool::Move
+                            } else {
+                                PinTool::Redact
+                            };
+                        }
+                        if pin_micro_icon(ui, IconKind::Confirm, false, "复制贴图") {
+                            if let Ok(png) = export_clean_png(&pin.image) {
+                                let _ = platform.copy_image_to_clipboard(&png);
+                                pin.status_hint = Some("已复制".into());
                             }
                         }
-                    }
-                    let op_lbl = format!("{}%", (pin.opacity * 100.0) as u32);
-                    let (r, resp) = ui.allocate_exact_size(Vec2::new(38.0, 22.0), Sense::click());
-                    if resp.hovered() {
-                        ui.painter().rect_filled(r, 6.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20));
-                    }
-                    ui.painter().text(
-                        r.center(),
-                        egui::Align2::CENTER_CENTER,
-                        op_lbl,
-                        FontId::monospace(10.5),
-                        overlay_palette::TEXT_LIGHT_PRIMARY,
-                    );
-                    if resp.on_hover_text("切换透明度").clicked() {
-                        pin.opacity = if pin.opacity > 0.85 {
-                            0.65
-                        } else if pin.opacity > 0.5 {
-                            0.35
-                        } else {
-                            1.0
-                        };
-                    }
-                    if pin_micro_icon(ui, IconKind::Cancel, "关闭 (Esc / 双击)") {
-                        keep_open = false;
-                    }
-                });
-            });
+                        if pin_micro_icon(ui, IconKind::Save, false, "保存贴图到下载目录") {
+                            if let Ok(png) = export_clean_png(&pin.image) {
+                                let _ = std::fs::create_dir_all(save_dir);
+                                let fname = format!(
+                                    "NullShot_Pin_{}.png",
+                                    chrono::Local::now().format("%Y%m%d_%H%M%S")
+                                );
+                                let path = save_dir.join(fname);
+                                if std::fs::write(&path, png).is_ok() {
+                                    pin.status_hint = Some("已保存".into());
+                                }
+                            }
+                        }
+                        if pin_micro_icon(ui, IconKind::Ocr, false, "OCR 提取文字") {
+                            if let Ok(blocks) = platform.recognize_text(&pin.image) {
+                                let text: String =
+                                    blocks.into_iter().map(|b| b.text).collect::<Vec<_>>().join("\n");
+                                if !text.is_empty() {
+                                    let _ = platform.copy_text_to_clipboard(&text);
+                                    pin.status_hint = Some("OCR 已复制".into());
+                                }
+                            }
+                        }
+                        let op_lbl = format!("{}%", (pin.opacity * 100.0) as u32);
+                        let (r, resp) = ui.allocate_exact_size(Vec2::new(36.0, 22.0), Sense::click());
+                        if resp.hovered() {
+                            ui.painter().rect_filled(
+                                r,
+                                6.0,
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+                            );
+                        }
+                        ui.painter().text(
+                            r.center(),
+                            egui::Align2::CENTER_CENTER,
+                            op_lbl,
+                            FontId::monospace(10.0),
+                            overlay_palette::TEXT_LIGHT_PRIMARY,
+                        );
+                        if resp.on_hover_text("切换透明度").clicked() {
+                            pin.opacity = if pin.opacity > 0.85 {
+                                0.65
+                            } else if pin.opacity > 0.5 {
+                                0.35
+                            } else {
+                                1.0
+                            };
+                        }
+                        let (pt_r, pt_resp) =
+                            ui.allocate_exact_size(Vec2::new(30.0, 22.0), Sense::click());
+                        if pt_resp.hovered() {
+                            ui.painter().rect_filled(
+                                pt_r,
+                                6.0,
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+                            );
+                        }
+                        ui.painter().text(
+                            pt_r.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "穿透",
+                            FontId::proportional(10.0),
+                            overlay_palette::TEXT_LIGHT_SECONDARY,
+                        );
+                        if pt_resp
+                            .on_hover_text("开启鼠标穿透（可在底部「历史/控制台」或重启恢复）")
+                            .clicked()
+                        {
+                            pin.click_through = true;
+                            pin.opacity = pin.opacity.min(0.65);
+                            platform.set_pin_window_click_through(&title, true);
+                        }
+                        if pin_micro_icon(ui, IconKind::Cancel, false, "关闭 (Esc / 双击)") {
+                            keep_open = false;
+                        }
+                    });
+                },
+            );
         }
 
         if let Some(hint) = &pin.status_hint {
             let toast_rect = Rect::from_min_size(
                 egui::pos2(full_rect.left() + 8.0, full_rect.bottom() - 28.0),
-                Vec2::new(96.0, 22.0),
+                Vec2::new(108.0, 22.0),
             );
             ui.painter().rect_filled(
                 toast_rect,
@@ -208,11 +429,30 @@ pub fn show_pin_window(
     keep_open
 }
 
-fn pin_micro_icon(ui: &mut egui::Ui, kind: IconKind, tip: &str) -> bool {
+fn pin_micro_icon(ui: &mut egui::Ui, kind: IconKind, active: bool, tip: &str) -> bool {
     let (r, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
-    if resp.hovered() {
-        ui.painter().rect_filled(r, 6.0, Color32::from_rgba_unmultiplied(255, 255, 255, 22));
+    if active {
+        ui.painter().rect_filled(
+            r,
+            6.0,
+            Color32::from_rgba_unmultiplied(0, 122, 255, 190),
+        );
+    } else if resp.hovered() {
+        ui.painter().rect_filled(
+            r,
+            6.0,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+        );
     }
-    draw_icon(ui.painter(), r, kind, Color32::from_rgb(228, 234, 244));
+    draw_icon(
+        ui.painter(),
+        r,
+        kind,
+        if active {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(228, 234, 244)
+        },
+    );
     resp.on_hover_text(tip).clicked()
 }

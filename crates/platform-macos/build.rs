@@ -24,6 +24,7 @@ fn main() {
             "QuartzCore",
             "ImageIO",
             "UniformTypeIdentifiers",
+            "ServiceManagement",
         ] {
             println!("cargo:rustc-link-lib=framework={fw}");
         }

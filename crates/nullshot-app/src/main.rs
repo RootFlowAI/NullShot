@@ -1,5 +1,6 @@
 mod app;
 mod config;
+mod history;
 mod icons;
 mod overlay;
 mod pin_window;
@@ -24,6 +25,12 @@ fn build_platform() -> Arc<dyn PlatformBackend> {
 }
 
 fn main() -> eframe::Result<()> {
+    // Single-instance guard: if NullShot is already running, focus the existing instance and exit cleanly.
+    #[cfg(target_os = "macos")]
+    if platform_macos::activate_existing_instance() {
+        return Ok(());
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -32,16 +39,22 @@ fn main() -> eframe::Result<()> {
         .init();
 
     let platform = build_platform();
+    let cfg = config::AppConfig::load();
+    let mut vp = egui::ViewportBuilder::default()
+        .with_title("NullShot")
+        .with_inner_size([680.0, 488.0])
+        .with_min_inner_size([620.0, 440.0])
+        .with_resizable(true)
+        .with_transparent(true)
+        .with_fullsize_content_view(true)
+        .with_title_shown(false)
+        .with_titlebar_shown(false);
+    if cfg.start_minimized {
+        vp = vp.with_visible(false);
+    }
+
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("NullShot")
-            .with_inner_size([640.0, 448.0])
-            .with_min_inner_size([600.0, 420.0])
-            .with_resizable(true)
-            .with_transparent(true)
-            .with_fullsize_content_view(true)
-            .with_title_shown(false)
-            .with_titlebar_shown(false),
+        viewport: vp,
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };

@@ -24,6 +24,7 @@ pub struct ScrollHudStats {
 pub struct ActiveScrollSession {
     pub viewport_id: ViewportId,
     pub hud_pos: egui::Pos2,
+    pub native_mode: bool,
     stop_flag: Arc<AtomicBool>,
     auto_scroll_flag: Arc<AtomicBool>,
     stats: Arc<Mutex<ScrollHudStats>>,
@@ -32,19 +33,32 @@ pub struct ActiveScrollSession {
 }
 
 impl ActiveScrollSession {
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         session_seq: u64,
         platform: Arc<dyn PlatformBackend>,
         display_id: u32,
+        global_x: f32,
+        global_y: f32,
         logical_x: f32,
         logical_y: f32,
         logical_w: f32,
         logical_h: f32,
         auto_scroll: bool,
+        on_native_action: Box<dyn Fn(u8) + Send + Sync>,
     ) -> Result<Self, String> {
         let first = platform
             .capture_region(display_id, logical_x, logical_y, logical_w, logical_h)
             .map_err(|e| e.to_string())?;
+
+        let native_mode = platform.show_native_scroll_hud(
+            global_x,
+            global_y,
+            logical_w,
+            logical_h,
+            auto_scroll,
+            on_native_action,
+        );
 
         let stats = Arc::new(Mutex::new(ScrollHudStats {
             width: first.width,
@@ -75,8 +89,8 @@ impl ActiveScrollSession {
 
             while !stop_c.load(Ordering::Relaxed) {
                 if auto_c.load(Ordering::Relaxed) {
-                    let cx = logical_x + logical_w * 0.5;
-                    let cy = logical_y + logical_h * 0.5;
+                    let cx = global_x + logical_w * 0.5;
+                    let cy = global_y + logical_h * 0.5;
                     let _ = platform.inject_scroll(cx, cy, -5);
                     thread::sleep(Duration::from_millis(160));
                 } else {
@@ -137,13 +151,40 @@ impl ActiveScrollSession {
 
         Ok(Self {
             viewport_id: ViewportId::from_hash_of(format!("nullshot_scroll_hud_{session_seq}")),
-            hud_pos: egui::pos2((logical_x + 12.0).max(20.0), (logical_y - 68.0).max(36.0)),
+            hud_pos: egui::pos2((global_x + 12.0).max(20.0), (global_y - 68.0).max(36.0)),
+            native_mode,
             stop_flag,
             auto_scroll_flag,
             stats,
             result,
             worker: Some(worker),
         })
+    }
+
+    pub fn toggle_auto_scroll(&self) -> bool {
+        let next = !self.auto_scroll_flag.load(Ordering::Relaxed);
+        self.auto_scroll_flag.store(next, Ordering::Relaxed);
+        next
+    }
+
+    pub fn sync_native_hud(&self, platform: &Arc<dyn PlatformBackend>) {
+        if !self.native_mode {
+            return;
+        }
+        let s = self.stats.lock().unwrap().clone();
+        let auto_on = self.auto_scroll_flag.load(Ordering::Relaxed);
+        let status = if s.sticky_top > 0 || s.sticky_bottom > 0 {
+            format!("{} · 去固定栏 T:{} B:{}", s.last_status, s.sticky_top, s.sticky_bottom)
+        } else {
+            s.last_status
+        };
+        platform.update_native_scroll_hud(
+            s.width,
+            s.total_height,
+            s.frames_appended,
+            &status,
+            auto_on,
+        );
     }
 
     pub fn finish_and_take(mut self) -> Option<RgbaImage> {

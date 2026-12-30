@@ -38,8 +38,13 @@ void ns_free_image_buffer(NsImageBuffer buf);
 
 bool ns_check_screen_permission(void);
 bool ns_request_screen_permission(void);
+bool ns_check_accessibility_permission(void);
+void ns_request_accessibility_permission(void);
+bool ns_check_mic_permission(void);
+bool ns_check_camera_permission(void);
 
 char *ns_list_displays_json(void);
+uint32_t ns_cursor_display_id(void);
 char *ns_list_windows_json(void);
 char *ns_list_microphones_json(void);
 char *ns_list_cameras_json(void);
@@ -56,6 +61,7 @@ char *ns_recognize_text_fast_json(const uint8_t *rgba, uint32_t width, uint32_t 
 char *ns_detect_barcodes_json(const uint8_t *rgba, uint32_t width, uint32_t height);
 
 bool ns_copy_png_to_clipboard(const uint8_t *png_bytes, size_t len);
+NsImageBuffer ns_read_image_from_clipboard(void);
 bool ns_copy_text_to_clipboard(const char *utf8_text);
 bool ns_copy_file_to_clipboard(const char *file_path);
 
@@ -76,6 +82,7 @@ char *ns_start_mp4_recording(
     float camera_pip_scale,
     bool show_cursor,
     bool show_mouse_clicks,
+    bool show_keystrokes,
     const char *output_path,
     const NsLiveRedaction *redactions,
     size_t redaction_count,
@@ -108,8 +115,12 @@ char *ns_start_gif_recording(
     float w,
     float h,
     uint32_t fps,
+    bool capture_camera,
+    const char *camera_device_id,
+    float camera_pip_scale,
     bool show_cursor,
     bool show_mouse_clicks,
+    bool show_keystrokes,
     const NsLiveRedaction *redactions,
     size_t redaction_count,
     const uint8_t *watermark_rgba,
@@ -123,10 +134,37 @@ void ns_free_gif_capture_result(NsGifCaptureResult res);
 NsRecordingStatus ns_gif_recording_status(void);
 
 void ns_enhance_overlay_windows(void);
+void ns_enhance_overlay_windows_for_display(uint32_t display_id);
 void ns_activate_app(void);
 void ns_show_main_window(void);
 void ns_set_dock_icon_visible(bool visible);
+bool ns_is_launch_at_login(void);
+bool ns_set_launch_at_login(bool enabled);
+bool ns_activate_existing_instance(void);
+void ns_set_pin_window_click_through(const char *title, bool click_through);
 void ns_register_reopen_callback(void (*cb)(void));
+
+typedef void (*NsScrollHudActionCb)(uint8_t action); // 1 = toggle auto, 2 = finish, 3 = cancel
+void ns_show_scroll_panels(
+    float global_x,
+    float global_y,
+    float logical_w,
+    float logical_h,
+    bool auto_scroll,
+    NsScrollHudActionCb on_action
+);
+void ns_update_scroll_panels(uint32_t width, uint32_t total_height, uint32_t frames, const char *status, bool auto_scroll);
+void ns_hide_scroll_panels(void);
+
+void ns_show_countdown_overlay(
+    float global_x,
+    float global_y,
+    float logical_w,
+    float logical_h,
+    uint8_t seconds_left,
+    const char *label
+);
+void ns_hide_countdown_overlay(void);
 
 typedef void (*NsRecordHudActionCb)(uint8_t action); // 1 = toggle pause, 2 = stop
 void ns_show_recording_panels(

@@ -59,6 +59,13 @@ pub fn draw_annotation(img: &mut RgbaImage, ann: &Annotation) {
                 }
             }
         }
+        Annotation::Highlighter {
+            points,
+            color,
+            stroke_width,
+        } => {
+            draw_highlighter_stroke(img, points, *color, *stroke_width);
+        }
         Annotation::Text {
             x,
             y,
@@ -89,6 +96,73 @@ pub fn draw_annotation(img: &mut RgbaImage, ann: &Annotation) {
             );
         }
         Annotation::Redaction(_) | Annotation::WatermarkRegion(_) => {}
+    }
+}
+
+fn draw_highlighter_stroke(
+    img: &mut RgbaImage,
+    points: &[(f32, f32)],
+    color: [u8; 4],
+    stroke_width: f32,
+) {
+    if points.is_empty() {
+        return;
+    }
+    let half = (stroke_width * 0.5).max(4.0);
+    let pad = half.ceil() as i32 + 2;
+    let mut min_x = f32::MAX;
+    let mut min_y = f32::MAX;
+    let mut max_x = f32::MIN;
+    let mut max_y = f32::MIN;
+    for &(px, py) in points {
+        min_x = min_x.min(px);
+        min_y = min_y.min(py);
+        max_x = max_x.max(px);
+        max_y = max_y.max(py);
+    }
+    let x0 = (min_x.floor() as i32 - pad).max(0);
+    let y0 = (min_y.floor() as i32 - pad).max(0);
+    let x1 = (max_x.ceil() as i32 + pad).min(img.width as i32 - 1);
+    let y1 = (max_y.ceil() as i32 + pad).min(img.height as i32 - 1);
+    let tint_alpha = (color[3] as f32 / 255.0).clamp(0.15, 0.55);
+
+    // Single-pass distance-field highlighter so overlapping segments NEVER double-darken!
+    for y in y0..=y1 {
+        let py = y as f32 + 0.5;
+        for x in x0..=x1 {
+            let px = x as f32 + 0.5;
+            let mut min_d = f32::MAX;
+            if points.len() == 1 {
+                min_d = (px - points[0].0).hypot(py - points[0].1);
+            } else {
+                for seg in points.windows(2) {
+                    let dx = seg[1].0 - seg[0].0;
+                    let dy = seg[1].1 - seg[0].1;
+                    let lsq = dx * dx + dy * dy;
+                    let t = if lsq < 1e-4 {
+                        0.0
+                    } else {
+                        (((px - seg[0].0) * dx + (py - seg[0].1) * dy) / lsq).clamp(0.0, 1.0)
+                    };
+                    let cx = seg[0].0 + t * dx;
+                    let cy = seg[0].1 + t * dy;
+                    min_d = min_d.min((px - cx).hypot(py - cy));
+                }
+            }
+            let cov = (half + 0.5 - min_d).clamp(0.0, 1.0);
+            if cov > 0.001 {
+                // Multiply-tinted highlight preserves crisp black text underneath!
+                let dst = img.get_pixel(x as u32, y as u32);
+                let a = tint_alpha * cov;
+                let mr = (dst[0] as f32 * color[0] as f32) / 255.0;
+                let mg = (dst[1] as f32 * color[1] as f32) / 255.0;
+                let mb = (dst[2] as f32 * color[2] as f32) / 255.0;
+                let r = (dst[0] as f32 * (1.0 - a) + (mr * 0.72 + color[0] as f32 * 0.28) * a).round() as u8;
+                let g = (dst[1] as f32 * (1.0 - a) + (mg * 0.72 + color[1] as f32 * 0.28) * a).round() as u8;
+                let b = (dst[2] as f32 * (1.0 - a) + (mb * 0.72 + color[2] as f32 * 0.28) * a).round() as u8;
+                img.set_pixel(x as u32, y as u32, [r, g, b, 255]);
+            }
+        }
     }
 }
 

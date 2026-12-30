@@ -1,6 +1,7 @@
+use crate::config::{ImageExportFormat, expand_filename};
 use crate::icons::{IconKind, draw_icon, tool_icon_button, tool_labeled_button};
 use crate::theme::{Appearance, Palette, mac_slider, mac_toggle, overlay_palette};
-use core_engine::{Annotation, CaptureSession, ToolKind};
+use core_engine::{Annotation, BeautifyBackground, BeautifySettings, CaptureSession, ToolKind};
 use core_redact::{
     RedactionMode, RedactionOptions, RedactionRegion, SensitiveMatch, detect_sensitive_blocks,
     expand_with_ocr_guard, render_redaction_patch,
@@ -39,6 +40,8 @@ enum DragMode {
     MovingSelection { offset: Vec2 },
     Resizing { handle: ResizeHandle },
     Drawing { start_img: (f32, f32) },
+    MovingAnnotation { index: usize, last_img: (f32, f32) },
+    ResizingAnnotation { index: usize, handle: ResizeHandle, orig_rect: PhysicalRect },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +90,8 @@ pub struct RecordSetupSettings {
     pub camera_pip_scale: f32,
     pub show_cursor: bool,
     pub show_mouse_clicks: bool,
+    pub show_keystrokes: bool,
+    pub countdown_secs: u8,
 }
 
 impl Default for RecordSetupSettings {
@@ -101,6 +106,8 @@ impl Default for RecordSetupSettings {
             camera_pip_scale: 0.24,
             show_cursor: true,
             show_mouse_clicks: false,
+            show_keystrokes: false,
+            countdown_secs: 0,
         }
     }
 }
@@ -116,8 +123,14 @@ enum RecordSetupMenu {
 pub enum OverlayOutcome {
     Active,
     Cancelled,
-    CopiedToClipboard(String),
-    SavedToFile(String),
+    CopiedToClipboard {
+        message: String,
+        image: RgbaImage,
+    },
+    SavedToFile {
+        path: String,
+        image: RgbaImage,
+    },
     PinImage {
         image: RgbaImage,
         pos: Pos2,
@@ -220,11 +233,22 @@ pub struct CaptureOverlayState {
     pub show_watermark_panel: bool,
     wm_preview_tex: Option<(TextureHandle, u32, u32)>,
     wm_preview_hash: u64,
+    pub beautify: BeautifySettings,
+    pub show_beautify_panel: bool,
+    pub export_format: ImageExportFormat,
+    pub jpeg_quality: u8,
+    pub filename_template: String,
+    pub selected_annotation: Option<usize>,
+    /// Background lightweight display snapshot used ONLY for the 11x11 pixel magnifier & eyedropper.
+    loupe_snapshot: Option<RgbaImage>,
+    loupe_rx: Option<mpsc::Receiver<RgbaImage>>,
+    loupe_rgb_mode: bool,
     window_enhanced: bool,
 }
 
 impl CaptureOverlayState {
     /// Opens an instant 100% live transparent selection overlay (ZERO full-screen capture up front!).
+    #[allow(clippy::too_many_arguments)]
     pub fn new_live_selector(
         session_seq: u64,
         display: DisplayInfo,
@@ -232,8 +256,12 @@ impl CaptureOverlayState {
         intent: CaptureIntent,
         default_redact: RedactionUiSettings,
         default_watermark: WatermarkSettings,
+        default_beautify: BeautifySettings,
         mut default_record: RecordSetupSettings,
         save_dir: std::path::PathBuf,
+        export_format: ImageExportFormat,
+        jpeg_quality: u8,
+        filename_template: String,
     ) -> Self {
         let record_format_choice = match intent {
             CaptureIntent::Record(fmt) => {
@@ -292,18 +320,53 @@ impl CaptureOverlayState {
             show_watermark_panel: false,
             wm_preview_tex: None,
             wm_preview_hash: 0,
+            beautify: default_beautify,
+            show_beautify_panel: false,
+            export_format,
+            jpeg_quality,
+            filename_template,
+            selected_annotation: None,
+            loupe_snapshot: None,
+            loupe_rx: None,
+            loupe_rgb_mode: false,
             window_enhanced: false,
         }
     }
 
+    pub fn start_background_loupe_snapshot(
+        &mut self,
+        platform: &Arc<dyn PlatformBackend>,
+        ctx: &egui::Context,
+    ) {
+        if self.is_standalone_image || self.loupe_snapshot.is_some() || self.loupe_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.loupe_rx = Some(rx);
+        let plat = platform.clone();
+        let disp_id = self.display.id;
+        let ctx_c = ctx.clone();
+        thread::spawn(move || {
+            if let Ok(img) = plat.capture_display(disp_id) {
+                let _ = tx.send(img);
+                ctx_c.request_repaint();
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn new_stitched_editor(
         session_seq: u64,
         display: DisplayInfo,
         stitched_image: RgbaImage,
         default_redact: RedactionUiSettings,
         default_watermark: WatermarkSettings,
+        default_beautify: BeautifySettings,
         default_record: RecordSetupSettings,
         save_dir: std::path::PathBuf,
+        export_format: ImageExportFormat,
+        jpeg_quality: u8,
+        filename_template: String,
     ) -> Self {
         let mut s = Self::new_live_selector(
             session_seq,
@@ -312,14 +375,19 @@ impl CaptureOverlayState {
             CaptureIntent::Standard,
             default_redact,
             default_watermark,
+            default_beautify,
             default_record,
             save_dir,
+            export_format,
+            jpeg_quality,
+            filename_template,
         );
         let mut session = CaptureSession::new(stitched_image);
         session.watermark = s.watermark.clone();
+        session.beautify = s.beautify.clone();
         s.session = Some(session);
         s.is_standalone_image = true;
-        s.toast = Some("长图拼接完成，可继续标注 / 防 AI 打码 / 水印 / 复制或保存".into());
+        s.toast = Some("图片已载入编辑器，可标注 / 防 AI 打码 / 美化 / 水印 / 复制或保存".into());
         s
     }
 
@@ -353,6 +421,7 @@ impl CaptureOverlayState {
                     .unwrap_or_else(|| "NullShot".into());
                 let mut session = CaptureSession::new(img);
                 session.watermark = self.watermark.clone();
+                session.beautify = self.beautify.clone();
                 session.watermark_ctx = WatermarkContext::new(
                     win_label,
                     session.base_image.width,
@@ -927,9 +996,21 @@ pub fn show_capture_overlay(
     ctx.show_viewport_immediate(state.viewport_id, builder, |ui, _class| {
         let vp_ctx = ui.ctx().clone();
         if !state.window_enhanced {
-            platform.enhance_overlay_windows();
+            platform.enhance_overlay_windows_for_display(state.display.id);
+            state.start_background_loupe_snapshot(platform, &vp_ctx);
             state.window_enhanced = true;
             vp_ctx.request_repaint();
+        }
+        // Poll async background loupe snapshot if ready
+        if let Some(rx) = &state.loupe_rx {
+            if let Ok(img) = rx.try_recv() {
+                state.loupe_snapshot = Some(img);
+                state.loupe_rx = None;
+            }
+        }
+        if let Some(session) = &mut state.session {
+            session.beautify = state.beautify.clone();
+            session.watermark = state.watermark.clone();
         }
         let viewport_rect = ui.max_rect();
         // Exact OS-reported window origin in logical screen points (eliminates any menu-bar/notch offset!)
@@ -949,13 +1030,52 @@ pub fn show_capture_overlay(
         let typing_text = state.pending_text_pos.is_some();
         if !typing_text {
             if vp_ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.viewport().close_requested()) {
-                outcome = OverlayOutcome::Cancelled;
-                return;
+                if state.selected_annotation.is_some() {
+                    state.selected_annotation = None;
+                } else {
+                    outcome = OverlayOutcome::Cancelled;
+                    return;
+                }
+            }
+            // Delete/Backspace removes the currently selected annotation!
+            if let Some(sel_idx) = state.selected_annotation {
+                if vp_ctx.input(|i| i.key_pressed(egui::Key::Backspace) || i.key_pressed(egui::Key::Delete)) {
+                    if let Some(session) = &mut state.session {
+                        if let Some(removed) = session.remove_annotation(sel_idx) {
+                            if let Annotation::Redaction(r) = removed {
+                                state.redaction_patches.remove(&r.nonce);
+                            }
+                            state.selected_annotation = None;
+                            state.toast = Some("已删除选中标注（⌘Z 可撤销）".into());
+                        }
+                    }
+                }
+            }
+            // Eyedropper shortcuts during live selection: Shift toggles HEX/RGB, C copies color under cursor!
+            if state.session.is_none() && !state.record_setup_mode {
+                if vp_ctx.input(|i| i.key_pressed(egui::Key::C) && !i.modifiers.command && !i.modifiers.ctrl) {
+                    if let Some(pos) = vp_ctx.input(|i| i.pointer.hover_pos()) {
+                        if let Some(rgba) = sample_loupe_pixel(state, pos, win_origin, None) {
+                            let txt = if state.loupe_rgb_mode {
+                                format!("rgb({}, {}, {})", rgba[0], rgba[1], rgba[2])
+                            } else {
+                                format!("#{:02X}{:02X}{:02X}", rgba[0], rgba[1], rgba[2])
+                            };
+                            if platform.copy_text_to_clipboard(&txt).is_ok() {
+                                state.toast = Some(format!("已复制色值 {txt}"));
+                            }
+                        }
+                    }
+                }
+                if vp_ctx.input(|i| i.key_pressed(egui::Key::R) && !i.modifiers.command && !i.modifiers.ctrl) {
+                    state.loupe_rgb_mode = !state.loupe_rgb_mode;
+                }
             }
             let cmd_mod = vp_ctx.input(|i| i.modifiers.command || i.modifiers.ctrl);
             let shift_mod = vp_ctx.input(|i| i.modifiers.shift);
             if cmd_mod && vp_ctx.input(|i| i.key_pressed(egui::Key::Z)) {
                 if let Some(session) = &mut state.session {
+                    state.selected_annotation = None;
                     if shift_mod {
                         session.redo();
                     } else {
@@ -971,12 +1091,16 @@ pub fn show_capture_overlay(
                     let crop = state.current_crop_physical(img_rect);
                     if let Some(session) = &mut state.session {
                         session.set_crop(crop);
-                        if let Ok(png) = session.export_clean_png() {
+                        let flat = session.render_flattened(true);
+                        if let Ok(png) = core_engine::export_clean_png(&flat) {
                             if platform.copy_image_to_clipboard(&png).is_ok() {
-                                outcome = OverlayOutcome::CopiedToClipboard(format!(
-                                    "已复制无痕净图 ({}×{} px)",
-                                    crop.width, crop.height
-                                ));
+                                outcome = OverlayOutcome::CopiedToClipboard {
+                                    message: format!(
+                                        "已复制无痕净图 ({}×{} px)",
+                                        flat.width, flat.height
+                                    ),
+                                    image: flat,
+                                };
                                 return;
                             }
                         }
@@ -1069,12 +1193,68 @@ pub fn show_capture_overlay(
                         if let Some(handle) = hit_handle {
                             state.drag_mode = DragMode::Resizing { handle };
                         } else if state.active_tool == ToolKind::Select && sel.contains(pos) {
-                            state.drag_mode = DragMode::MovingSelection {
-                                offset: pos - sel.min,
-                            };
-                        } else if state.active_tool != ToolKind::Select && sel.contains(pos) {
                             let img_pt = state.ui_to_img(pos, img_rect);
-                            if state.active_tool == ToolKind::Freehand {
+                            // Check if user grabbed a corner resize handle on the currently selected annotation
+                            let mut grabbed_ann = false;
+                            if let Some(sel_idx) = state.selected_annotation {
+                                if let Some(ann_rect) = state
+                                    .session
+                                    .as_ref()
+                                    .and_then(|s| s.annotations.get(sel_idx))
+                                    .map(|a| a.bounding_rect())
+                                {
+                                    let p0 = state.img_to_ui(ann_rect.x as f32, ann_rect.y as f32, img_rect);
+                                    let p1 = state.img_to_ui(
+                                        ann_rect.right() as f32,
+                                        ann_rect.bottom() as f32,
+                                        img_rect,
+                                    );
+                                    let ui_ann_r = Rect::from_two_pos(p0, p1);
+                                    for (h, hpos) in [
+                                        (ResizeHandle::TopLeft, ui_ann_r.left_top()),
+                                        (ResizeHandle::TopRight, ui_ann_r.right_top()),
+                                        (ResizeHandle::BottomLeft, ui_ann_r.left_bottom()),
+                                        (ResizeHandle::BottomRight, ui_ann_r.right_bottom()),
+                                    ] {
+                                        if pos.distance(hpos) <= 9.0 {
+                                            state.drag_mode = DragMode::ResizingAnnotation {
+                                                index: sel_idx,
+                                                handle: h,
+                                                orig_rect: ann_rect,
+                                            };
+                                            grabbed_ann = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if !grabbed_ann {
+                                let tol = state
+                                    .session
+                                    .as_ref()
+                                    .map(|s| 10.0 * s.base_image.scale().max(1.0))
+                                    .unwrap_or(14.0);
+                                if let Some(hit_idx) = state
+                                    .session
+                                    .as_ref()
+                                    .and_then(|s| s.hit_test_annotation(img_pt.0, img_pt.1, tol))
+                                {
+                                    state.selected_annotation = Some(hit_idx);
+                                    state.drag_mode = DragMode::MovingAnnotation {
+                                        index: hit_idx,
+                                        last_img: img_pt,
+                                    };
+                                } else {
+                                    state.selected_annotation = None;
+                                    state.drag_mode = DragMode::MovingSelection {
+                                        offset: pos - sel.min,
+                                    };
+                                }
+                            }
+                        } else if state.active_tool != ToolKind::Select && sel.contains(pos) {
+                            state.selected_annotation = None;
+                            let img_pt = state.ui_to_img(pos, img_rect);
+                            if matches!(state.active_tool, ToolKind::Freehand | ToolKind::Highlighter) {
                                 state.freehand_pts = vec![img_pt];
                             }
                             state.live_drag_end = Some(img_pt);
@@ -1155,10 +1335,66 @@ pub fn show_capture_overlay(
                         DragMode::Drawing { .. } => {
                             if let Some(img_rect) = pre_img_rect {
                                 let img_pt = state.ui_to_img(pos, img_rect);
-                                if state.active_tool == ToolKind::Freehand {
+                                if matches!(state.active_tool, ToolKind::Freehand | ToolKind::Highlighter) {
                                     state.freehand_pts.push(img_pt);
                                 }
                                 state.live_drag_end = Some(img_pt);
+                            }
+                        }
+                        DragMode::MovingAnnotation { index, last_img } => {
+                            if let Some(img_rect) = pre_img_rect {
+                                let cur_img = state.ui_to_img(pos, img_rect);
+                                let dx = cur_img.0 - last_img.0;
+                                let dy = cur_img.1 - last_img.1;
+                                if let Some(session) = &mut state.session {
+                                    if let Some(ann) = session.annotations.get_mut(index) {
+                                        ann.translate(dx, dy);
+                                        if let Annotation::Redaction(r) = ann {
+                                            state.redaction_patches.remove(&r.nonce);
+                                        }
+                                    }
+                                }
+                                state.drag_mode = DragMode::MovingAnnotation {
+                                    index,
+                                    last_img: cur_img,
+                                };
+                            }
+                        }
+                        DragMode::ResizingAnnotation { index, handle, orig_rect } => {
+                            if let Some(img_rect) = pre_img_rect {
+                                let cur = state.ui_to_img(pos, img_rect);
+                                let mut x0 = orig_rect.x;
+                                let mut y0 = orig_rect.y;
+                                let mut x1 = orig_rect.right();
+                                let mut y1 = orig_rect.bottom();
+                                match handle {
+                                    ResizeHandle::TopLeft => {
+                                        x0 = (cur.0.round() as i32).min(x1 - 8);
+                                        y0 = (cur.1.round() as i32).min(y1 - 8);
+                                    }
+                                    ResizeHandle::TopRight => {
+                                        x1 = (cur.0.round() as i32).max(x0 + 8);
+                                        y0 = (cur.1.round() as i32).min(y1 - 8);
+                                    }
+                                    ResizeHandle::BottomLeft => {
+                                        x0 = (cur.0.round() as i32).min(x1 - 8);
+                                        y1 = (cur.1.round() as i32).max(y0 + 8);
+                                    }
+                                    ResizeHandle::BottomRight => {
+                                        x1 = (cur.0.round() as i32).max(x0 + 8);
+                                        y1 = (cur.1.round() as i32).max(y0 + 8);
+                                    }
+                                    _ => {}
+                                }
+                                let nr = PhysicalRect::new(x0, y0, (x1 - x0).max(8) as u32, (y1 - y0).max(8) as u32);
+                                if let Some(session) = &mut state.session {
+                                    if let Some(ann) = session.annotations.get_mut(index) {
+                                        ann.resize_to(nr);
+                                        if let Annotation::Redaction(r) = ann {
+                                            state.redaction_patches.remove(&r.nonce);
+                                        }
+                                    }
+                                }
                             }
                         }
                         DragMode::None => {}
@@ -1213,7 +1449,10 @@ pub fn show_capture_overlay(
                             }
                         }
                     }
-                    DragMode::MovingSelection { .. } | DragMode::Resizing { .. } => {}
+                    DragMode::MovingSelection { .. }
+                    | DragMode::Resizing { .. }
+                    | DragMode::MovingAnnotation { .. }
+                    | DragMode::ResizingAnnotation { .. } => {}
                     DragMode::Drawing { start_img } => {
                         let end_img = state.live_drag_end.unwrap_or(start_img);
                         let min_x = start_img.0.min(end_img.0).round() as i32;
@@ -1284,6 +1523,18 @@ pub fn show_capture_overlay(
                                             points: pts,
                                             color: state.stroke_color,
                                             stroke_width: sw,
+                                        });
+                                    }
+                                }
+                                ToolKind::Highlighter => {
+                                    let pts = std::mem::take(&mut state.freehand_pts);
+                                    if !pts.is_empty() {
+                                        let mut hc = state.stroke_color;
+                                        hc[3] = 110; // crisp translucent highlighter
+                                        session.push_annotation(Annotation::Highlighter {
+                                            points: pts,
+                                            color: hc,
+                                            stroke_width: (sw * 4.5).max(18.0 * scale),
                                         });
                                     }
                                 }
@@ -1360,6 +1611,17 @@ pub fn show_capture_overlay(
                                 ToolKind::Text => {
                                     state.pending_text_pos = Some(img_pt);
                                     state.pending_text.clear();
+                                }
+                                ToolKind::Select => {
+                                    let tol = state
+                                        .session
+                                        .as_ref()
+                                        .map(|s| 10.0 * s.base_image.scale().max(1.0))
+                                        .unwrap_or(14.0);
+                                    state.selected_annotation = state
+                                        .session
+                                        .as_ref()
+                                        .and_then(|s| s.hit_test_annotation(img_pt.0, img_pt.1, tol));
                                 }
                                 _ => {}
                             }
@@ -1695,6 +1957,17 @@ pub fn show_capture_overlay(
                                 .collect();
                             if pts.len() >= 2 {
                                 ui.painter().add(egui::Shape::line(pts, Stroke::new(state.stroke_width, c)));
+                            }
+                        }
+                        ToolKind::Highlighter => {
+                            let pts: Vec<Pos2> = state
+                                .freehand_pts
+                                .iter()
+                                .map(|(x, y)| state.img_to_ui(*x, *y, img_rect))
+                                .collect();
+                            if pts.len() >= 2 {
+                                let hc = Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 105);
+                                ui.painter().add(egui::Shape::line(pts, Stroke::new((state.stroke_width * 4.5).max(16.0), hc)));
                             }
                         }
                         _ => {}
@@ -2219,6 +2492,30 @@ pub fn show_capture_overlay(
                                                     mac_toggle(ui, &mut state.record_setup.show_mouse_clicks, &p);
                                                 });
                                             });
+                                            ui.add_space(6.0);
+                                            ui.horizontal(|ui| {
+                                                ui.label(egui::RichText::new("显示按键提示 (HUD)").size(12.0).color(p.text_primary));
+                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                    mac_toggle(ui, &mut state.record_setup.show_keystrokes, &p);
+                                                });
+                                            });
+                                            ui.separator();
+                                            ui.horizontal(|ui| {
+                                                ui.label(egui::RichText::new("录前倒计时").size(11.5).color(p.text_secondary));
+                                                for (lbl, secs) in [("无", 0u8), ("3s", 3), ("5s", 5)] {
+                                                    let on = state.record_setup.countdown_secs == secs;
+                                                    let b = egui::Button::new(
+                                                        egui::RichText::new(lbl)
+                                                            .size(11.0)
+                                                            .color(if on { Color32::WHITE } else { p.text_primary }),
+                                                    )
+                                                    .fill(if on { p.accent } else { p.track_bg })
+                                                    .corner_radius(CornerRadius::same(5));
+                                                    if ui.add(b).clicked() {
+                                                        state.record_setup.countdown_secs = secs;
+                                                    }
+                                                }
+                                            });
                                         }
                                         RecordSetupMenu::None => {}
                                     }
@@ -2231,7 +2528,7 @@ pub fn show_capture_overlay(
         // ── Adaptive Frosted Pill Toolbar (shown once region is captured, hidden during Pre-Record Setup) ────
         if let (Some(sel), Some(_)) = (state.selection, &state.session) {
             if !state.record_setup_mode {
-            let toolbar_w = 830.0;
+            let toolbar_w = 890.0;
             let base_x = (sel.right() - toolbar_w)
                 .clamp(14.0, (viewport_rect.width() - toolbar_w - 14.0).max(14.0));
             let below_y = sel.bottom() + 12.0;
@@ -2292,6 +2589,7 @@ pub fn show_capture_overlay(
                                     (IconKind::Line, ToolKind::Line, "直线"),
                                     (IconKind::Arrow, ToolKind::Arrow, "箭头"),
                                     (IconKind::Brush, ToolKind::Freehand, "画笔"),
+                                    (IconKind::Highlighter, ToolKind::Highlighter, "荧光笔（半透明高亮）"),
                                     (IconKind::Text, ToolKind::Text, "文字标注"),
                                     (IconKind::StepTag, ToolKind::StepTag, "序号标签"),
                                 ] {
@@ -2299,8 +2597,12 @@ pub fn show_capture_overlay(
                                         state.active_tool = if state.active_tool == tool {
                                             ToolKind::Select
                                         } else {
+                                            if tool == ToolKind::Highlighter && state.stroke_color == [239, 68, 68, 255] {
+                                                state.stroke_color = [250, 204, 21, 255];
+                                            }
                                             tool
                                         };
+                                        state.selected_annotation = None;
                                     }
                                 }
 
@@ -2376,6 +2678,25 @@ pub fn show_capture_overlay(
                                 .clicked()
                                 {
                                     state.show_watermark_panel = !state.show_watermark_panel;
+                                    if state.show_watermark_panel {
+                                        state.show_beautify_panel = false;
+                                    }
+                                }
+                                if tool_icon_button(
+                                    ui,
+                                    IconKind::Beautify,
+                                    state.show_beautify_panel || state.beautify.enabled,
+                                    true,
+                                    &p,
+                                    "一键美化外壳（渐变背景 + 圆角 + 柔和阴影）",
+                                )
+                                .clicked()
+                                {
+                                    state.show_beautify_panel = !state.show_beautify_panel;
+                                    if state.show_beautify_panel {
+                                        state.show_watermark_panel = false;
+                                        state.beautify.enabled = true;
+                                    }
                                 }
                                 if tool_icon_button(ui, IconKind::Pin, false, true, &p, "贴图到屏幕置顶 (Pin)").clicked() {
                                     if let Some(img_rect) = img_rect_opt {
@@ -2492,22 +2813,34 @@ pub fn show_capture_overlay(
                                         session.redo();
                                     }
                                 }
-                                if tool_icon_button(ui, IconKind::Save, false, true, &p, "保存无痕净图 (PNG)").clicked() {
+                                if tool_icon_button(ui, IconKind::Save, false, true, &p, "保存无痕净图").clicked() {
                                     if let Some(img_rect) = img_rect_opt {
                                         let crop = state.current_crop_physical(img_rect);
                                         if let Some(session) = &mut state.session {
                                             session.set_crop(crop);
-                                            if let Ok(png) = session.export_clean_png() {
-                                                let default_name = format!(
-                                                    "NullShot_{}.png",
-                                                    chrono::Local::now().format("%Y%m%d_%H%M%S")
-                                                );
+                                            let flat = session.render_flattened(true);
+                                            let (ext, bytes_res) = match state.export_format {
+                                                ImageExportFormat::Png => {
+                                                    ("png", core_engine::export_clean_png(&flat))
+                                                }
+                                                ImageExportFormat::Jpeg => (
+                                                    "jpg",
+                                                    core_engine::export_clean_jpeg(
+                                                        &flat,
+                                                        state.jpeg_quality,
+                                                    ),
+                                                ),
+                                            };
+                                            if let Ok(bytes) = bytes_res {
+                                                let default_name =
+                                                    expand_filename(&state.filename_template, ext);
                                                 let _ = std::fs::create_dir_all(&state.save_dir);
                                                 let save_path = state.save_dir.join(&default_name);
-                                                if std::fs::write(&save_path, png).is_ok() {
-                                                    outcome = OverlayOutcome::SavedToFile(
-                                                        save_path.display().to_string(),
-                                                    );
+                                                if std::fs::write(&save_path, bytes).is_ok() {
+                                                    outcome = OverlayOutcome::SavedToFile {
+                                                        path: save_path.display().to_string(),
+                                                        image: flat,
+                                                    };
                                                 }
                                             }
                                         }
@@ -2521,12 +2854,16 @@ pub fn show_capture_overlay(
                                         let crop = state.current_crop_physical(img_rect);
                                         if let Some(session) = &mut state.session {
                                             session.set_crop(crop);
-                                            if let Ok(png) = session.export_clean_png() {
+                                            let flat = session.render_flattened(true);
+                                            if let Ok(png) = core_engine::export_clean_png(&flat) {
                                                 if platform.copy_image_to_clipboard(&png).is_ok() {
-                                                    outcome = OverlayOutcome::CopiedToClipboard(format!(
-                                                        "已复制无痕净图 ({}×{} px)",
-                                                        crop.width, crop.height
-                                                    ));
+                                                    outcome = OverlayOutcome::CopiedToClipboard {
+                                                        message: format!(
+                                                            "已复制无痕净图 ({}×{} px)",
+                                                            flat.width, flat.height
+                                                        ),
+                                                        image: flat,
+                                                    };
                                                 }
                                             }
                                         }
@@ -2643,6 +2980,118 @@ pub fn show_capture_overlay(
                             });
                     }
                 });
+            }
+        }
+
+        // Selected annotation bounding box + 4 corner resize handles (when ToolKind::Select)
+        if let (Some(sel_idx), Some(img_rect), Some(session)) =
+            (state.selected_annotation, img_rect_opt, &state.session)
+        {
+            if let Some(ann) = session.annotations.get(sel_idx) {
+                let ar = ann.bounding_rect();
+                let p0 = state.img_to_ui(ar.x as f32, ar.y as f32, img_rect);
+                let p1 = state.img_to_ui(ar.right() as f32, ar.bottom() as f32, img_rect);
+                let ui_r = Rect::from_two_pos(p0, p1).expand(3.0);
+                ui.painter().rect_stroke(
+                    ui_r,
+                    CornerRadius::same(3),
+                    Stroke::new(1.5, overlay_palette::APPLE_BLUE),
+                    StrokeKind::Outside,
+                );
+                for hp in [
+                    ui_r.left_top(),
+                    ui_r.right_top(),
+                    ui_r.left_bottom(),
+                    ui_r.right_bottom(),
+                ] {
+                    ui.painter().circle_filled(hp, 4.5, Color32::WHITE);
+                    ui.painter()
+                        .circle_stroke(hp, 4.5, Stroke::new(1.5, overlay_palette::APPLE_BLUE));
+                }
+            }
+        }
+
+        // Pixel Magnifier Loupe & Eyedropper (HEX / RGB + C to copy) during live selection!
+        if state.session.is_none() && !state.record_setup_mode {
+            if let Some(pos) = pointer_pos {
+                draw_pixel_loupe(ui.painter(), state, pos, win_origin, viewport_rect);
+            }
+        }
+
+        // Compact Frosted Beautifier Popover (Gradient Backdrop + Padding + Rounded Corners + Shadow)
+        if state.show_beautify_panel {
+            if let Some(sel) = state.selection {
+                let panel_w = 340.0;
+                let px = (sel.center().x - panel_w * 0.5)
+                    .clamp(14.0, (viewport_rect.right() - panel_w - 14.0).max(14.0));
+                let py = (sel.bottom() + 60.0)
+                    .min(viewport_rect.bottom() - 210.0)
+                    .max(60.0);
+                egui::Area::new(egui::Id::unique("nullshot_beautify_popover"))
+                    .fixed_pos(Pos2::new(px, py))
+                    .order(egui::Order::Foreground)
+                    .show(&vp_ctx, |ui| {
+                        egui::Frame::new()
+                            .fill(p.pill_bg)
+                            .corner_radius(CornerRadius::same(12))
+                            .stroke(Stroke::new(0.8, p.pill_border))
+                            .shadow(Shadow {
+                                offset: [0, 8],
+                                blur: 24,
+                                spread: 0,
+                                color: Color32::from_rgba_unmultiplied(0, 0, 0, 48),
+                            })
+                            .inner_margin(egui::Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.set_width(panel_w - 24.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("截图美化外壳")
+                                            .size(12.5)
+                                            .strong()
+                                            .color(p.text_primary),
+                                    );
+                                    mac_toggle(ui, &mut state.beautify.enabled, &p);
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.small_button("收起").clicked() {
+                                            state.show_beautify_panel = false;
+                                        }
+                                    });
+                                });
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                                    for bg in BeautifyBackground::ALL {
+                                        let active = state.beautify.background == bg;
+                                        if sub_pill_chip(ui, bg.label(), active, &p) {
+                                            state.beautify.background = bg;
+                                            state.beautify.enabled = true;
+                                        }
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new("留白").size(11.5).color(p.text_secondary));
+                                    let mut pad = state.beautify.padding_px as i32;
+                                    mac_slider(ui, &mut pad, 16, 120, " px", &p);
+                                    state.beautify.padding_px = pad.max(16) as u32;
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new("圆角").size(11.5).color(p.text_secondary));
+                                    let mut rad = state.beautify.corner_radius as i32;
+                                    mac_slider(ui, &mut rad, 0, 32, " px", &p);
+                                    state.beautify.corner_radius = rad.max(0) as u32;
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new("阴影").size(11.5).color(p.text_secondary));
+                                    let mut sh = (state.beautify.shadow_strength * 100.0).round() as i32;
+                                    mac_slider(ui, &mut sh, 0, 80, "%", &p);
+                                    state.beautify.shadow_strength = sh as f32 / 100.0;
+                                });
+                            });
+                    });
             }
         }
 
@@ -3084,6 +3533,16 @@ fn paint_vector_annotation(
                 painter.add(egui::Shape::line(pts, Stroke::new((stroke_width * scale_x).max(1.2), c)));
             }
         }
+        Annotation::Highlighter { points, color, stroke_width } => {
+            let pts: Vec<Pos2> = points
+                .iter()
+                .map(|(x, y)| state.img_to_ui(*x, *y, img_rect))
+                .collect();
+            let c = Color32::from_rgba_unmultiplied(color[0], color[1], color[2], color[3].min(115));
+            if pts.len() >= 2 {
+                painter.add(egui::Shape::line(pts, Stroke::new((stroke_width * scale_x).max(10.0), c)));
+            }
+        }
         Annotation::Text { x, y, content, color, font_size } => {
             let p = state.img_to_ui(*x, *y, img_rect);
             let c = Color32::from_rgba_unmultiplied(color[0], color[1], color[2], color[3]);
@@ -3112,4 +3571,146 @@ fn paint_vector_annotation(
         }
         Annotation::Redaction(_) | Annotation::WatermarkRegion(_) => {}
     }
+}
+
+fn sample_loupe_pixel(
+    state: &CaptureOverlayState,
+    pos: Pos2,
+    win_origin: Pos2,
+    img_rect: Option<Rect>,
+) -> Option<[u8; 4]> {
+    if let (Some(sess), Some(ir)) = (&state.session, img_rect) {
+        if !ir.contains(pos) {
+            return None;
+        }
+        let (ix, iy) = state.ui_to_img(pos, ir);
+        let px = (ix.floor() as i32).clamp(0, sess.base_image.width as i32 - 1) as u32;
+        let py = (iy.floor() as i32).clamp(0, sess.base_image.height as i32 - 1) as u32;
+        return Some(sess.base_image.get_pixel(px, py));
+    }
+    let snap = state.loupe_snapshot.as_ref()?;
+    let disp_x = (win_origin.x - state.display.logical_x) + pos.x;
+    let disp_y = (win_origin.y - state.display.logical_y) + pos.y;
+    let scale = snap.scale().max(state.display.scale_factor).max(1.0);
+    let px = ((disp_x * scale).floor() as i32).clamp(0, snap.width as i32 - 1) as u32;
+    let py = ((disp_y * scale).floor() as i32).clamp(0, snap.height as i32 - 1) as u32;
+    Some(snap.get_pixel(px, py))
+}
+
+fn draw_pixel_loupe(
+    painter: &egui::Painter,
+    state: &CaptureOverlayState,
+    pos: Pos2,
+    win_origin: Pos2,
+    viewport_rect: Rect,
+) {
+    let Some(snap) = state.loupe_snapshot.as_ref() else {
+        return;
+    };
+    let disp_x = (win_origin.x - state.display.logical_x) + pos.x;
+    let disp_y = (win_origin.y - state.display.logical_y) + pos.y;
+    let scale = snap.scale().max(state.display.scale_factor).max(1.0);
+    let cx = ((disp_x * scale).floor() as i32).clamp(0, snap.width as i32 - 1);
+    let cy = ((disp_y * scale).floor() as i32).clamp(0, snap.height as i32 - 1);
+
+    let grid = 11i32;
+    let half = grid / 2;
+    let cell = 11.0f32;
+    let grid_px = grid as f32 * cell;
+    let box_w = grid_px + 12.0;
+    let box_h = grid_px + 54.0;
+
+    // Smart placement near cursor (auto-flips near right/bottom screen edges)
+    let mut bx = pos.x + 22.0;
+    let mut by = pos.y + 22.0;
+    if bx + box_w + 10.0 > viewport_rect.right() {
+        bx = pos.x - box_w - 22.0;
+    }
+    if by + box_h + 10.0 > viewport_rect.bottom() {
+        by = pos.y - box_h - 22.0;
+    }
+    let card = Rect::from_min_size(Pos2::new(bx.max(8.0), by.max(8.0)), Vec2::new(box_w, box_h));
+
+    painter.rect_filled(
+        card,
+        CornerRadius::same(10),
+        Color32::from_rgba_unmultiplied(16, 18, 24, 236),
+    );
+    painter.rect_stroke(
+        card,
+        CornerRadius::same(10),
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 38)),
+        StrokeKind::Inside,
+    );
+
+    let grid_origin = Pos2::new(card.left() + 6.0, card.top() + 6.0);
+    for dy in -half..=half {
+        for dx in -half..=half {
+            let sx = (cx + dx).clamp(0, snap.width as i32 - 1) as u32;
+            let sy = (cy + dy).clamp(0, snap.height as i32 - 1) as u32;
+            let rgba = snap.get_pixel(sx, sy);
+            let r = Rect::from_min_size(
+                Pos2::new(
+                    grid_origin.x + (dx + half) as f32 * cell,
+                    grid_origin.y + (dy + half) as f32 * cell,
+                ),
+                Vec2::splat(cell),
+            );
+            painter.rect_filled(r, 0.0, Color32::from_rgb(rgba[0], rgba[1], rgba[2]));
+        }
+    }
+
+    // Center pixel crosshair box
+    let center_r = Rect::from_min_size(
+        Pos2::new(
+            grid_origin.x + half as f32 * cell,
+            grid_origin.y + half as f32 * cell,
+        ),
+        Vec2::splat(cell),
+    );
+    painter.rect_stroke(center_r, 0.0, Stroke::new(1.5, overlay_palette::APPLE_BLUE), StrokeKind::Outside);
+    painter.rect_stroke(center_r.shrink(0.8), 0.0, Stroke::new(1.0, Color32::WHITE), StrokeKind::Inside);
+
+    let grid_rect = Rect::from_min_size(grid_origin, Vec2::splat(grid_px));
+    painter.rect_stroke(
+        grid_rect,
+        CornerRadius::same(3),
+        Stroke::new(0.8, Color32::from_rgba_unmultiplied(255, 255, 255, 45)),
+        StrokeKind::Inside,
+    );
+
+    let center_rgba = snap.get_pixel(cx as u32, cy as u32);
+    let info_y = grid_rect.bottom() + 6.0;
+    let swatch_r = Rect::from_min_size(Pos2::new(card.left() + 8.0, info_y + 1.0), Vec2::splat(13.0));
+    painter.rect_filled(
+        swatch_r,
+        CornerRadius::same(3),
+        Color32::from_rgb(center_rgba[0], center_rgba[1], center_rgba[2]),
+    );
+    painter.rect_stroke(
+        swatch_r,
+        CornerRadius::same(3),
+        Stroke::new(0.8, Color32::from_rgba_unmultiplied(255, 255, 255, 90)),
+        StrokeKind::Inside,
+    );
+
+    let color_str = if state.loupe_rgb_mode {
+        format!("{},{},{}", center_rgba[0], center_rgba[1], center_rgba[2])
+    } else {
+        format!("#{:02X}{:02X}{:02X}", center_rgba[0], center_rgba[1], center_rgba[2])
+    };
+    painter.text(
+        Pos2::new(swatch_r.right() + 6.0, swatch_r.center().y),
+        egui::Align2::LEFT_CENTER,
+        color_str,
+        FontId::monospace(11.0),
+        Color32::WHITE,
+    );
+    painter.text(
+        Pos2::new(card.left() + 8.0, info_y + 20.0),
+        egui::Align2::LEFT_TOP,
+        format!("({},{})  C复制 · R切换", disp_x.round() as i32, disp_y.round() as i32),
+        FontId::proportional(9.5),
+        Color32::from_rgb(168, 176, 192),
+    );
 }

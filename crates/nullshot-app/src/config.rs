@@ -1,11 +1,24 @@
 use crate::overlay::RedactionUiSettings;
 use crate::theme::AppearancePreference;
 use crate::tray_hotkeys::HotkeyConfig;
+use core_engine::BeautifySettings;
 use core_redact::RedactionMode;
 use core_watermark::WatermarkSettings;
 use platform_api::RecordingFormat;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ImageExportFormat {
+    Png,
+    Jpeg,
+}
+
+impl Default for ImageExportFormat {
+    fn default() -> Self {
+        Self::Png
+    }
+}
 
 pub fn default_downloads_dir() -> PathBuf {
     directories::UserDirs::new()
@@ -41,8 +54,16 @@ pub struct AppConfig {
     pub record_camera_pip_scale: f32,
     pub record_show_cursor: bool,
     pub record_show_clicks: bool,
+    pub record_show_keystrokes: bool,
+    pub record_countdown_secs: u8,
     pub watermark: WatermarkSettings,
+    pub beautify: BeautifySettings,
     pub close_to_tray: bool,
+    pub start_minimized: bool,
+    pub export_format: ImageExportFormat,
+    pub jpeg_quality: u8,
+    pub filename_template: String,
+    pub max_history_items: usize,
     pub hotkeys: HotkeyConfig,
 }
 
@@ -67,11 +88,44 @@ impl Default for AppConfig {
             record_camera_pip_scale: 0.24,
             record_show_cursor: true,
             record_show_clicks: false,
+            record_show_keystrokes: false,
+            record_countdown_secs: 0,
             watermark: WatermarkSettings::default(),
+            beautify: BeautifySettings::default(),
             close_to_tray: true,
+            start_minimized: false,
+            export_format: ImageExportFormat::Png,
+            jpeg_quality: 92,
+            filename_template: "NullShot_{date}_{time}".into(),
+            max_history_items: 50,
             hotkeys: HotkeyConfig::default(),
         }
     }
+}
+
+/// Expands a user filename template (`{date}`, `{time}`, `{ts}`) and appends extension safely.
+pub fn expand_filename(template: &str, ext: &str) -> String {
+    let now = chrono::Local::now();
+    let base = if template.trim().is_empty() {
+        "NullShot_{date}_{time}".to_string()
+    } else {
+        template.trim().to_string()
+    };
+    let expanded = base
+        .replace("{date}", &now.format("%Y%m%d").to_string())
+        .replace("{time}", &now.format("%H%M%S").to_string())
+        .replace("{ts}", &now.format("%Y%m%d_%H%M%S").to_string());
+    let safe: String = expanded
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    format!("{safe}.{ext}")
 }
 
 impl AppConfig {

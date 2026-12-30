@@ -553,6 +553,24 @@ char *ns_list_cameras_json(void) {
     }
 }
 
+void ns_request_mic_permission(void) {
+    AVAuthorizationStatus st = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+    if (st == AVAuthorizationStatusNotDetermined) {
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
+            (void)granted;
+        }];
+    }
+}
+
+void ns_request_camera_permission(void) {
+    AVAuthorizationStatus st = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+    if (st == AVAuthorizationStatusNotDetermined) {
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo completionHandler:^(BOOL granted) {
+            (void)granted;
+        }];
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Hardware-accelerated ScreenCaptureKit + VideoToolbox MP4 Recorder with Live Redaction
 // ---------------------------------------------------------------------------
@@ -891,14 +909,28 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
             }
         }
     } else if (type == SCStreamOutputTypeAudio && self.audioInput && self.sessionStarted) {
-        if (self.writer.status == AVAssetWriterStatusWriting && self.audioInput.isReadyForMoreMediaData) {
-            [self.audioInput appendSampleBuffer:sampleBuffer];
+        if (self.writer.status == AVAssetWriterStatusWriting
+            && self.audioInput.isReadyForMoreMediaData
+            && CMSampleBufferDataIsReady(sampleBuffer)
+            && CMTIME_COMPARE_INLINE(pts, >=, self.firstPts)) {
+            @try {
+                [self.audioInput appendSampleBuffer:sampleBuffer];
+            } @catch (NSException *ex) {
+                NSLog(@"[NullShot] System audio append skipped: %@", ex);
+            }
         }
     } else {
         if (@available(macOS 15.0, *)) {
             if (type == SCStreamOutputTypeMicrophone && self.micInput && self.sessionStarted) {
-                if (self.writer.status == AVAssetWriterStatusWriting && self.micInput.isReadyForMoreMediaData) {
-                    [self.micInput appendSampleBuffer:sampleBuffer];
+                if (self.writer.status == AVAssetWriterStatusWriting
+                    && self.micInput.isReadyForMoreMediaData
+                    && CMSampleBufferDataIsReady(sampleBuffer)
+                    && CMTIME_COMPARE_INLINE(pts, >=, self.firstPts)) {
+                    @try {
+                        [self.micInput appendSampleBuffer:sampleBuffer];
+                    } @catch (NSException *ex) {
+                        NSLog(@"[NullShot] Mic audio append skipped: %@", ex);
+                    }
                 }
             }
         }
@@ -907,7 +939,9 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
     (void)stream;
-    (void)error;
+    if (error) {
+        NSLog(@"[NullShot] SCStream stopped with error: %@", error);
+    }
     self.recording = NO;
 }
 
@@ -952,25 +986,24 @@ char *ns_start_mp4_recording(
         NSURL *outURL = [NSURL fileURLWithPath:pathStr];
         [[NSFileManager defaultManager] removeItemAtURL:outURL error:nil];
 
-        // Trigger TCC prompt upfront if Microphone or Camera is enabled for the first time
+        // Never block the main thread on TCC dialogs! Only activate mic/camera tracks once authorized;
+        // if NotDetermined, trigger non-blocking macOS prompt so the next recording has it immediately.
+        BOOL micAuthorized = NO;
         if (capture_mic) {
-            if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] == AVAuthorizationStatusNotDetermined) {
-                dispatch_semaphore_t msem = dispatch_semaphore_create(0);
-                [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
-                    (void)granted;
-                    dispatch_semaphore_signal(msem);
-                }];
-                dispatch_semaphore_wait(msem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)));
+            AVAuthorizationStatus mst = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+            if (mst == AVAuthorizationStatusAuthorized) {
+                micAuthorized = YES;
+            } else if (mst == AVAuthorizationStatusNotDetermined) {
+                ns_request_mic_permission();
             }
         }
+        BOOL camAuthorized = NO;
         if (capture_camera) {
-            if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo] == AVAuthorizationStatusNotDetermined) {
-                dispatch_semaphore_t csem = dispatch_semaphore_create(0);
-                [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo completionHandler:^(BOOL granted) {
-                    (void)granted;
-                    dispatch_semaphore_signal(csem);
-                }];
-                dispatch_semaphore_wait(csem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)));
+            AVAuthorizationStatus cst = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+            if (cst == AVAuthorizationStatusAuthorized) {
+                camAuthorized = YES;
+            } else if (cst == AVAuthorizationStatusNotDetermined) {
+                ns_request_camera_permission();
             }
         }
 
@@ -1011,13 +1044,21 @@ char *ns_start_mp4_recording(
                                                               exceptingWindows:@[]];
 
             float scale = scale_for_display(target.displayID);
+            // Clamp sourceRect strictly inside display bounds so SCStream never rejects with -3812
+            double dispW = (double)target.width;
+            double dispH = (double)target.height;
+            double rx = MAX(0.0, MIN((double)x, dispW - 16.0));
+            double ry = MAX(0.0, MIN((double)y, dispH - 16.0));
+            double rw = MAX(16.0, MIN((double)w, dispW - rx));
+            double rh = MAX(16.0, MIN((double)h, dispH - ry));
+
             // H.264 requires even dimensions
-            size_t outW = ((size_t)MAX(16.0, round(w * scale))) & ~(size_t)1;
-            size_t outH = ((size_t)MAX(16.0, round(h * scale))) & ~(size_t)1;
+            size_t outW = ((size_t)MAX(16.0, round(rw * scale))) & ~(size_t)1;
+            size_t outH = ((size_t)MAX(16.0, round(rh * scale))) & ~(size_t)1;
             uint32_t clampedFps = fps > 0 ? MIN(fps, 60) : 30;
 
             SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
-            cfg.sourceRect = CGRectMake(x, y, w, h);
+            cfg.sourceRect = CGRectMake(rx, ry, rw, rh);
             cfg.width = outW;
             cfg.height = outH;
             cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)clampedFps);
@@ -1027,7 +1068,7 @@ char *ns_start_mp4_recording(
             cfg.capturesAudio = capture_audio ? YES : NO;
             if (@available(macOS 15.0, *)) {
                 cfg.showMouseClicks = show_mouse_clicks ? YES : NO;
-                if (capture_mic) {
+                if (micAuthorized) {
                     cfg.captureMicrophone = YES;
                     if (micIdStr) {
                         cfg.microphoneCaptureDeviceID = micIdStr;
@@ -1085,11 +1126,11 @@ char *ns_start_mp4_recording(
             }
 
             AVAssetWriterInput *mInput = nil;
-            if (capture_mic) {
+            if (micAuthorized) {
                 if (@available(macOS 15.0, *)) {
                     NSDictionary *micSettings = @{
                         AVFormatIDKey: @(kAudioFormatMPEG4AAC),
-                        AVNumberOfChannelsKey: @(1),
+                        AVNumberOfChannelsKey: @(2),
                         AVSampleRateKey: @(48000),
                         AVEncoderBitRateKey: @(128000),
                     };
@@ -1114,7 +1155,7 @@ char *ns_start_mp4_recording(
             rec.outHeight = outH;
             rec.camLock = [[NSLock alloc] init];
 
-            if (capture_camera) {
+            if (camAuthorized) {
                 AVCaptureDevice *camDev = camIdStr
                     ? [AVCaptureDevice deviceWithUniqueID:camIdStr]
                     : [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
@@ -1142,7 +1183,10 @@ char *ns_start_mp4_recording(
                         }
                         rec.camSession = cs;
                         rec.hasCamera = YES;
-                        [cs startRunning];
+                        // Start camera asynchronously on camQueue so it NEVER deadlocks with the main thread!
+                        dispatch_async(rec.camQueue, ^{
+                            [cs startRunning];
+                        });
 
                         // Show matching live circular PiP preview NSPanel (click-through, excluded from ScreenCaptureKit)
                         CGRect dispBounds = CGDisplayBounds(target.displayID);
@@ -1219,7 +1263,7 @@ char *ns_start_mp4_recording(
             if (capture_audio) {
                 [stream addStreamOutput:rec type:SCStreamOutputTypeAudio sampleHandlerQueue:rec.sampleQueue error:nil];
             }
-            if (capture_mic && mInput) {
+            if (micAuthorized && mInput) {
                 if (@available(macOS 15.0, *)) {
                     [stream addStreamOutput:rec type:SCStreamOutputTypeMicrophone sampleHandlerQueue:rec.sampleQueue error:nil];
                 }
@@ -1232,15 +1276,33 @@ char *ns_start_mp4_recording(
 
             [stream startCaptureWithCompletionHandler:^(NSError *startErr) {
                 if (startErr) {
+                    NSLog(@"[NullShot] startCapture failed: %@", startErr);
                     rec.recording = NO;
                     gRecorder = nil;
+                    if (rec.camSession) {
+                        [rec.camSession stopRunning];
+                        rec.camSession = nil;
+                    }
+                    if (rec.camPreviewPanel) {
+                        NSPanel *pip = rec.camPreviewPanel;
+                        rec.camPreviewPanel = nil;
+                        dispatch_async(dispatch_get_main_queue(), ^{ [pip orderOut:nil]; });
+                    }
+                    [[NSFileManager defaultManager] removeItemAtURL:outURL error:nil];
                     errOut = ns_dup_nsstring(startErr.localizedDescription);
                 }
                 dispatch_semaphore_signal(sem);
             }];
         }];
 
-        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)));
+        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC))) != 0) {
+            if (gRecorder) {
+                gRecorder.recording = NO;
+                if (gRecorder.camSession) { [gRecorder.camSession stopRunning]; }
+                gRecorder = nil;
+            }
+            return strdup("Timed out starting ScreenCaptureKit stream");
+        }
         return errOut;
     }
 }

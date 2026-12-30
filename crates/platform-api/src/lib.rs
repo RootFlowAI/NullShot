@@ -320,6 +320,12 @@ pub trait PlatformBackend: Send + Sync {
         Vec::new()
     }
 
+    /// Non-blocking OS permission request for microphone access.
+    fn request_microphone_permission(&self) {}
+
+    /// Non-blocking OS permission request for camera access.
+    fn request_camera_permission(&self) {}
+
     /// Hardware-accelerated screen recording lifecycle.
     fn start_recording(&self, config: RecordingConfig) -> PlatformResult<()>;
     fn pause_recording(&self) -> PlatformResult<()>;

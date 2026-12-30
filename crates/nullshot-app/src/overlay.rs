@@ -2012,6 +2012,9 @@ pub fn show_capture_overlay(
                                         } else {
                                             state.record_setup.capture_microphone =
                                                 !state.record_setup.capture_microphone;
+                                            if state.record_setup.capture_microphone {
+                                                platform.request_microphone_permission();
+                                            }
                                         }
                                     }
 
@@ -2043,6 +2046,9 @@ pub fn show_capture_overlay(
                                         } else {
                                             state.record_setup.capture_camera =
                                                 !state.record_setup.capture_camera;
+                                            if state.record_setup.capture_camera {
+                                                platform.request_camera_permission();
+                                            }
                                         }
                                     }
 
@@ -2107,7 +2113,11 @@ pub fn show_capture_overlay(
                                             ui.horizontal(|ui| {
                                                 ui.label(egui::RichText::new("启用麦克风").size(12.0).color(p.text_primary));
                                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                    mac_toggle(ui, &mut state.record_setup.capture_microphone, &p);
+                                                    if mac_toggle(ui, &mut state.record_setup.capture_microphone, &p).changed()
+                                                        && state.record_setup.capture_microphone
+                                                    {
+                                                        platform.request_microphone_permission();
+                                                    }
                                                 });
                                             });
                                             ui.separator();
@@ -2126,6 +2136,7 @@ pub fn show_capture_overlay(
                                                     if ui.selectable_label(selected, label).clicked() {
                                                         state.record_setup.microphone_device_id = Some(dev.id.clone());
                                                         state.record_setup.capture_microphone = true;
+                                                        platform.request_microphone_permission();
                                                         state.record_setup_menu = RecordSetupMenu::None;
                                                     }
                                                 }
@@ -2135,7 +2146,11 @@ pub fn show_capture_overlay(
                                             ui.horizontal(|ui| {
                                                 ui.label(egui::RichText::new("启用圆形画中画摄像头").size(12.0).color(p.text_primary));
                                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                    mac_toggle(ui, &mut state.record_setup.capture_camera, &p);
+                                                    if mac_toggle(ui, &mut state.record_setup.capture_camera, &p).changed()
+                                                        && state.record_setup.capture_camera
+                                                    {
+                                                        platform.request_camera_permission();
+                                                    }
                                                 });
                                             });
                                             ui.separator();
@@ -2154,6 +2169,7 @@ pub fn show_capture_overlay(
                                                     if ui.selectable_label(selected, label).clicked() {
                                                         state.record_setup.camera_device_id = Some(dev.id.clone());
                                                         state.record_setup.capture_camera = true;
+                                                        platform.request_camera_permission();
                                                         state.record_setup_menu = RecordSetupMenu::None;
                                                     }
                                                 }

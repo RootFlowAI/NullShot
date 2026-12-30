@@ -43,6 +43,8 @@ char *ns_list_displays_json(void);
 char *ns_list_windows_json(void);
 char *ns_list_microphones_json(void);
 char *ns_list_cameras_json(void);
+void ns_request_mic_permission(void);
+void ns_request_camera_permission(void);
 
 NsImageBuffer ns_capture_display(uint32_t display_id);
 NsImageBuffer ns_capture_region(uint32_t display_id, float x, float y, float w, float h);

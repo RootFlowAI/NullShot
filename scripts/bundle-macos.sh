@@ -75,9 +75,24 @@ else
     fi
 fi
 
+ENTITLEMENTS_FILE="$DIST_DIR/NullShot.entitlements"
+cat > "$ENTITLEMENTS_FILE" <<ENT
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.device.audio-input</key>
+    <true/>
+    <key>com.apple.security.device.camera</key>
+    <true/>
+</dict>
+</plist>
+ENT
+
 echo "[NullShot] Signing bundle with: $SIGN_ID"
-codesign --force --deep --options runtime --sign "$SIGN_ID" "$APP_DIR" 2>/dev/null \
-    || codesign --force --deep --sign "$SIGN_ID" "$APP_DIR"
+codesign --force --deep --options runtime --entitlements "$ENTITLEMENTS_FILE" --sign "$SIGN_ID" "$APP_DIR" 2>/dev/null \
+    || codesign --force --deep --entitlements "$ENTITLEMENTS_FILE" --sign "$SIGN_ID" "$APP_DIR"
+rm -f "$ENTITLEMENTS_FILE"
 codesign -dv -r - "$APP_DIR" 2>&1 | grep -E "Identifier=|Authority=|designated =>" || true
 
 echo "[NullShot] Done! Bundle size:"

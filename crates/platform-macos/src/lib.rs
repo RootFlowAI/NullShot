@@ -57,6 +57,8 @@ mod ffi {
         pub fn ns_list_windows_json() -> *mut c_char;
         pub fn ns_list_microphones_json() -> *mut c_char;
         pub fn ns_list_cameras_json() -> *mut c_char;
+        pub fn ns_request_mic_permission();
+        pub fn ns_request_camera_permission();
 
         pub fn ns_capture_display(display_id: u32) -> NsImageBuffer;
         pub fn ns_capture_region(
@@ -403,6 +405,14 @@ impl PlatformBackend for MacOsPlatform {
         let json = Self::take_c_string(unsafe { ffi::ns_list_cameras_json() })
             .unwrap_or_else(|| "[]".into());
         serde_json::from_str(&json).unwrap_or_default()
+    }
+
+    fn request_microphone_permission(&self) {
+        unsafe { ffi::ns_request_mic_permission() };
+    }
+
+    fn request_camera_permission(&self) {
+        unsafe { ffi::ns_request_camera_permission() };
     }
 
     fn start_recording(&self, config: RecordingConfig) -> PlatformResult<()> {

@@ -4,9 +4,28 @@ use egui::{
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppearancePreference {
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Appearance {
     Light,
     Dark,
+}
+
+pub fn resolve_appearance(pref: AppearancePreference, ctx: &egui::Context) -> Appearance {
+    match pref {
+        AppearancePreference::Light => Appearance::Light,
+        AppearancePreference::Dark => Appearance::Dark,
+        AppearancePreference::System => match ctx.system_theme() {
+            Some(egui::Theme::Dark) => Appearance::Dark,
+            Some(egui::Theme::Light) => Appearance::Light,
+            None => Appearance::Dark,
+        },
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -26,9 +45,15 @@ pub struct Palette {
     pub text_muted: Color32,
     pub accent: Color32,
     pub green: Color32,
-    pub red: Color32,
     pub amber: Color32,
     pub toggle_off: Color32,
+    // Adaptive frosted floating pill toolbar colors
+    pub pill_bg: Color32,
+    pub pill_border: Color32,
+    pub pill_divider: Color32,
+    pub pill_icon: Color32,
+    pub pill_icon_disabled: Color32,
+    pub pill_hover: Color32,
 }
 
 impl Palette {
@@ -50,9 +75,14 @@ impl Palette {
                 text_muted: Color32::from_rgb(142, 142, 147),
                 accent: Color32::from_rgb(0, 122, 255),
                 green: Color32::from_rgb(40, 184, 88),
-                red: Color32::from_rgb(255, 59, 48),
                 amber: Color32::from_rgb(217, 119, 6),
                 toggle_off: Color32::from_rgb(212, 214, 220),
+                pill_bg: Color32::from_rgba_premultiplied(248, 248, 250, 250),
+                pill_border: Color32::from_rgba_premultiplied(0, 0, 0, 26),
+                pill_divider: Color32::from_rgb(230, 232, 237),
+                pill_icon: Color32::from_rgb(52, 54, 60),
+                pill_icon_disabled: Color32::from_rgb(196, 199, 206),
+                pill_hover: Color32::from_rgba_unmultiplied(0, 0, 0, 12),
             },
             Appearance::Dark => Self {
                 sidebar_bg: Color32::from_rgb(28, 28, 30),
@@ -70,22 +100,23 @@ impl Palette {
                 text_muted: Color32::from_rgb(112, 112, 118),
                 accent: Color32::from_rgb(10, 132, 255),
                 green: Color32::from_rgb(48, 209, 88),
-                red: Color32::from_rgb(255, 69, 58),
                 amber: Color32::from_rgb(255, 159, 10),
                 toggle_off: Color32::from_rgb(66, 66, 70),
+                pill_bg: Color32::from_rgba_premultiplied(30, 30, 33, 244),
+                pill_border: Color32::from_rgba_premultiplied(36, 36, 38, 42),
+                pill_divider: Color32::from_rgb(58, 58, 64),
+                pill_icon: Color32::from_rgb(232, 234, 240),
+                pill_icon_disabled: Color32::from_rgb(90, 92, 100),
+                pill_hover: Color32::from_rgba_unmultiplied(255, 255, 255, 18),
             },
         }
     }
 }
 
-/// Shared constants for floating frosted white capture pill & HUDs.
+/// Shared constants for always-dark floating HUD overlays (Pin microbar, Scroll/Rec HUD).
 pub mod overlay_palette {
     use egui::Color32;
 
-    pub const PILL_BG: Color32 = Color32::from_rgba_premultiplied(248, 248, 250, 250);
-    pub const PILL_BORDER: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 26);
-    pub const PILL_DIVIDER: Color32 = Color32::from_rgb(230, 232, 237);
-    pub const ICON_INK: Color32 = Color32::from_rgb(52, 54, 60);
     pub const APPLE_BLUE: Color32 = Color32::from_rgb(0, 122, 255);
     pub const APPLE_GREEN: Color32 = Color32::from_rgb(40, 184, 88);
     pub const APPLE_RED: Color32 = Color32::from_rgb(235, 64, 52);
@@ -176,8 +207,11 @@ pub fn mac_toggle(ui: &mut Ui, on: &mut bool, p: &Palette) -> Response {
         ui.painter().rect_filled(rect, radius, Color32::from(bg));
         let knob_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
         let knob_center = Pos2::new(knob_x, rect.center().y);
-        ui.painter()
-            .circle_filled(knob_center + Vec2::new(0.0, 0.7), radius - 2.3, Color32::from_rgba_unmultiplied(0, 0, 0, 28));
+        ui.painter().circle_filled(
+            knob_center + Vec2::new(0.0, 0.7),
+            radius - 2.3,
+            Color32::from_rgba_unmultiplied(0, 0, 0, 28),
+        );
         ui.painter()
             .circle_filled(knob_center, radius - 2.3, Color32::WHITE);
     }
@@ -271,7 +305,6 @@ pub fn segmented_control<T: PartialEq + Copy>(
 }
 
 /// Clean self-contained macOS hairline slider (158x20) with right-aligned tabular readout.
-/// Works identically inside left-to-right or right-to-left rows without stretching.
 pub fn mac_slider(
     ui: &mut Ui,
     value: &mut i32,

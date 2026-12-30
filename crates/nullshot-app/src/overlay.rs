@@ -1,4 +1,4 @@
-use crate::icons::{IconKind, draw_icon, tool_icon_button};
+use crate::icons::{IconKind, draw_icon, tool_icon_button, tool_labeled_button};
 use crate::theme::{Appearance, Palette, mac_toggle, overlay_palette};
 use core_engine::{Annotation, CaptureSession, ToolKind};
 use core_redact::{
@@ -389,8 +389,10 @@ pub fn show_capture_overlay(
     ctx: &egui::Context,
     state: &mut CaptureOverlayState,
     platform: &Arc<dyn PlatformBackend>,
+    appearance: Appearance,
 ) -> OverlayOutcome {
     let mut outcome = OverlayOutcome::Active;
+    let p = Palette::for_appearance(appearance);
 
     let builder = ViewportBuilder::default()
         .with_title("NullShot Capture")
@@ -926,6 +928,86 @@ pub fn show_capture_overlay(
             }
         }
 
+        // Top-center Quick Mode Switcher Pill (before selection is locked, lets you pick
+        // 截图 / 滚动截图 / 录屏 / 提取文本 right inside the capture overlay!)
+        if state.selection.is_none() && !state.is_standalone_image {
+            let mode_w = 340.0;
+            let mode_pos = Pos2::new((viewport_rect.center().x - mode_w * 0.5).max(12.0), 22.0);
+            egui::Area::new(egui::Id::unique("nullshot_top_mode_bar"))
+                .fixed_pos(mode_pos)
+                .order(egui::Order::Foreground)
+                .show(&vp_ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(p.pill_bg)
+                        .corner_radius(CornerRadius::same(11))
+                        .stroke(Stroke::new(0.8, p.pill_border))
+                        .shadow(Shadow {
+                            offset: [0, 5],
+                            blur: 20,
+                            spread: 0,
+                            color: Color32::from_rgba_unmultiplied(0, 0, 0, 40),
+                        })
+                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                if tool_labeled_button(
+                                    ui,
+                                    IconKind::Rect,
+                                    "截图",
+                                    state.intent == CaptureIntent::Standard,
+                                    None,
+                                    &p,
+                                    "框选区域或点击吸附窗口截图",
+                                )
+                                .clicked()
+                                {
+                                    state.intent = CaptureIntent::Standard;
+                                }
+                                if tool_labeled_button(
+                                    ui,
+                                    IconKind::ScrollCapture,
+                                    "滚动截图",
+                                    state.intent == CaptureIntent::ScrollCapture,
+                                    None,
+                                    &p,
+                                    "框选区域后进入实时滚动长图拼接",
+                                )
+                                .clicked()
+                                {
+                                    state.intent = CaptureIntent::ScrollCapture;
+                                }
+                                if tool_labeled_button(
+                                    ui,
+                                    IconKind::Record,
+                                    "录屏",
+                                    matches!(state.intent, CaptureIntent::Record(_)),
+                                    Some(overlay_palette::APPLE_RED),
+                                    &p,
+                                    "框选区域后开始硬件加速录屏",
+                                )
+                                .clicked()
+                                {
+                                    state.intent = CaptureIntent::Record(state.record_format_choice);
+                                }
+                                if tool_labeled_button(
+                                    ui,
+                                    IconKind::Ocr,
+                                    "提取文本",
+                                    state.intent == CaptureIntent::QuickOcr,
+                                    None,
+                                    &p,
+                                    "框选区域后立即离线 OCR 并复制",
+                                )
+                                .clicked()
+                                {
+                                    state.intent = CaptureIntent::QuickOcr;
+                                }
+                            });
+                        });
+                });
+        }
+
         // Inline Text Popover
         if let Some(text_pt) = state.pending_text_pos {
             let ui_pt = state.img_to_ui(text_pt.0, text_pt.1, canvas);
@@ -934,9 +1016,9 @@ pub fn show_capture_overlay(
                 .order(egui::Order::Foreground)
                 .show(&vp_ctx, |ui| {
                     egui::Frame::new()
-                        .fill(overlay_palette::PILL_BG)
+                        .fill(p.pill_bg)
                         .corner_radius(CornerRadius::same(10))
-                        .stroke(Stroke::new(1.2, overlay_palette::APPLE_BLUE))
+                        .stroke(Stroke::new(1.2, p.accent))
                         .shadow(Shadow {
                             offset: [0, 6],
                             blur: 18,
@@ -978,9 +1060,9 @@ pub fn show_capture_overlay(
                 });
         }
 
-        // ── 3-Segment Minimalist White Frosted Pill Toolbar (Draggable!) ─────
+        // ── Adaptive Frosted Pill Toolbar (follows macOS Light/Dark + prominent 滚动/录屏/文本!) ──
         if let Some(sel) = state.selection {
-            let toolbar_w = 740.0;
+            let toolbar_w = 830.0;
             let base_x = (sel.right() - toolbar_w)
                 .clamp(14.0, (viewport_rect.width() - toolbar_w - 14.0).max(14.0));
             let below_y = sel.bottom() + 12.0;
@@ -1001,22 +1083,22 @@ pub fn show_capture_overlay(
                 .order(egui::Order::Foreground)
                 .show(&vp_ctx, |ui| {
                     egui::Frame::new()
-                        .fill(overlay_palette::PILL_BG)
+                        .fill(p.pill_bg)
                         .corner_radius(CornerRadius::same(11))
-                        .stroke(Stroke::new(0.8, overlay_palette::PILL_BORDER))
+                        .stroke(Stroke::new(0.8, p.pill_border))
                         .shadow(Shadow {
                             offset: [0, 5],
                             blur: 20,
                             spread: 0,
-                            color: Color32::from_rgba_unmultiplied(0, 0, 0, 36),
+                            color: Color32::from_rgba_unmultiplied(0, 0, 0, 40),
                         })
                         .inner_margin(egui::Margin::symmetric(8, 4))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.spacing_mut().item_spacing.x = 3.0;
 
                                 // Draggable 6-dot grip handle
-                                let (grip_r, grip_resp) = ui.allocate_exact_size(Vec2::new(16.0, 30.0), Sense::drag());
+                                let (grip_r, grip_resp) = ui.allocate_exact_size(Vec2::new(15.0, 29.0), Sense::drag());
                                 if grip_resp.dragged() {
                                     state.toolbar_drag_offset += grip_resp.drag_delta();
                                 }
@@ -1025,9 +1107,9 @@ pub fn show_capture_overlay(
                                     grip_r,
                                     IconKind::DragGrip,
                                     if grip_resp.hovered() || grip_resp.dragged() {
-                                        Color32::from_rgb(90, 98, 112)
+                                        p.pill_icon
                                     } else {
-                                        Color32::from_rgb(168, 174, 186)
+                                        p.text_muted
                                     },
                                 );
                                 let _ = grip_resp.on_hover_text("拖拽移动工具栏");
@@ -1042,7 +1124,7 @@ pub fn show_capture_overlay(
                                     (IconKind::Text, ToolKind::Text, "文字标注"),
                                     (IconKind::StepTag, ToolKind::StepTag, "序号标签"),
                                 ] {
-                                    if tool_icon_button(ui, icon, state.active_tool == tool, true, tip).clicked() {
+                                    if tool_icon_button(ui, icon, state.active_tool == tool, true, &p, tip).clicked() {
                                         state.active_tool = if state.active_tool == tool {
                                             ToolKind::Select
                                         } else {
@@ -1051,14 +1133,15 @@ pub fn show_capture_overlay(
                                     }
                                 }
 
-                                toolbar_divider(ui);
+                                toolbar_divider(ui, &p);
 
-                                // Group 2: Anti-AI Redaction + Utilities
+                                // Group 2: Anti-AI Redaction + Pin + QR
                                 if tool_icon_button(
                                     ui,
                                     IconKind::FakeMosaic,
                                     state.active_tool == ToolKind::FakeMosaic,
                                     true,
+                                    &p,
                                     "防 AI 伪马赛克（零互信息随机色块）",
                                 )
                                 .clicked()
@@ -1071,6 +1154,7 @@ pub fn show_capture_overlay(
                                     IconKind::SmartErase,
                                     state.active_tool == ToolKind::SmartErase,
                                     true,
+                                    &p,
                                     "防 AI 无痕擦除（外围背景色重构）",
                                 )
                                 .clicked()
@@ -1086,6 +1170,7 @@ pub fn show_capture_overlay(
                                         ToolKind::SolidRedact | ToolKind::SemanticMask | ToolKind::FrostedNoise
                                     ),
                                     true,
+                                    &p,
                                     "防 AI 硬遮盖 / 语义斜纹",
                                 )
                                 .clicked()
@@ -1098,13 +1183,14 @@ pub fn show_capture_overlay(
                                     IconKind::AutoShield,
                                     false,
                                     true,
+                                    &p,
                                     "一键扫描敏感信息并自动防 AI 打码 (Key/手机/邮箱/IP)",
                                 )
                                 .clicked()
                                 {
                                     state.run_auto_redact_sensitive(platform, canvas);
                                 }
-                                if tool_icon_button(ui, IconKind::Pin, false, true, "贴图到屏幕置顶 (Pin)").clicked() {
+                                if tool_icon_button(ui, IconKind::Pin, false, true, &p, "贴图到屏幕置顶 (Pin)").clicked() {
                                     state.session.set_crop(state.ui_rect_to_physical(sel, canvas));
                                     let flat = state.session.render_flattened(true);
                                     outcome = OverlayOutcome::PinImage {
@@ -1115,11 +1201,7 @@ pub fn show_capture_overlay(
                                         ),
                                     };
                                 }
-                                if tool_icon_button(ui, IconKind::Ocr, state.show_ocr_panel, true, "离线 OCR 文本提取").clicked() {
-                                    state.ensure_ocr_for_selection(platform, canvas);
-                                    state.show_ocr_panel = !state.show_ocr_panel;
-                                }
-                                if tool_icon_button(ui, IconKind::QrCode, false, true, "二维码 / 条码识别").clicked() {
+                                if tool_icon_button(ui, IconKind::QrCode, false, true, &p, "二维码 / 条码识别").clicked() {
                                     let sub = state.session.base_image.crop(state.ui_rect_to_physical(sel, canvas));
                                     match platform.detect_barcodes(&sub) {
                                         Ok(codes) if !codes.is_empty() => {
@@ -1137,8 +1219,36 @@ pub fn show_capture_overlay(
                                         }
                                     }
                                 }
+
+                                toolbar_divider(ui, &p);
+
+                                // Group 3: Prominent directly-integrated 滚动截图 / 录屏 / 提取文本!
+                                if tool_labeled_button(
+                                    ui,
+                                    IconKind::Ocr,
+                                    "提取文本",
+                                    state.show_ocr_panel,
+                                    None,
+                                    &p,
+                                    "离线 OCR 文本提取 (Apple Vision)",
+                                )
+                                .clicked()
+                                {
+                                    state.ensure_ocr_for_selection(platform, canvas);
+                                    state.show_ocr_panel = !state.show_ocr_panel;
+                                }
                                 if !state.is_standalone_image {
-                                    if tool_icon_button(ui, IconKind::ScrollCapture, false, true, "滚动长截图").clicked() {
+                                    if tool_labeled_button(
+                                        ui,
+                                        IconKind::ScrollCapture,
+                                        "滚动",
+                                        false,
+                                        None,
+                                        &p,
+                                        "从当前选区开始实时滚动长截图",
+                                    )
+                                    .clicked()
+                                    {
                                         outcome = OverlayOutcome::StartScroll {
                                             display_id: state.display.id,
                                             logical_x: state.display.logical_x + sel.left(),
@@ -1148,11 +1258,13 @@ pub fn show_capture_overlay(
                                             auto_scroll: false,
                                         };
                                     }
-                                    if tool_icon_button(
+                                    if tool_labeled_button(
                                         ui,
                                         IconKind::Record,
+                                        "录屏",
                                         false,
-                                        true,
+                                        Some(overlay_palette::APPLE_RED),
+                                        &p,
                                         "录制当前选区（已画打码框将实时烧录为视频防 AI 遮挡）",
                                     )
                                     .clicked()
@@ -1170,16 +1282,16 @@ pub fn show_capture_overlay(
                                     }
                                 }
 
-                                toolbar_divider(ui);
+                                toolbar_divider(ui, &p);
 
-                                // Group 3: Undo, Redo, Save, Cancel, Confirm
-                                if tool_icon_button(ui, IconKind::Undo, false, state.session.can_undo(), "撤销 (⌘Z)").clicked() {
+                                // Group 4: Undo, Redo, Save, Cancel, Confirm
+                                if tool_icon_button(ui, IconKind::Undo, false, state.session.can_undo(), &p, "撤销 (⌘Z)").clicked() {
                                     state.session.undo();
                                 }
-                                if tool_icon_button(ui, IconKind::Redo, false, state.session.can_redo(), "重做 (⌘⇧Z)").clicked() {
+                                if tool_icon_button(ui, IconKind::Redo, false, state.session.can_redo(), &p, "重做 (⌘⇧Z)").clicked() {
                                     state.session.redo();
                                 }
-                                if tool_icon_button(ui, IconKind::Save, false, true, "保存无痕净图 (PNG)").clicked() {
+                                if tool_icon_button(ui, IconKind::Save, false, true, &p, "保存无痕净图 (PNG)").clicked() {
                                     state.session.set_crop(state.ui_rect_to_physical(sel, canvas));
                                     if let Ok(png) = state.session.export_clean_png() {
                                         let default_name = format!(
@@ -1196,10 +1308,10 @@ pub fn show_capture_overlay(
                                         }
                                     }
                                 }
-                                if tool_icon_button(ui, IconKind::Cancel, false, true, "取消 (Esc)").clicked() {
+                                if tool_icon_button(ui, IconKind::Cancel, false, true, &p, "取消 (Esc)").clicked() {
                                     outcome = OverlayOutcome::Cancelled;
                                 }
-                                if tool_icon_button(ui, IconKind::Confirm, false, true, "复制无痕净图 (Enter)").clicked() {
+                                if tool_icon_button(ui, IconKind::Confirm, false, true, &p, "复制无痕净图 (Enter)").clicked() {
                                     state.session.set_crop(state.ui_rect_to_physical(sel, canvas));
                                     if let Ok(png) = state.session.export_clean_png() {
                                         if platform.copy_image_to_clipboard(&png).is_ok() {
@@ -1214,19 +1326,18 @@ pub fn show_capture_overlay(
                             });
                         });
 
-                    // Matching Frosted White Sub-Pill (consistent visual language with main toolbar!)
-                    let light_p = Palette::for_appearance(Appearance::Light);
+                    // Matching Adaptive Frosted Sub-Pill (follows system Light / Dark!)
                     if CaptureOverlayState::is_redaction_tool(state.active_tool) {
                         ui.add_space(5.0);
                         egui::Frame::new()
-                            .fill(overlay_palette::PILL_BG)
+                            .fill(p.pill_bg)
                             .corner_radius(CornerRadius::same(10))
-                            .stroke(Stroke::new(0.8, overlay_palette::PILL_BORDER))
+                            .stroke(Stroke::new(0.8, p.pill_border))
                             .shadow(Shadow {
                                 offset: [0, 4],
                                 blur: 16,
                                 spread: 0,
-                                color: Color32::from_rgba_unmultiplied(0, 0, 0, 28),
+                                color: Color32::from_rgba_unmultiplied(0, 0, 0, 32),
                             })
                             .inner_margin(egui::Margin::symmetric(10, 5))
                             .show(ui, |ui| {
@@ -1240,21 +1351,21 @@ pub fn show_capture_overlay(
                                         ("纯色", ToolKind::SolidRedact, RedactionMode::SolidBlock),
                                     ] {
                                         let active = state.active_tool == tool;
-                                        if sub_pill_chip(ui, lbl, active) {
+                                        if sub_pill_chip(ui, lbl, active, &p) {
                                             state.active_tool = tool;
                                             state.redact_settings.mode = mode;
                                         }
                                     }
 
-                                    toolbar_divider(ui);
+                                    toolbar_divider(ui, &p);
 
-                                    ui.label(egui::RichText::new("防漏字").size(11.5).color(light_p.text_secondary));
-                                    mac_toggle(ui, &mut state.redact_settings.snap_to_ocr, &light_p);
+                                    ui.label(egui::RichText::new("防漏字").size(11.5).color(p.text_secondary));
+                                    mac_toggle(ui, &mut state.redact_settings.snap_to_ocr, &p);
 
                                     ui.add_space(4.0);
-                                    ui.label(egui::RichText::new("长度扰动").size(11.5).color(light_p.text_secondary));
+                                    ui.label(egui::RichText::new("长度扰动").size(11.5).color(p.text_secondary));
                                     let mut jitter_on = state.redact_settings.length_jitter_px > 0;
-                                    if mac_toggle(ui, &mut jitter_on, &light_p).changed() {
+                                    if mac_toggle(ui, &mut jitter_on, &p).changed() {
                                         state.redact_settings.length_jitter_px = if jitter_on { 16 } else { 0 };
                                     }
                                 });
@@ -1262,14 +1373,14 @@ pub fn show_capture_overlay(
                     } else if state.active_tool != ToolKind::Select {
                         ui.add_space(5.0);
                         egui::Frame::new()
-                            .fill(overlay_palette::PILL_BG)
+                            .fill(p.pill_bg)
                             .corner_radius(CornerRadius::same(10))
-                            .stroke(Stroke::new(0.8, overlay_palette::PILL_BORDER))
+                            .stroke(Stroke::new(0.8, p.pill_border))
                             .shadow(Shadow {
                                 offset: [0, 4],
                                 blur: 14,
                                 spread: 0,
-                                color: Color32::from_rgba_unmultiplied(0, 0, 0, 28),
+                                color: Color32::from_rgba_unmultiplied(0, 0, 0, 32),
                             })
                             .inner_margin(egui::Margin::symmetric(10, 5))
                             .show(ui, |ui| {
@@ -1290,7 +1401,7 @@ pub fn show_capture_overlay(
                                             ui.painter().circle_stroke(
                                                 r.center(),
                                                 8.3,
-                                                Stroke::new(1.5, overlay_palette::APPLE_BLUE),
+                                                Stroke::new(1.5, p.accent),
                                             );
                                         }
                                         if resp.clicked() {
@@ -1298,7 +1409,7 @@ pub fn show_capture_overlay(
                                         }
                                     }
 
-                                    toolbar_divider(ui);
+                                    toolbar_divider(ui, &p);
 
                                     for (radius, w) in [(2.4, 2.0), (4.0, 3.5), (5.8, 6.5)] {
                                         let (r, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
@@ -1313,7 +1424,7 @@ pub fn show_capture_overlay(
                                         ui.painter().circle_filled(
                                             r.center(),
                                             radius,
-                                            if active { overlay_palette::APPLE_BLUE } else { overlay_palette::ICON_INK },
+                                            if active { p.accent } else { p.pill_icon },
                                         );
                                         if resp.clicked() {
                                             state.stroke_width = w;
@@ -1389,42 +1500,34 @@ pub fn show_capture_overlay(
     outcome
 }
 
-fn sub_pill_chip(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
-    let fg = if active {
-        overlay_palette::APPLE_BLUE
-    } else {
-        overlay_palette::ICON_INK
-    };
+fn sub_pill_chip(ui: &mut egui::Ui, label: &str, active: bool, p: &Palette) -> bool {
+    let fg = if active { p.accent } else { p.pill_icon };
     let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(11.5), fg);
     let (rect, resp) = ui.allocate_exact_size(galley.size() + Vec2::new(14.0, 8.0), Sense::click());
     if active {
         ui.painter().rect_filled(
             rect,
             CornerRadius::same(6),
-            Color32::from_rgba_unmultiplied(0, 122, 255, 22),
+            Color32::from_rgba_unmultiplied(0, 122, 255, 26),
         );
         ui.painter().rect_stroke(
             rect,
             CornerRadius::same(6),
-            Stroke::new(0.8, Color32::from_rgba_unmultiplied(0, 122, 255, 80)),
+            Stroke::new(0.8, Color32::from_rgba_unmultiplied(0, 122, 255, 90)),
             StrokeKind::Inside,
         );
     } else if resp.hovered() {
-        ui.painter().rect_filled(
-            rect,
-            CornerRadius::same(6),
-            Color32::from_rgba_unmultiplied(0, 0, 0, 10),
-        );
+        ui.painter().rect_filled(rect, CornerRadius::same(6), p.pill_hover);
     }
     ui.painter().galley(rect.center() - galley.size() * 0.5, galley, fg);
     resp.clicked()
 }
 
-fn toolbar_divider(ui: &mut egui::Ui) {
+fn toolbar_divider(ui: &mut egui::Ui, p: &Palette) {
     let (r, _) = ui.allocate_exact_size(Vec2::new(8.0, 22.0), Sense::hover());
     ui.painter().line_segment(
         [Pos2::new(r.center().x, r.top() + 3.0), Pos2::new(r.center().x, r.bottom() - 3.0)],
-        Stroke::new(1.0, overlay_palette::PILL_DIVIDER),
+        Stroke::new(1.0, p.pill_divider),
     );
 }
 

@@ -1,5 +1,5 @@
-use crate::theme::overlay_palette;
-use egui::{Color32, ColorImage, Rect, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2};
+use crate::theme::{Palette, overlay_palette};
+use egui::{Color32, ColorImage, FontId, Pos2, Rect, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
@@ -194,21 +194,22 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, kind: IconKind, color: Col
     );
 }
 
-/// Delicate minimalist toolbar icon button matching macOS frosted capsule style.
+/// Delicate minimalist toolbar icon button adapting to macOS Light / Dark mode.
 pub fn tool_icon_button(
     ui: &mut egui::Ui,
     kind: IconKind,
     active: bool,
     enabled: bool,
+    p: &Palette,
     tooltip: &str,
 ) -> egui::Response {
     let size = Vec2::new(29.0, 29.0);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     if ui.is_rect_visible(rect) {
         let bg = if active {
-            Color32::from_rgba_unmultiplied(0, 122, 255, 22)
+            Color32::from_rgba_unmultiplied(0, 122, 255, 28)
         } else if resp.hovered() && enabled {
-            Color32::from_rgba_unmultiplied(0, 0, 0, 12)
+            p.pill_hover
         } else {
             Color32::TRANSPARENT
         };
@@ -217,12 +218,12 @@ pub fn tool_icon_button(
             ui.painter().rect_stroke(
                 rect,
                 7.0,
-                Stroke::new(0.8, Color32::from_rgba_unmultiplied(0, 122, 255, 85)),
+                Stroke::new(0.8, Color32::from_rgba_unmultiplied(0, 122, 255, 95)),
                 StrokeKind::Inside,
             );
         }
         let icon_color = if !enabled {
-            Color32::from_rgb(196, 199, 206)
+            p.pill_icon_disabled
         } else if kind == IconKind::Cancel {
             overlay_palette::APPLE_RED
         } else if kind == IconKind::Confirm {
@@ -230,11 +231,55 @@ pub fn tool_icon_button(
         } else if kind == IconKind::Record {
             overlay_palette::APPLE_RED
         } else if active {
-            overlay_palette::APPLE_BLUE
+            p.accent
         } else {
-            overlay_palette::ICON_INK
+            p.pill_icon
         };
         draw_icon(ui.painter(), rect, kind, icon_color);
+    }
+    resp.on_hover_text(tooltip)
+}
+
+/// Compact labeled pill action button inside the screenshot toolbar (e.g. 滚动 / 录屏 / 文本).
+pub fn tool_labeled_button(
+    ui: &mut egui::Ui,
+    kind: IconKind,
+    label: &str,
+    active: bool,
+    icon_tint: Option<Color32>,
+    p: &Palette,
+    tooltip: &str,
+) -> egui::Response {
+    let fg = if active { p.accent } else { p.pill_icon };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::proportional(11.5), fg);
+    let size = Vec2::new(24.0 + galley.size().x + 8.0, 29.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let bg = if active {
+            Color32::from_rgba_unmultiplied(0, 122, 255, 28)
+        } else if resp.hovered() {
+            p.pill_hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        ui.painter().rect_filled(rect, 7.0, bg);
+        if active {
+            ui.painter().rect_stroke(
+                rect,
+                7.0,
+                Stroke::new(0.8, Color32::from_rgba_unmultiplied(0, 122, 255, 95)),
+                StrokeKind::Inside,
+            );
+        }
+        let icon_rect = Rect::from_min_size(Pos2::new(rect.left() + 4.0, rect.top() + 3.5), Vec2::splat(22.0));
+        draw_icon(ui.painter(), icon_rect, kind, icon_tint.unwrap_or(fg));
+        ui.painter().galley(
+            Pos2::new(rect.left() + 26.0, rect.center().y - galley.size().y * 0.5),
+            galley,
+            fg,
+        );
     }
     resp.on_hover_text(tooltip)
 }

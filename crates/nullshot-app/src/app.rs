@@ -6,8 +6,8 @@ use crate::pin_window::{PinWindow, show_pin_window};
 use crate::recorder_hud::{ActiveRecordingHud, RecordHudAction, show_recording_hud};
 use crate::scroll_capture::{ActiveScrollSession, ScrollHudAction, show_scroll_hud};
 use crate::theme::{
-    Appearance, Palette, apply_global_style, inset_divider, inset_group, mac_slider, mac_toggle,
-    segmented_control, setting_row,
+    Appearance, AppearancePreference, Palette, apply_global_style, inset_divider, inset_group,
+    mac_slider, mac_toggle, resolve_appearance, segmented_control, setting_row,
 };
 use crate::tray_hotkeys::{AppCommand, TrayAndHotkeys};
 use core_redact::{RedactionMode, RedactionOptions, RedactionRegion, render_redaction_patch};
@@ -30,6 +30,7 @@ enum NavTab {
 pub struct NullShotApp {
     platform: Arc<dyn PlatformBackend>,
     tray_hotkeys: TrayAndHotkeys,
+    appearance_pref: AppearancePreference,
     appearance: Appearance,
     active_tab: NavTab,
     hub_visible: bool,
@@ -51,13 +52,15 @@ pub struct NullShotApp {
 
 impl NullShotApp {
     pub fn new(cc: &eframe::CreationContext<'_>, platform: Arc<dyn PlatformBackend>) -> Self {
-        let appearance = Appearance::Light;
+        let appearance_pref = AppearancePreference::System;
+        let appearance = resolve_appearance(appearance_pref, &cc.egui_ctx);
         apply_global_style(&cc.egui_ctx, appearance);
         let tray_hotkeys = TrayAndHotkeys::init(cc.egui_ctx.clone());
 
         Self {
             platform,
             tray_hotkeys,
+            appearance_pref,
             appearance,
             active_tab: NavTab::Redaction,
             hub_visible: true,
@@ -171,9 +174,18 @@ impl NullShotApp {
         }
     }
 
+    fn sync_system_appearance(&mut self, ctx: &egui::Context) {
+        let resolved = resolve_appearance(self.appearance_pref, ctx);
+        if resolved != self.appearance {
+            self.appearance = resolved;
+            self.preview_cache_key = None;
+            apply_global_style(ctx, resolved);
+        }
+    }
+
     fn render_active_overlays(&mut self, ctx: &egui::Context) {
         if let Some(mut overlay) = self.overlay.take() {
-            match show_capture_overlay(ctx, &mut overlay, &self.platform) {
+            match show_capture_overlay(ctx, &mut overlay, &self.platform, self.appearance) {
                 OverlayOutcome::Active => {
                     self.overlay = Some(overlay);
                 }
@@ -370,6 +382,7 @@ impl NullShotApp {
 
 impl eframe::App for NullShotApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.sync_system_appearance(ctx);
         self.process_commands(ctx);
         if !self.hub_visible {
             self.render_active_overlays(ctx);
@@ -378,6 +391,7 @@ impl eframe::App for NullShotApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.sync_system_appearance(&ctx);
         self.render_active_overlays(&ctx);
 
         if ctx.input(|i| i.viewport().close_requested()) {
@@ -412,24 +426,12 @@ impl eframe::App for NullShotApp {
                 }
                 ui.add_space(32.0);
 
-                // Quiet section header: 快速捕获
-                sidebar_section_label(ui, "快速捕获", &p);
-                ui.add_space(4.0);
-
-                if sidebar_action_row(ui, IconKind::Rect, "截图", "⌘⇧A", &p) {
+                // Single unified capture trigger (滚动截图 / 录屏 / 提取文本 are integrated right inside the screenshot toolbar!)
+                if sidebar_primary_capture_button(ui, "开始截图", "⌘⇧A", &p) {
                     self.launch_capture(&ctx, CaptureIntent::Standard);
                 }
-                if sidebar_action_row(ui, IconKind::ScrollCapture, "滚动截图", "⌘⇧S", &p) {
-                    self.launch_capture(&ctx, CaptureIntent::ScrollCapture);
-                }
-                if sidebar_action_row(ui, IconKind::Record, "录屏", "⌘⇧R", &p) {
-                    self.launch_capture(&ctx, CaptureIntent::Record(self.record_format));
-                }
-                if sidebar_action_row(ui, IconKind::Ocr, "提取文本", "⌘⇧O", &p) {
-                    self.launch_capture(&ctx, CaptureIntent::QuickOcr);
-                }
 
-                ui.add_space(12.0);
+                ui.add_space(16.0);
                 sidebar_section_label(ui, "偏好设置", &p);
                 ui.add_space(4.0);
 
@@ -451,13 +453,18 @@ impl eframe::App for NullShotApp {
                             ui.painter().rect_filled(theme_r, 6.0, p.row_hover);
                         }
                         draw_icon(ui.painter(), theme_r, IconKind::SunMoon, p.text_secondary);
-                        if theme_resp.on_hover_text("切换浅色 / 深色外观").clicked() {
-                            self.appearance = match self.appearance {
-                                Appearance::Light => Appearance::Dark,
-                                Appearance::Dark => Appearance::Light,
+                        let tip = match self.appearance_pref {
+                            AppearancePreference::System => "外观：跟随系统（点击切换）",
+                            AppearancePreference::Light => "外观：浅色（点击切换）",
+                            AppearancePreference::Dark => "外观：深色（点击切换）",
+                        };
+                        if theme_resp.on_hover_text(tip).clicked() {
+                            self.appearance_pref = match self.appearance_pref {
+                                AppearancePreference::System => AppearancePreference::Light,
+                                AppearancePreference::Light => AppearancePreference::Dark,
+                                AppearancePreference::Dark => AppearancePreference::System,
                             };
-                            self.preview_cache_key = None;
-                            apply_global_style(&ctx, self.appearance);
+                            self.sync_system_appearance(&ctx);
                         }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -706,18 +713,21 @@ impl NullShotApp {
                 }
             });
             inset_divider(ui, p);
-            setting_row(ui, "外观主题", None, p, |ui| {
-                let mut mode = self.appearance;
+            setting_row(ui, "外观主题", Some("默认自动跟随 macOS 深浅色切换"), p, |ui| {
+                let mut pref = self.appearance_pref;
                 if segmented_control(
                     ui,
-                    &mut mode,
-                    &[("浅色", Appearance::Light), ("深色", Appearance::Dark)],
+                    &mut pref,
+                    &[
+                        ("跟随系统", AppearancePreference::System),
+                        ("浅色", AppearancePreference::Light),
+                        ("深色", AppearancePreference::Dark),
+                    ],
                     p,
                     false,
                 ) {
-                    self.appearance = mode;
-                    self.preview_cache_key = None;
-                    apply_global_style(ui.ctx(), mode);
+                    self.appearance_pref = pref;
+                    self.sync_system_appearance(ui.ctx());
                 }
             });
         });
@@ -749,34 +759,35 @@ fn sidebar_section_label(ui: &mut egui::Ui, title: &str, p: &Palette) {
     );
 }
 
-fn sidebar_action_row(
+fn sidebar_primary_capture_button(
     ui: &mut egui::Ui,
-    icon: IconKind,
     label: &str,
     shortcut: &str,
     p: &Palette,
 ) -> bool {
     let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 29.0), Sense::click());
-    if resp.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(7), p.row_hover);
-    }
-    let icon_rect = Rect::from_min_size(Pos2::new(rect.left() + 6.0, rect.top() + 4.0), Vec2::splat(21.0));
-    draw_icon(ui.painter(), icon_rect, icon, p.text_secondary);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0), Sense::click());
+    let bg = if resp.hovered() {
+        p.accent.gamma_multiply(0.92)
+    } else {
+        p.accent
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
+    let icon_rect = Rect::from_min_size(Pos2::new(rect.left() + 8.0, rect.top() + 6.5), Vec2::splat(21.0));
+    draw_icon(ui.painter(), icon_rect, IconKind::Rect, Color32::WHITE);
     ui.painter().text(
-        Pos2::new(rect.left() + 33.0, rect.center().y),
+        Pos2::new(rect.left() + 34.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         label,
         FontId::proportional(12.5),
-        p.text_primary,
+        Color32::WHITE,
     );
     ui.painter().text(
-        Pos2::new(rect.right() - 8.0, rect.center().y),
+        Pos2::new(rect.right() - 10.0, rect.center().y),
         egui::Align2::RIGHT_CENTER,
         shortcut,
         FontId::monospace(10.5),
-        p.text_muted,
+        Color32::from_rgba_unmultiplied(255, 255, 255, 195),
     );
     resp.clicked()
 }

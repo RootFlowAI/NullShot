@@ -100,13 +100,16 @@ pub enum OverlayOutcome {
 
 enum AsyncOcrResult {
     AutoRedact {
+        capture_gen: u64,
         blocks: Vec<OcrTextBlock>,
         hits: Vec<SensitiveMatch>,
         elapsed_ms: u128,
     },
     FullOcr {
+        capture_gen: u64,
         blocks: Vec<OcrTextBlock>,
-        joined_text: String,
+        elapsed_ms: u128,
+        speculative: bool,
         auto_copy: bool,
     },
 }
@@ -150,7 +153,10 @@ pub struct CaptureOverlayState {
     /// Per-redaction tiny GPU patch textures keyed by CSPRNG nonce (< 0.1ms each).
     redaction_patches: HashMap<[u8; 32], (PhysicalRect, TextureHandle)>,
     toolbar_drag_offset: Vec2,
+    capture_gen: u64,
     cached_full_ocr: bool,
+    speculative_ocr_in_flight: bool,
+    pending_full_ocr_ui: Option<bool>,
     cached_fast_blocks: Vec<OcrTextBlock>,
     ocr_rx: Option<mpsc::Receiver<AsyncOcrResult>>,
     pub busy_status: Option<String>,
@@ -202,7 +208,10 @@ impl CaptureOverlayState {
             texture: None,
             redaction_patches: HashMap::new(),
             toolbar_drag_offset: Vec2::ZERO,
+            capture_gen: 0,
             cached_full_ocr: false,
+            speculative_ocr_in_flight: false,
+            pending_full_ocr_ui: None,
             cached_fast_blocks: Vec::new(),
             ocr_rx: None,
             busy_status: None,
@@ -264,7 +273,10 @@ impl CaptureOverlayState {
                 self.selection = Some(sel);
                 self.texture = None;
                 self.redaction_patches.clear();
+                self.capture_gen = self.capture_gen.wrapping_add(1);
                 self.cached_full_ocr = false;
+                self.speculative_ocr_in_flight = false;
+                self.pending_full_ocr_ui = None;
                 self.cached_fast_blocks.clear();
                 self.ocr_rx = None;
                 self.busy_status = None;
@@ -409,44 +421,131 @@ impl CaptureOverlayState {
         self.hovered_target = win_match;
     }
 
-    fn trigger_async_full_ocr(
+    /// Formats OCR blocks (filtered to active crop if resized) into clean top-to-bottom text.
+    fn format_ocr_text_for_crop(&self, viewport_rect: Rect) -> (String, usize) {
+        let Some(session) = &self.session else {
+            return (String::new(), 0);
+        };
+        let crop = self
+            .active_image_rect(viewport_rect)
+            .map(|r| self.current_crop_physical(r));
+
+        let mut lines: Vec<&OcrTextBlock> = session
+            .ocr_blocks
+            .iter()
+            .filter(|b| {
+                if let Some(c) = crop {
+                    let cx = b.rect.x + (b.rect.width as i32) / 2;
+                    let cy = b.rect.y + (b.rect.height as i32) / 2;
+                    cx >= c.x && cx <= c.right() && cy >= c.y && cy <= c.bottom()
+                } else {
+                    true
+                }
+            })
+            .collect();
+        lines.sort_by_key(|b| (b.rect.y / 12, b.rect.x));
+        let count = lines.len();
+        let joined = lines
+            .into_iter()
+            .map(|b| b.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        (joined, count)
+    }
+
+    /// Quietly runs Apple Vision OCR on the Neural Engine right after selection finishes,
+    /// while the user moves their mouse toward the toolbar -> 0 ms instant OCR & Auto-Redact!
+    fn start_speculative_ocr(
         &mut self,
         platform: &Arc<dyn PlatformBackend>,
         vp_ctx: &egui::Context,
-        auto_copy: bool,
     ) {
         let Some(session) = &self.session else {
             return;
         };
-        if self.cached_full_ocr && !session.ocr_blocks.is_empty() {
-            self.show_ocr_panel = true;
-            if auto_copy && !self.ocr_text_joined.is_empty() {
-                let _ = platform.copy_text_to_clipboard(&self.ocr_text_joined);
-                self.toast = Some("OCR 文本已复制到剪贴板".into());
-            }
-            return;
-        }
-        if self.ocr_rx.is_some() {
+        let px_count = (session.base_image.width as u64) * (session.base_image.height as u64);
+        if self.cached_full_ocr || self.ocr_rx.is_some() || px_count == 0 || px_count > 6_000_000 {
             return;
         }
         let img = session.base_image.clone();
         let platform_c = platform.clone();
         let ctx_c = vp_ctx.clone();
+        let capture_gen = self.capture_gen;
+        let (tx, rx) = mpsc::channel();
+        self.ocr_rx = Some(rx);
+        self.speculative_ocr_in_flight = true;
+
+        thread::spawn(move || {
+            let t0 = Instant::now();
+            let blocks = platform_c.recognize_text(&img).unwrap_or_default();
+            let elapsed_ms = t0.elapsed().as_millis();
+            let _ = tx.send(AsyncOcrResult::FullOcr {
+                capture_gen,
+                blocks,
+                elapsed_ms,
+                speculative: true,
+                auto_copy: false,
+            });
+            ctx_c.request_repaint();
+        });
+    }
+
+    fn trigger_async_full_ocr(
+        &mut self,
+        platform: &Arc<dyn PlatformBackend>,
+        vp_ctx: &egui::Context,
+        viewport_rect: Rect,
+        auto_copy: bool,
+    ) {
+        if self.session.is_none() {
+            return;
+        }
+        // 0 ms instant cache hit (including speculative pre-scan that finished while moving mouse!)
+        if self.cached_full_ocr {
+            let (joined, count) = self.format_ocr_text_for_crop(viewport_rect);
+            self.ocr_text_joined = joined;
+            self.show_ocr_panel = true;
+            if auto_copy && !self.ocr_text_joined.is_empty() {
+                let _ = platform.copy_text_to_clipboard(&self.ocr_text_joined);
+                self.toast = Some(format!("OCR 已瞬时提取 {count} 行并复制到剪贴板"));
+            } else if self.ocr_text_joined.is_empty() {
+                self.toast = Some("选区内未识别到文字".into());
+            } else {
+                self.toast = Some(format!("OCR 已瞬时提取 {count} 行文字"));
+            }
+            return;
+        }
+        // If speculative OCR is already running on ANE, attach to it instead of launching a 2nd job!
+        if self.speculative_ocr_in_flight && self.ocr_rx.is_some() {
+            self.pending_full_ocr_ui = Some(auto_copy);
+            self.busy_status = Some("正在离线提取文字…".into());
+            self.toast = None;
+            return;
+        }
+        if self.ocr_rx.is_some() {
+            return;
+        }
+        let Some(session) = &self.session else {
+            return;
+        };
+        let img = session.base_image.clone();
+        let platform_c = platform.clone();
+        let ctx_c = vp_ctx.clone();
+        let capture_gen = self.capture_gen;
         let (tx, rx) = mpsc::channel();
         self.ocr_rx = Some(rx);
         self.busy_status = Some("正在离线提取文字…".into());
         self.toast = None;
 
         thread::spawn(move || {
+            let t0 = Instant::now();
             let blocks = platform_c.recognize_text(&img).unwrap_or_default();
-            let joined_text = blocks
-                .iter()
-                .map(|b| b.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
+            let elapsed_ms = t0.elapsed().as_millis();
             let _ = tx.send(AsyncOcrResult::FullOcr {
+                capture_gen,
                 blocks,
-                joined_text,
+                elapsed_ms,
+                speculative: false,
                 auto_copy,
             });
             ctx_c.request_repaint();
@@ -463,25 +562,27 @@ impl CaptureOverlayState {
         };
         let pad = self.redact_settings.safe_padding_px;
 
-        if !self.cached_fast_blocks.is_empty() {
-            let hits = detect_sensitive_blocks(&self.cached_fast_blocks, pad);
-            self.apply_sensitive_hits(hits, 0);
-            return;
-        }
         if self.cached_full_ocr && !session.ocr_blocks.is_empty() {
             let hits = detect_sensitive_blocks(&session.ocr_blocks, pad);
             self.apply_sensitive_hits(hits, 0);
             return;
         }
-        if self.ocr_rx.is_some() {
+        if !self.cached_fast_blocks.is_empty() {
+            let hits = detect_sensitive_blocks(&self.cached_fast_blocks, pad);
+            self.apply_sensitive_hits(hits, 0);
+            return;
+        }
+        if self.ocr_rx.is_some() && !self.speculative_ocr_in_flight {
             return;
         }
 
         let img = session.base_image.clone();
         let platform_c = platform.clone();
         let ctx_c = vp_ctx.clone();
+        let capture_gen = self.capture_gen;
         let (tx, rx) = mpsc::channel();
         self.ocr_rx = Some(rx);
+        self.speculative_ocr_in_flight = false;
         self.busy_status = Some("正在极速扫描敏感信息…".into());
         self.toast = None;
 
@@ -491,6 +592,7 @@ impl CaptureOverlayState {
             let hits = detect_sensitive_blocks(&blocks, pad);
             let elapsed_ms = t0.elapsed().as_millis();
             let _ = tx.send(AsyncOcrResult::AutoRedact {
+                capture_gen,
                 blocks,
                 hits,
                 elapsed_ms,
@@ -539,46 +641,72 @@ impl CaptureOverlayState {
         });
     }
 
-    fn poll_async_ocr(&mut self, platform: &Arc<dyn PlatformBackend>, vp_ctx: &egui::Context) {
+    fn poll_async_ocr(
+        &mut self,
+        platform: &Arc<dyn PlatformBackend>,
+        vp_ctx: &egui::Context,
+        viewport_rect: Rect,
+    ) {
         let Some(rx) = &self.ocr_rx else {
             return;
         };
         match rx.try_recv() {
             Ok(AsyncOcrResult::AutoRedact {
+                capture_gen,
                 blocks,
                 hits,
                 elapsed_ms,
             }) => {
                 self.ocr_rx = None;
+                self.speculative_ocr_in_flight = false;
                 self.busy_status = None;
-                self.cached_fast_blocks = blocks;
-                self.apply_sensitive_hits(hits, elapsed_ms);
+                if capture_gen == self.capture_gen {
+                    self.cached_fast_blocks = blocks;
+                    self.apply_sensitive_hits(hits, elapsed_ms);
+                }
             }
             Ok(AsyncOcrResult::FullOcr {
+                capture_gen,
                 blocks,
-                joined_text,
+                elapsed_ms,
+                speculative,
                 auto_copy,
             }) => {
                 self.ocr_rx = None;
+                self.speculative_ocr_in_flight = false;
                 self.busy_status = None;
+                if capture_gen != self.capture_gen {
+                    return;
+                }
                 self.cached_full_ocr = true;
                 if let Some(session) = &mut self.session {
                     session.ocr_blocks = blocks;
                 }
-                self.ocr_text_joined = joined_text;
-                self.show_ocr_panel = true;
-                if auto_copy && !self.ocr_text_joined.is_empty() {
-                    let _ = platform.copy_text_to_clipboard(&self.ocr_text_joined);
-                    self.toast = Some("OCR 文本已自动复制到剪贴板".into());
-                } else if self.ocr_text_joined.is_empty() {
-                    self.toast = Some("选区内未识别到文字".into());
+                let pending_ui = self.pending_full_ocr_ui.take();
+                let should_show = !speculative || pending_ui.is_some();
+                if should_show {
+                    let do_copy = auto_copy || pending_ui == Some(true);
+                    let (joined, count) = self.format_ocr_text_for_crop(viewport_rect);
+                    self.ocr_text_joined = joined;
+                    self.show_ocr_panel = true;
+                    if do_copy && !self.ocr_text_joined.is_empty() {
+                        let _ = platform.copy_text_to_clipboard(&self.ocr_text_joined);
+                        self.toast = Some(format!(
+                            "OCR 已提取 {count} 行并复制到剪贴板（{elapsed_ms} ms）"
+                        ));
+                    } else if self.ocr_text_joined.is_empty() {
+                        self.toast = Some(format!("选区内未识别到文字（{elapsed_ms} ms）"));
+                    } else {
+                        self.toast = Some(format!("OCR 已提取 {count} 行文字（{elapsed_ms} ms）"));
+                    }
                 }
             }
             Err(mpsc::TryRecvError::Empty) => {
-                vp_ctx.request_repaint_after(Duration::from_millis(60));
+                vp_ctx.request_repaint_after(Duration::from_millis(40));
             }
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.ocr_rx = None;
+                self.speculative_ocr_in_flight = false;
                 self.busy_status = None;
             }
         }
@@ -717,7 +845,7 @@ pub fn show_capture_overlay(
             .unwrap_or(Pos2::new(state.display.logical_x, state.display.logical_y));
 
         // 1. Poll non-blocking background OCR / Auto-Redact worker
-        state.poll_async_ocr(platform, &vp_ctx);
+        state.poll_async_ocr(platform, &vp_ctx, viewport_rect);
 
         if state.is_standalone_image && state.selection.is_none() {
             state.selection = state.active_image_rect(viewport_rect);
@@ -927,12 +1055,14 @@ pub fn show_capture_overlay(
                                 }
                                 CaptureIntent::QuickOcr => {
                                     if state.capture_selected_region(platform, sel, win_origin) {
-                                        state.trigger_async_full_ocr(platform, &vp_ctx, true);
+                                        state.trigger_async_full_ocr(platform, &vp_ctx, viewport_rect, true);
                                     }
                                     state.intent = CaptureIntent::Standard;
                                 }
                                 CaptureIntent::Standard => {
-                                    state.capture_selected_region(platform, sel, win_origin);
+                                    if state.capture_selected_region(platform, sel, win_origin) {
+                                        state.start_speculative_ocr(platform, &vp_ctx);
+                                    }
                                 }
                             }
                         }
@@ -1040,12 +1170,14 @@ pub fn show_capture_overlay(
                                 }
                                 CaptureIntent::QuickOcr => {
                                     if state.capture_selected_region(platform, sel, win_origin) {
-                                        state.trigger_async_full_ocr(platform, &vp_ctx, true);
+                                        state.trigger_async_full_ocr(platform, &vp_ctx, viewport_rect, true);
                                     }
                                     state.intent = CaptureIntent::Standard;
                                 }
                                 CaptureIntent::Standard => {
-                                    state.capture_selected_region(platform, sel, win_origin);
+                                    if state.capture_selected_region(platform, sel, win_origin) {
+                                        state.start_speculative_ocr(platform, &vp_ctx);
+                                    }
                                 }
                             }
                         }
@@ -1642,7 +1774,7 @@ pub fn show_capture_overlay(
                                     if state.show_ocr_panel {
                                         state.show_ocr_panel = false;
                                     } else {
-                                        state.trigger_async_full_ocr(platform, &vp_ctx, false);
+                                        state.trigger_async_full_ocr(platform, &vp_ctx, viewport_rect, false);
                                     }
                                 }
                                 if !state.is_standalone_image {

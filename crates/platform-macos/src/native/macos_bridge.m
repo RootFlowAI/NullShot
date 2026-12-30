@@ -386,6 +386,9 @@ static char *recognize_text_impl(const uint8_t *rgba, uint32_t width, uint32_t h
             }
         }];
 
+        if (@available(macOS 13.0, *)) {
+            req.revision = VNRecognizeTextRequestRevision3;
+        }
         if (fast_mode) {
             req.recognitionLevel = VNRequestTextRecognitionLevelFast;
             req.usesLanguageCorrection = NO;
@@ -393,7 +396,7 @@ static char *recognize_text_impl(const uint8_t *rgba, uint32_t width, uint32_t h
         } else {
             req.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
             req.usesLanguageCorrection = YES;
-            req.recognitionLanguages = @[@"zh-Hans", @"zh-Hant", @"en-US"];
+            req.recognitionLanguages = @[@"zh-Hans", @"en-US"];
         }
 
         VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:cgImg options:@{}];

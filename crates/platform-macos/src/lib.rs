@@ -107,6 +107,44 @@ mod ffi {
     }
 }
 
+/// Crisp 2x2 box-average downsampler for Retina screenshots (>1600px) before Apple Vision OCR.
+/// Preserves thin 1px CJK strokes much better than nearest-neighbor while cutting Vision pixels 4x.
+#[cfg(target_os = "macos")]
+fn downscale_2x_box(image: &RgbaImage) -> RgbaImage {
+    let nw = (image.width / 2).max(1);
+    let nh = (image.height / 2).max(1);
+    let mut down = vec![0u8; (nw as usize) * (nh as usize) * 4];
+    let src_w = image.width as usize;
+    let src_h = image.height as usize;
+    let src_stride = src_w * 4;
+    let dst_stride = (nw as usize) * 4;
+    let px = &image.pixels;
+
+    for y in 0..nh as usize {
+        let sy0 = (y * 2) * src_stride;
+        let sy1 = ((y * 2 + 1).min(src_h - 1)) * src_stride;
+        let dy = y * dst_stride;
+        for x in 0..nw as usize {
+            let sx0 = (x * 2) * 4;
+            let sx1 = ((x * 2 + 1).min(src_w - 1)) * 4;
+            let a = sy0 + sx0;
+            let b = sy0 + sx1;
+            let c = sy1 + sx0;
+            let d = sy1 + sx1;
+            let dst = dy + x * 4;
+            for ch in 0..4 {
+                let sum = px[a + ch] as u32
+                    + px[b + ch] as u32
+                    + px[c + ch] as u32
+                    + px[d + ch] as u32
+                    + 2;
+                down[dst + ch] = (sum >> 2) as u8;
+            }
+        }
+    }
+    RgbaImage::new(nw, nh, down)
+}
+
 struct GifSession {
     stop_flag: Arc<AtomicBool>,
     pause_flag: Arc<AtomicBool>,
@@ -228,31 +266,40 @@ impl PlatformBackend for MacOsPlatform {
     }
 
     fn recognize_text(&self, image: &RgbaImage) -> PlatformResult<Vec<OcrTextBlock>> {
+        // Smart 2x box-average downscale for large Retina captures (>1600px):
+        // cuts pixel count 4x for Vision ANE while preserving crisp 1px CJK strokes!
+        let (work_img, factor) = if image.width > 1600 || image.height > 1600 {
+            (downscale_2x_box(image), 2u32)
+        } else {
+            (image.clone(), 1u32)
+        };
+
         let json = Self::take_c_string(unsafe {
-            ffi::ns_recognize_text_json(image.pixels.as_ptr(), image.width, image.height)
+            ffi::ns_recognize_text_json(
+                work_img.pixels.as_ptr(),
+                work_img.width,
+                work_img.height,
+            )
         })
         .unwrap_or_else(|| "[]".into());
-        serde_json::from_str(&json).map_err(|e| PlatformError::OcrFailed(e.to_string()))
+
+        let mut blocks: Vec<OcrTextBlock> =
+            serde_json::from_str(&json).map_err(|e| PlatformError::OcrFailed(e.to_string()))?;
+        if factor > 1 {
+            for b in &mut blocks {
+                b.rect.x *= factor as i32;
+                b.rect.y *= factor as i32;
+                b.rect.width *= factor;
+                b.rect.height *= factor;
+            }
+        }
+        Ok(blocks)
     }
 
     fn recognize_text_fast(&self, image: &RgbaImage) -> PlatformResult<Vec<OcrTextBlock>> {
-        // Fast 2x downscale for large Retina captures (>1600px) -> 4x fewer pixels for Vision ANE
+        // Fast 2x box downscale for large Retina captures (>1600px) -> 4x fewer pixels for Vision ANE
         let (work_img, factor) = if image.width > 1600 || image.height > 1600 {
-            let nw = (image.width / 2).max(1);
-            let nh = (image.height / 2).max(1);
-            let mut down = vec![0u8; (nw as usize) * (nh as usize) * 4];
-            let src_stride = (image.width as usize) * 4;
-            let dst_stride = (nw as usize) * 4;
-            for y in 0..nh as usize {
-                let sy = (y * 2) * src_stride;
-                let dy = y * dst_stride;
-                for x in 0..nw as usize {
-                    let s = sy + (x * 2) * 4;
-                    let d = dy + x * 4;
-                    down[d..d + 4].copy_from_slice(&image.pixels[s..s + 4]);
-                }
-            }
-            (RgbaImage::new(nw, nh, down), 2u32)
+            (downscale_2x_box(image), 2u32)
         } else {
             (image.clone(), 1u32)
         };

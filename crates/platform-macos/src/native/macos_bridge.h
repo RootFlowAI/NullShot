@@ -57,6 +57,7 @@ char *ns_detect_barcodes_json(const uint8_t *rgba, uint32_t width, uint32_t heig
 
 bool ns_copy_png_to_clipboard(const uint8_t *png_bytes, size_t len);
 bool ns_copy_text_to_clipboard(const char *utf8_text);
+bool ns_copy_file_to_clipboard(const char *file_path);
 
 bool ns_inject_scroll(float logical_x, float logical_y, int32_t delta_lines);
 
@@ -138,5 +139,6 @@ void ns_show_recording_panels(
 );
 void ns_update_recording_panels(uint64_t elapsed_ms, uint64_t frames_written, bool is_paused);
 void ns_hide_recording_panels(void);
+void ns_show_recording_done_panel(const char *file_path, const char *format_label, uint64_t elapsed_ms);
 
 #endif

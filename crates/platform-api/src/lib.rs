@@ -368,4 +368,20 @@ pub trait PlatformBackend: Send + Sync {
 
     /// Dismisses native recording HUD + click-through red boundary frame.
     fn hide_native_recording_hud(&self) {}
+
+    /// Copies a file (MP4 / GIF / PNG) to the OS clipboard so Cmd+V pastes it into WeChat/Lark/Finder.
+    fn copy_file_to_clipboard(&self, _path: &std::path::Path) -> PlatformResult<()> {
+        Err(PlatformError::ClipboardFailed("not supported on this platform".into()))
+    }
+
+    /// Shows a floating native completion card for a finished recording with Copy / Save As / Reveal / Delete actions.
+    /// Returns `true` if handled natively.
+    fn show_recording_done_panel(
+        &self,
+        _path: &std::path::Path,
+        _format: RecordingFormat,
+        _elapsed_ms: u64,
+    ) -> bool {
+        false
+    }
 }

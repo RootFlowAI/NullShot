@@ -9,6 +9,7 @@
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <Vision/Vision.h>
 #import <Security/SecRandom.h>
 
@@ -2169,5 +2170,320 @@ void ns_update_recording_panels(uint64_t elapsed_ms, uint64_t frames_written, bo
                     NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium],
                     NSForegroundColorAttributeName: [NSColor whiteColor],
                 }];
+    });
+}
+
+bool ns_copy_file_to_clipboard(const char *file_path) {
+    @autoreleasepool {
+        if (!file_path) return false;
+        NSString *path = [NSString stringWithUTF8String:file_path];
+        if (!path || ![[NSFileManager defaultManager] fileExistsAtPath:path]) return false;
+        NSURL *fileURL = [NSURL fileURLWithPath:path];
+
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+
+        // Write standard NSURL file object (lets Cmd+V paste MP4/GIF directly into WeChat, Lark, Slack, Telegram, Finder!)
+        BOOL ok = [pb writeObjects:@[fileURL]];
+
+        // For GIF files, also attach raw GIF image data on the same item for apps that read image types directly
+        if ([[path.pathExtension lowercaseString] isEqualToString:@"gif"]) {
+            NSData *gifData = [NSData dataWithContentsOfFile:path];
+            if (gifData) {
+                [pb setData:gifData forType:@"com.compuserve.gif"];
+            }
+        }
+        return ok ? true : false;
+    }
+}
+
+// ── Native Floating Recording Completion Card (Copy / Save As / Reveal in Finder / Delete) ──
+
+@interface NullShotRecDoneController : NSObject
+@property (nonatomic, strong) NullShotNonActivatingPanel *panel;
+@property (nonatomic, copy) NSString *filePath;
+@property (nonatomic, copy) NSString *formatLabel;
+@property (nonatomic, strong) NullShotHudButton *btnCopy;
+@end
+
+static NullShotRecDoneController *gRecDoneCtrl = nil;
+
+@implementation NullShotRecDoneController
+
+- (void)dismissPanel {
+    if (self.panel) {
+        [self.panel orderOut:nil];
+        self.panel = nil;
+    }
+    if (gRecDoneCtrl == self) {
+        gRecDoneCtrl = nil;
+    }
+}
+
+- (void)onClose:(id)sender {
+    (void)sender;
+    [self dismissPanel];
+}
+
+- (void)onCopy:(id)sender {
+    (void)sender;
+    if (!self.filePath) return;
+    if (ns_copy_file_to_clipboard([self.filePath UTF8String])) {
+        self.btnCopy.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.10 green:0.72 blue:0.42 alpha:1.0].CGColor;
+        self.btnCopy.attributedTitle = [[NSAttributedString alloc]
+            initWithString:@"已复制 ✓"
+                attributes:@{
+                    NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightSemibold],
+                    NSForegroundColorAttributeName: [NSColor whiteColor],
+                }];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self dismissPanel];
+        });
+    }
+}
+
+- (void)onSaveAs:(id)sender {
+    (void)sender;
+    if (!self.filePath) return;
+    NSString *srcPath = [self.filePath copy];
+    NSString *ext = [srcPath pathExtension];
+    NSString *fileName = [srcPath lastPathComponent];
+
+    // Hide floating card while native Save dialog is presented
+    [self dismissPanel];
+    [NSApp activateIgnoringOtherApps:YES];
+
+    NSSavePanel *sp = [NSSavePanel savePanel];
+    sp.title = @"保存录屏文件";
+    sp.nameFieldStringValue = fileName;
+    if (ext.length > 0) {
+        UTType *ut = [UTType typeWithFilenameExtension:ext];
+        if (ut) {
+            sp.allowedContentTypes = @[ut];
+        }
+    }
+    [sp beginWithCompletionHandler:^(NSModalResponse result) {
+        if (result == NSModalResponseOK && sp.URL) {
+            NSFileManager *fm = [NSFileManager defaultManager];
+            NSURL *dstURL = sp.URL;
+            NSURL *srcURL = [NSURL fileURLWithPath:srcPath];
+            if (![dstURL.path isEqualToString:srcURL.path]) {
+                [fm removeItemAtURL:dstURL error:nil];
+                if (![fm moveItemAtURL:srcURL toURL:dstURL error:nil]) {
+                    [fm copyItemAtURL:srcURL toURL:dstURL error:nil];
+                }
+            }
+            [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[dstURL]];
+        }
+    }];
+}
+
+- (void)onReveal:(id)sender {
+    (void)sender;
+    if (!self.filePath) return;
+    NSURL *url = [NSURL fileURLWithPath:self.filePath];
+    [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[url]];
+    [self dismissPanel];
+}
+
+- (void)onDelete:(id)sender {
+    (void)sender;
+    if (self.filePath) {
+        [[NSFileManager defaultManager] removeItemAtPath:self.filePath error:nil];
+    }
+    [self dismissPanel];
+}
+
+@end
+
+static NSImage *generate_recording_thumbnail(NSString *path, NSString *fmt) {
+    if (!path) return nil;
+    if ([[fmt uppercaseString] isEqualToString:@"GIF"]) {
+        return [[NSImage alloc] initWithContentsOfFile:path];
+    }
+    NSURL *url = [NSURL fileURLWithPath:path];
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
+    AVAssetImageGenerator *gen = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
+    gen.appliesPreferredTrackTransform = YES;
+    gen.maximumSize = CGSizeMake(240, 200);
+    NSError *err = nil;
+    CGImageRef cgImg = [gen copyCGImageAtTime:CMTimeMake(0, 1) actualTime:NULL error:&err];
+    if (!cgImg) return nil;
+    NSImage *img = [[NSImage alloc] initWithCGImage:cgImg size:NSZeroSize];
+    CGImageRelease(cgImg);
+    return img;
+}
+
+void ns_show_recording_done_panel(const char *file_path, const char *format_label, uint64_t elapsed_ms) {
+    if (!file_path) return;
+    NSString *pathStr = [NSString stringWithUTF8String:file_path];
+    NSString *fmtStr = format_label ? [NSString stringWithUTF8String:format_label] : @"MP4";
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (gRecDoneCtrl) {
+            [gRecDoneCtrl dismissPanel];
+        }
+
+        NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:pathStr error:nil];
+        unsigned long long bytes = [attrs fileSize];
+        NSString *sizeStr = (bytes >= 1024 * 1024)
+            ? [NSString stringWithFormat:@"%.1f MB", (double)bytes / (1024.0 * 1024.0)]
+            : [NSString stringWithFormat:@"%.0f KB", MAX(1.0, (double)bytes / 1024.0)];
+        uint64_t secs = elapsed_ms / 1000;
+        NSString *durStr = [NSString stringWithFormat:@"%02llu:%02llu", secs / 60, secs % 60];
+
+        NSScreen *scr = [NSScreen mainScreen] ?: [NSScreen screens].firstObject;
+        NSRect vf = scr ? scr.visibleFrame : NSMakeRect(0, 0, 1440, 900);
+        CGFloat cardW = 376.0;
+        CGFloat cardH = 108.0;
+        CGFloat px = NSMaxX(vf) - cardW - 22.0;
+        CGFloat py = NSMinY(vf) + 22.0;
+
+        NullShotRecDoneController *ctrl = [[NullShotRecDoneController alloc] init];
+        ctrl.filePath = pathStr;
+        ctrl.formatLabel = fmtStr;
+
+        NullShotNonActivatingPanel *panel = [[NullShotNonActivatingPanel alloc]
+            initWithContentRect:NSMakeRect(px, py, cardW, cardH)
+                      styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
+                        backing:NSBackingStoreBuffered
+                          defer:NO];
+        panel.opaque = NO;
+        panel.backgroundColor = [NSColor clearColor];
+        panel.hasShadow = YES;
+        panel.floatingPanel = YES;
+        panel.becomesKeyOnlyIfNeeded = YES;
+        panel.hidesOnDeactivate = NO;
+        panel.canHide = NO;
+        panel.movableByWindowBackground = YES;
+        panel.level = (NSWindowLevel)CGShieldingWindowLevel();
+        panel.collectionBehavior =
+            NSWindowCollectionBehaviorCanJoinAllSpaces |
+            NSWindowCollectionBehaviorFullScreenAuxiliary |
+            NSWindowCollectionBehaviorStationary |
+            NSWindowCollectionBehaviorIgnoresCycle;
+
+        NSVisualEffectView *bg = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, cardW, cardH)];
+        bg.material = NSVisualEffectMaterialHUDWindow;
+        bg.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+        bg.state = NSVisualEffectStateActive;
+        bg.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
+        bg.wantsLayer = YES;
+        bg.layer.cornerRadius = 14.0;
+        bg.layer.masksToBounds = YES;
+        bg.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.10 green:0.11 blue:0.14 alpha:0.90].CGColor;
+        bg.layer.borderWidth = 1.0;
+        bg.layer.borderColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.14].CGColor;
+
+        // Left thumbnail preview
+        NSImageView *thumbView = [[NSImageView alloc] initWithFrame:NSMakeRect(12, 14, 96, 80)];
+        thumbView.wantsLayer = YES;
+        thumbView.layer.cornerRadius = 8.0;
+        thumbView.layer.masksToBounds = YES;
+        thumbView.layer.backgroundColor = [NSColor colorWithCalibratedWhite:0.06 alpha:1.0].CGColor;
+        thumbView.layer.borderWidth = 0.8;
+        thumbView.layer.borderColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.12].CGColor;
+        thumbView.imageScaling = NSImageScaleProportionallyUpOrDown;
+        NSImage *thumb = generate_recording_thumbnail(pathStr, fmtStr);
+        if (thumb) {
+            thumbView.image = thumb;
+        }
+        [bg addSubview:thumbView];
+
+        // Title & metadata
+        NSTextField *titleLbl = [NSTextField labelWithString:[NSString stringWithFormat:@"%@ 录制完成", fmtStr]];
+        titleLbl.frame = NSMakeRect(120, 72, 210, 20);
+        titleLbl.font = [NSFont systemFontOfSize:13.5 weight:NSFontWeightSemibold];
+        titleLbl.textColor = [NSColor whiteColor];
+        [bg addSubview:titleLbl];
+
+        NSTextField *subLbl = [NSTextField labelWithString:[NSString stringWithFormat:@"%@ · %@ · 已存至下载目录", durStr, sizeStr]];
+        subLbl.frame = NSMakeRect(120, 52, 238, 16);
+        subLbl.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightRegular];
+        subLbl.textColor = [NSColor colorWithCalibratedWhite:0.74 alpha:1.0];
+        [bg addSubview:subLbl];
+
+        // Close button (top-right)
+        NullShotHudButton *closeBtn = [[NullShotHudButton alloc] initWithFrame:NSMakeRect(cardW - 30, cardH - 28, 20, 20)];
+        closeBtn.bordered = NO;
+        closeBtn.wantsLayer = YES;
+        closeBtn.layer.cornerRadius = 10.0;
+        closeBtn.layer.backgroundColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.10].CGColor;
+        closeBtn.attributedTitle = [[NSAttributedString alloc]
+            initWithString:@"×"
+                attributes:@{
+                    NSFontAttributeName: [NSFont systemFontOfSize:13.0 weight:NSFontWeightMedium],
+                    NSForegroundColorAttributeName: [NSColor colorWithCalibratedWhite:0.85 alpha:1.0],
+                }];
+        closeBtn.target = ctrl;
+        closeBtn.action = @selector(onClose:);
+        [bg addSubview:closeBtn];
+
+        // Bottom action buttons: [复制] [另存为] [访达] [删]
+        NullShotHudButton *copyBtn = [[NullShotHudButton alloc] initWithFrame:NSMakeRect(120, 14, 72, 28)];
+        copyBtn.bordered = NO;
+        copyBtn.wantsLayer = YES;
+        copyBtn.layer.cornerRadius = 7.0;
+        copyBtn.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.06 green:0.44 blue:0.96 alpha:1.0].CGColor;
+        copyBtn.attributedTitle = [[NSAttributedString alloc]
+            initWithString:@"复制"
+                attributes:@{
+                    NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightSemibold],
+                    NSForegroundColorAttributeName: [NSColor whiteColor],
+                }];
+        copyBtn.target = ctrl;
+        copyBtn.action = @selector(onCopy:);
+        [bg addSubview:copyBtn];
+        ctrl.btnCopy = copyBtn;
+
+        NullShotHudButton *saveBtn = [[NullShotHudButton alloc] initWithFrame:NSMakeRect(198, 14, 62, 28)];
+        saveBtn.bordered = NO;
+        saveBtn.wantsLayer = YES;
+        saveBtn.layer.cornerRadius = 7.0;
+        saveBtn.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.22 green:0.23 blue:0.27 alpha:1.0].CGColor;
+        saveBtn.attributedTitle = [[NSAttributedString alloc]
+            initWithString:@"另存为"
+                attributes:@{
+                    NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium],
+                    NSForegroundColorAttributeName: [NSColor whiteColor],
+                }];
+        saveBtn.target = ctrl;
+        saveBtn.action = @selector(onSaveAs:);
+        [bg addSubview:saveBtn];
+
+        NullShotHudButton *finderBtn = [[NullShotHudButton alloc] initWithFrame:NSMakeRect(266, 14, 52, 28)];
+        finderBtn.bordered = NO;
+        finderBtn.wantsLayer = YES;
+        finderBtn.layer.cornerRadius = 7.0;
+        finderBtn.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.22 green:0.23 blue:0.27 alpha:1.0].CGColor;
+        finderBtn.attributedTitle = [[NSAttributedString alloc]
+            initWithString:@"访达"
+                attributes:@{
+                    NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium],
+                    NSForegroundColorAttributeName: [NSColor whiteColor],
+                }];
+        finderBtn.target = ctrl;
+        finderBtn.action = @selector(onReveal:);
+        [bg addSubview:finderBtn];
+
+        NullShotHudButton *delBtn = [[NullShotHudButton alloc] initWithFrame:NSMakeRect(324, 14, 38, 28)];
+        delBtn.bordered = NO;
+        delBtn.wantsLayer = YES;
+        delBtn.layer.cornerRadius = 7.0;
+        delBtn.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.42 green:0.16 blue:0.16 alpha:0.90].CGColor;
+        delBtn.attributedTitle = [[NSAttributedString alloc]
+            initWithString:@"删"
+                attributes:@{
+                    NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium],
+                    NSForegroundColorAttributeName: [NSColor colorWithCalibratedRed:1.0 green:0.65 blue:0.65 alpha:1.0],
+                }];
+        delBtn.target = ctrl;
+        delBtn.action = @selector(onDelete:);
+        [bg addSubview:delBtn];
+
+        panel.contentView = bg;
+        ctrl.panel = panel;
+        gRecDoneCtrl = ctrl;
+        [panel orderFrontRegardless];
     });
 }

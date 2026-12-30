@@ -95,6 +95,7 @@ mod ffi {
 
         pub fn ns_copy_png_to_clipboard(png_bytes: *const u8, len: usize) -> bool;
         pub fn ns_copy_text_to_clipboard(utf8_text: *const c_char) -> bool;
+        pub fn ns_copy_file_to_clipboard(file_path: *const c_char) -> bool;
 
         pub fn ns_inject_scroll(logical_x: f32, logical_y: f32, delta_lines: i32) -> bool;
 
@@ -162,6 +163,11 @@ mod ffi {
         );
         pub fn ns_update_recording_panels(elapsed_ms: u64, frames_written: u64, is_paused: bool);
         pub fn ns_hide_recording_panels();
+        pub fn ns_show_recording_done_panel(
+            file_path: *const c_char,
+            format_label: *const c_char,
+            elapsed_ms: u64,
+        );
     }
 }
 
@@ -729,6 +735,37 @@ impl PlatformBackend for MacOsPlatform {
 
     fn hide_native_recording_hud(&self) {
         unsafe { ffi::ns_hide_recording_panels() };
+    }
+
+    fn copy_file_to_clipboard(&self, path: &std::path::Path) -> PlatformResult<()> {
+        let cstr = CString::new(path.to_string_lossy().as_ref())
+            .map_err(|e| PlatformError::ClipboardFailed(e.to_string()))?;
+        let ok = unsafe { ffi::ns_copy_file_to_clipboard(cstr.as_ptr()) };
+        if ok {
+            Ok(())
+        } else {
+            Err(PlatformError::ClipboardFailed(
+                "failed to copy file to NSPasteboard".into(),
+            ))
+        }
+    }
+
+    fn show_recording_done_panel(
+        &self,
+        path: &std::path::Path,
+        format: RecordingFormat,
+        elapsed_ms: u64,
+    ) -> bool {
+        let Ok(c_path) = CString::new(path.to_string_lossy().as_ref()) else {
+            return false;
+        };
+        let c_fmt = CString::new(match format {
+            RecordingFormat::Mp4 => "MP4",
+            RecordingFormat::Gif => "GIF",
+        })
+        .unwrap();
+        unsafe { ffi::ns_show_recording_done_panel(c_path.as_ptr(), c_fmt.as_ptr(), elapsed_ms) };
+        true
     }
 }
 

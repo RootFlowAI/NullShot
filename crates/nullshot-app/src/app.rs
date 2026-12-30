@@ -277,6 +277,7 @@ impl NullShotApp {
 
     fn stop_active_recording(&mut self, ctx: &egui::Context) {
         if let Some(hud) = self.recording_hud.take() {
+            let st_before = self.platform.recording_status();
             if hud.native_mode {
                 self.platform.hide_native_recording_hud();
             } else {
@@ -285,7 +286,13 @@ impl NullShotApp {
             }
             match self.platform.stop_recording() {
                 Ok(path) => {
-                    reveal_file_in_file_manager(&path);
+                    if !self.platform.show_recording_done_panel(
+                        &path,
+                        hud.format,
+                        st_before.elapsed_ms,
+                    ) {
+                        reveal_file_in_file_manager(&path);
+                    }
                     self.push_history(format!("录屏已保存: {}", path.display()));
                 }
                 Err(e) => {

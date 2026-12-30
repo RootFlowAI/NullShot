@@ -5,6 +5,7 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreMedia/CoreMedia.h>
+#import <CoreServices/CoreServices.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
@@ -914,5 +915,50 @@ void ns_enhance_overlay_windows(void) {
 void ns_activate_app(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         [NSApp activateIgnoringOtherApps:YES];
+    });
+}
+
+void ns_show_main_window(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [NSApp activateIgnoringOtherApps:YES];
+        for (NSWindow *win in [NSApp windows]) {
+            if ((win.styleMask & NSWindowStyleMaskTitled) != 0) {
+                [win deminiaturize:nil];
+                [win makeKeyAndOrderFront:nil];
+            }
+        }
+    });
+}
+
+static void (*gReopenCallback)(void) = NULL;
+
+@interface NullShotReopenHandler : NSObject
+- (void)handleReopenEvent:(NSAppleEventDescriptor *)event withReplyEvent:(NSAppleEventDescriptor *)replyEvent;
+@end
+
+@implementation NullShotReopenHandler
+- (void)handleReopenEvent:(NSAppleEventDescriptor *)event withReplyEvent:(NSAppleEventDescriptor *)replyEvent {
+    (void)event;
+    (void)replyEvent;
+    ns_show_main_window();
+    if (gReopenCallback) {
+        gReopenCallback();
+    }
+}
+@end
+
+static NullShotReopenHandler *gReopenHandler = nil;
+
+void ns_register_reopen_callback(void (*cb)(void)) {
+    gReopenCallback = cb;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!gReopenHandler) {
+            gReopenHandler = [[NullShotReopenHandler alloc] init];
+            [[NSAppleEventManager sharedAppleEventManager]
+                setEventHandler:gReopenHandler
+                    andSelector:@selector(handleReopenEvent:withReplyEvent:)
+                  forEventClass:kCoreEventClass
+                     andEventID:kAEReopenApplication];
+        }
     });
 }

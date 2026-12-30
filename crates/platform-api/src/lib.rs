@@ -306,4 +306,11 @@ pub trait PlatformBackend: Send + Sync {
 
     /// Brings the application to the foreground when triggered via global hotkey or menu bar tray.
     fn activate_app(&self) {}
+
+    /// Restores and brings the main non-borderless window to front (handles hidden/minimized states).
+    fn show_main_window(&self) {}
+
+    /// Registers a callback invoked when the OS asks to reopen the app (e.g. clicking macOS Dock icon
+    /// or re-launching the app bundle while its main window is hidden in the menu bar).
+    fn register_reopen_handler(&self, _handler: Box<dyn Fn() + Send + Sync>) {}
 }

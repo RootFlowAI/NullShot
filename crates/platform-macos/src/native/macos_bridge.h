@@ -75,5 +75,7 @@ NsRecordingStatus ns_mp4_recording_status(void);
 
 void ns_enhance_overlay_windows(void);
 void ns_activate_app(void);
+void ns_show_main_window(void);
+void ns_register_reopen_callback(void (*cb)(void));
 
 #endif

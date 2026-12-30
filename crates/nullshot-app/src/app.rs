@@ -37,6 +37,7 @@ pub struct NullShotApp {
     appearance: Appearance,
     active_tab: NavTab,
     hub_visible: bool,
+    quitting: bool,
     overlay: Option<CaptureOverlayState>,
     pins: Vec<PinWindow>,
     next_pin_id: u64,
@@ -64,6 +65,14 @@ impl NullShotApp {
         apply_global_style(&cc.egui_ctx, appearance);
         let tray_hotkeys = TrayAndHotkeys::init(cc.egui_ctx.clone());
 
+        // Handle macOS Dock icon click / `open NullShot.app` reopen while hidden in menu bar!
+        let reopen_tx = tray_hotkeys.tx.clone();
+        let reopen_ctx = cc.egui_ctx.clone();
+        platform.register_reopen_handler(Box::new(move || {
+            let _ = reopen_tx.send(AppCommand::ShowHub);
+            reopen_ctx.request_repaint();
+        }));
+
         // Silent background pre-warm of Apple Vision Neural Engine (eliminates 10s cold-start on 1st scan!)
         let warm_platform = platform.clone();
         std::thread::spawn(move || {
@@ -79,6 +88,7 @@ impl NullShotApp {
             appearance,
             active_tab: NavTab::Redaction,
             hub_visible: true,
+            quitting: false,
             overlay: None,
             pins: Vec::new(),
             next_pin_id: 1,
@@ -217,10 +227,11 @@ impl NullShotApp {
                     self.hub_visible = true;
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
-                    self.platform.activate_app();
+                    self.platform.show_main_window();
                     ctx.request_repaint();
                 }
                 AppCommand::Quit => {
+                    self.quitting = true;
                     if let Some(s) = self.scroll_session.take() {
                         s.cancel();
                     }
@@ -499,7 +510,7 @@ impl eframe::App for NullShotApp {
         self.sync_system_appearance(&ctx);
         self.render_active_overlays(&ctx);
 
-        if ctx.input(|i| i.viewport().close_requested()) {
+        if !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.hub_visible = false;
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));

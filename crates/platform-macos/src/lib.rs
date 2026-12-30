@@ -102,6 +102,8 @@ mod ffi {
 
         pub fn ns_enhance_overlay_windows();
         pub fn ns_activate_app();
+        pub fn ns_show_main_window();
+        pub fn ns_register_reopen_callback(cb: extern "C" fn());
     }
 }
 
@@ -510,6 +512,28 @@ impl PlatformBackend for MacOsPlatform {
 
     fn activate_app(&self) {
         unsafe { ffi::ns_activate_app() };
+    }
+
+    fn show_main_window(&self) {
+        unsafe { ffi::ns_show_main_window() };
+    }
+
+    fn register_reopen_handler(&self, handler: Box<dyn Fn() + Send + Sync>) {
+        static REOPEN_HANDLER: std::sync::OnceLock<Mutex<Option<Box<dyn Fn() + Send + Sync>>>> =
+            std::sync::OnceLock::new();
+        let slot = REOPEN_HANDLER.get_or_init(|| Mutex::new(None));
+        *slot.lock().unwrap() = Some(handler);
+
+        extern "C" fn trampoline() {
+            if let Some(slot) = REOPEN_HANDLER.get() {
+                if let Ok(guard) = slot.lock() {
+                    if let Some(cb) = guard.as_ref() {
+                        cb();
+                    }
+                }
+            }
+        }
+        unsafe { ffi::ns_register_reopen_callback(trampoline) };
     }
 }
 

@@ -23,6 +23,7 @@ pub enum AppCommand {
 pub struct TrayAndHotkeys {
     _tray: Option<TrayIcon>,
     _hotkey_manager: Option<GlobalHotKeyManager>,
+    pub tx: mpsc::Sender<AppCommand>,
     pub rx: mpsc::Receiver<AppCommand>,
 }
 
@@ -142,7 +143,7 @@ impl TrayAndHotkeys {
         let _ = menu.append(&m_hub);
         let _ = menu.append(&m_quit);
 
-        let tx_menu = tx;
+        let tx_menu = tx.clone();
         let ctx_menu = egui_ctx;
         MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |ev: MenuEvent| {
             let cmd = if ev.id == id_m_capture {
@@ -180,6 +181,7 @@ impl TrayAndHotkeys {
         Self {
             _tray: tray,
             _hotkey_manager: hotkey_manager,
+            tx,
             rx,
         }
     }

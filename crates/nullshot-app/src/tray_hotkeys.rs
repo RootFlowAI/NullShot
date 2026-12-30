@@ -2,7 +2,9 @@ use global_hotkey::{
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
     hotkey::{Code, HotKey, Modifiers},
 };
-use std::sync::mpsc;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, mpsc};
 use tracing::warn;
 use tray_icon::{
     Icon, TrayIcon, TrayIconBuilder,
@@ -22,9 +24,416 @@ pub enum AppCommand {
     Quit,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeySlot {
+    Capture,
+    Scroll,
+    Record,
+    Ocr,
+}
+
+impl HotkeySlot {
+    pub const ALL: [HotkeySlot; 4] = [
+        HotkeySlot::Capture,
+        HotkeySlot::Scroll,
+        HotkeySlot::Record,
+        HotkeySlot::Ocr,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            HotkeySlot::Capture => "区域 / 窗口截图",
+            HotkeySlot::Scroll => "滚动长截图",
+            HotkeySlot::Record => "开始 / 停止录屏",
+            HotkeySlot::Ocr => "极速离线 OCR",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            HotkeySlot::Capture => "唤起实时透明选区并支持标注、打码与贴图",
+            HotkeySlot::Scroll => "自动或手动滚动拼接长网页 / 长聊天记录",
+            HotkeySlot::Record => "未录制时启动区域录屏，录制中再按立即停止并保存",
+            HotkeySlot::Ocr => "框选即刻提取文字并复制到剪贴板",
+        }
+    }
+
+    pub fn command(self) -> AppCommand {
+        match self {
+            HotkeySlot::Capture => AppCommand::StartCapture,
+            HotkeySlot::Scroll => AppCommand::StartScrollCapture,
+            HotkeySlot::Record => AppCommand::StartRecordMp4,
+            HotkeySlot::Ocr => AppCommand::StartQuickOcr,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotkeySpec {
+    pub cmd: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub key: String,
+}
+
+impl HotkeySpec {
+    pub fn default_for_key(key: &str) -> Self {
+        Self {
+            cmd: cfg!(target_os = "macos"),
+            ctrl: !cfg!(target_os = "macos"),
+            alt: false,
+            shift: true,
+            key: key.to_string(),
+        }
+    }
+
+    pub fn is_function_key(key: &str) -> bool {
+        matches!(
+            key,
+            "F1" | "F2" | "F3" | "F4" | "F5" | "F6" | "F7" | "F8" | "F9" | "F10" | "F11" | "F12"
+        )
+    }
+
+    pub fn has_primary_modifier(&self) -> bool {
+        self.cmd || self.ctrl || self.alt
+    }
+
+    pub fn display_label(&self) -> String {
+        let key_disp = match self.key.as_str() {
+            "Space" => "Space",
+            "Minus" => "-",
+            "Equal" => "=",
+            "BracketLeft" => "[",
+            "BracketRight" => "]",
+            "Backslash" => "\\",
+            "Semicolon" => ";",
+            "Quote" => "'",
+            "Comma" => ",",
+            "Period" => ".",
+            "Slash" => "/",
+            "Backquote" => "`",
+            other => other,
+        };
+        if cfg!(target_os = "macos") {
+            let mut s = String::new();
+            if self.ctrl {
+                s.push('⌃');
+            }
+            if self.alt {
+                s.push('⌥');
+            }
+            if self.cmd {
+                s.push('⌘');
+            }
+            if self.shift {
+                s.push('⇧');
+            }
+            s.push_str(key_disp);
+            s
+        } else {
+            let mut parts: Vec<&str> = Vec::new();
+            if self.ctrl {
+                parts.push("Ctrl");
+            }
+            if self.alt {
+                parts.push("Alt");
+            }
+            if self.shift {
+                parts.push("Shift");
+            }
+            if self.cmd {
+                parts.push("Win");
+            }
+            parts.push(key_disp);
+            parts.join("+")
+        }
+    }
+
+    pub fn to_global_hotkey(&self) -> Option<HotKey> {
+        let code = name_to_code(&self.key)?;
+        let mut mods = Modifiers::empty();
+        if self.cmd {
+            mods |= Modifiers::META;
+        }
+        if self.ctrl {
+            mods |= Modifiers::CONTROL;
+        }
+        if self.alt {
+            mods |= Modifiers::ALT;
+        }
+        if self.shift {
+            mods |= Modifiers::SHIFT;
+        }
+        let mods_opt = if mods.is_empty() { None } else { Some(mods) };
+        Some(HotKey::new(mods_opt, code))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotkeyConfig {
+    pub capture: Option<HotkeySpec>,
+    pub scroll: Option<HotkeySpec>,
+    pub record: Option<HotkeySpec>,
+    pub ocr: Option<HotkeySpec>,
+}
+
+impl Default for HotkeyConfig {
+    fn default() -> Self {
+        Self {
+            capture: Some(HotkeySpec::default_for_key("A")),
+            scroll: Some(HotkeySpec::default_for_key("S")),
+            record: Some(HotkeySpec::default_for_key("R")),
+            ocr: Some(HotkeySpec::default_for_key("O")),
+        }
+    }
+}
+
+impl HotkeyConfig {
+    pub fn get(&self, slot: HotkeySlot) -> Option<&HotkeySpec> {
+        match slot {
+            HotkeySlot::Capture => self.capture.as_ref(),
+            HotkeySlot::Scroll => self.scroll.as_ref(),
+            HotkeySlot::Record => self.record.as_ref(),
+            HotkeySlot::Ocr => self.ocr.as_ref(),
+        }
+    }
+
+    pub fn set(&mut self, slot: HotkeySlot, spec: Option<HotkeySpec>) -> Option<HotkeySlot> {
+        // Clear any other slot that already uses the exact same key combo so bindings stay unique.
+        let mut displaced = None;
+        if let Some(ref new_spec) = spec {
+            for other in HotkeySlot::ALL {
+                if other != slot && self.get(other) == Some(new_spec) {
+                    self.set_raw(other, None);
+                    displaced = Some(other);
+                }
+            }
+        }
+        self.set_raw(slot, spec);
+        displaced
+    }
+
+    fn set_raw(&mut self, slot: HotkeySlot, spec: Option<HotkeySpec>) {
+        match slot {
+            HotkeySlot::Capture => self.capture = spec,
+            HotkeySlot::Scroll => self.scroll = spec,
+            HotkeySlot::Record => self.record = spec,
+            HotkeySlot::Ocr => self.ocr = spec,
+        }
+    }
+
+    pub fn label(&self, slot: HotkeySlot) -> String {
+        self.get(slot)
+            .map(HotkeySpec::display_label)
+            .unwrap_or_else(|| "未设置".into())
+    }
+
+    pub fn label_or_empty(&self, slot: HotkeySlot) -> String {
+        self.get(slot)
+            .map(HotkeySpec::display_label)
+            .unwrap_or_default()
+    }
+}
+
+pub enum HotkeyCaptureEvent {
+    None,
+    Cancel,
+    Clear,
+    NeedsModifier,
+    Captured(HotkeySpec),
+}
+
+/// Polls egui keyboard events while the user is recording a custom global shortcut.
+pub fn poll_hotkey_capture(ctx: &egui::Context) -> HotkeyCaptureEvent {
+    ctx.input(|i| {
+        for ev in &i.events {
+            if let egui::Event::Key {
+                key,
+                pressed: true,
+                repeat: false,
+                modifiers,
+                ..
+            } = ev
+            {
+                if *key == egui::Key::Escape {
+                    return HotkeyCaptureEvent::Cancel;
+                }
+                let has_any_mod =
+                    modifiers.mac_cmd || modifiers.ctrl || modifiers.alt || modifiers.shift;
+                if matches!(key, egui::Key::Backspace | egui::Key::Delete) && !has_any_mod {
+                    return HotkeyCaptureEvent::Clear;
+                }
+                if let Some(key_name) = egui_key_to_name(*key) {
+                    let spec = HotkeySpec {
+                        cmd: modifiers.mac_cmd,
+                        ctrl: modifiers.ctrl,
+                        alt: modifiers.alt,
+                        shift: modifiers.shift,
+                        key: key_name.to_string(),
+                    };
+                    if spec.has_primary_modifier() || HotkeySpec::is_function_key(key_name) {
+                        return HotkeyCaptureEvent::Captured(spec);
+                    } else {
+                        return HotkeyCaptureEvent::NeedsModifier;
+                    }
+                }
+            }
+        }
+        HotkeyCaptureEvent::None
+    })
+}
+
+fn egui_key_to_name(key: egui::Key) -> Option<&'static str> {
+    use egui::Key;
+    Some(match key {
+        Key::A => "A",
+        Key::B => "B",
+        Key::C => "C",
+        Key::D => "D",
+        Key::E => "E",
+        Key::F => "F",
+        Key::G => "G",
+        Key::H => "H",
+        Key::I => "I",
+        Key::J => "J",
+        Key::K => "K",
+        Key::L => "L",
+        Key::M => "M",
+        Key::N => "N",
+        Key::O => "O",
+        Key::P => "P",
+        Key::Q => "Q",
+        Key::R => "R",
+        Key::S => "S",
+        Key::T => "T",
+        Key::U => "U",
+        Key::V => "V",
+        Key::W => "W",
+        Key::X => "X",
+        Key::Y => "Y",
+        Key::Z => "Z",
+        Key::Num0 => "0",
+        Key::Num1 => "1",
+        Key::Num2 => "2",
+        Key::Num3 => "3",
+        Key::Num4 => "4",
+        Key::Num5 => "5",
+        Key::Num6 => "6",
+        Key::Num7 => "7",
+        Key::Num8 => "8",
+        Key::Num9 => "9",
+        Key::F1 => "F1",
+        Key::F2 => "F2",
+        Key::F3 => "F3",
+        Key::F4 => "F4",
+        Key::F5 => "F5",
+        Key::F6 => "F6",
+        Key::F7 => "F7",
+        Key::F8 => "F8",
+        Key::F9 => "F9",
+        Key::F10 => "F10",
+        Key::F11 => "F11",
+        Key::F12 => "F12",
+        Key::Space => "Space",
+        Key::Minus => "Minus",
+        Key::Equals => "Equal",
+        Key::OpenBracket => "BracketLeft",
+        Key::CloseBracket => "BracketRight",
+        Key::Backslash => "Backslash",
+        Key::Semicolon => "Semicolon",
+        Key::Quote => "Quote",
+        Key::Comma => "Comma",
+        Key::Period => "Period",
+        Key::Slash => "Slash",
+        Key::Backtick => "Backquote",
+        _ => return None,
+    })
+}
+
+fn name_to_code(name: &str) -> Option<Code> {
+    Some(match name {
+        "A" => Code::KeyA,
+        "B" => Code::KeyB,
+        "C" => Code::KeyC,
+        "D" => Code::KeyD,
+        "E" => Code::KeyE,
+        "F" => Code::KeyF,
+        "G" => Code::KeyG,
+        "H" => Code::KeyH,
+        "I" => Code::KeyI,
+        "J" => Code::KeyJ,
+        "K" => Code::KeyK,
+        "L" => Code::KeyL,
+        "M" => Code::KeyM,
+        "N" => Code::KeyN,
+        "O" => Code::KeyO,
+        "P" => Code::KeyP,
+        "Q" => Code::KeyQ,
+        "R" => Code::KeyR,
+        "S" => Code::KeyS,
+        "T" => Code::KeyT,
+        "U" => Code::KeyU,
+        "V" => Code::KeyV,
+        "W" => Code::KeyW,
+        "X" => Code::KeyX,
+        "Y" => Code::KeyY,
+        "Z" => Code::KeyZ,
+        "0" => Code::Digit0,
+        "1" => Code::Digit1,
+        "2" => Code::Digit2,
+        "3" => Code::Digit3,
+        "4" => Code::Digit4,
+        "5" => Code::Digit5,
+        "6" => Code::Digit6,
+        "7" => Code::Digit7,
+        "8" => Code::Digit8,
+        "9" => Code::Digit9,
+        "F1" => Code::F1,
+        "F2" => Code::F2,
+        "F3" => Code::F3,
+        "F4" => Code::F4,
+        "F5" => Code::F5,
+        "F6" => Code::F6,
+        "F7" => Code::F7,
+        "F8" => Code::F8,
+        "F9" => Code::F9,
+        "F10" => Code::F10,
+        "F11" => Code::F11,
+        "F12" => Code::F12,
+        "Space" => Code::Space,
+        "Minus" => Code::Minus,
+        "Equal" => Code::Equal,
+        "BracketLeft" => Code::BracketLeft,
+        "BracketRight" => Code::BracketRight,
+        "Backslash" => Code::Backslash,
+        "Semicolon" => Code::Semicolon,
+        "Quote" => Code::Quote,
+        "Comma" => Code::Comma,
+        "Period" => Code::Period,
+        "Slash" => Code::Slash,
+        "Backquote" => Code::Backquote,
+        _ => return None,
+    })
+}
+
+fn format_menu_label(base: &str, spec: Option<&HotkeySpec>) -> String {
+    match spec {
+        Some(s) => format!("{base} ({})", s.display_label()),
+        None => base.to_string(),
+    }
+}
+
 pub struct TrayAndHotkeys {
     _tray: Option<TrayIcon>,
-    _hotkey_manager: Option<GlobalHotKeyManager>,
+    hotkey_manager: Option<GlobalHotKeyManager>,
+    registered: Vec<HotKey>,
+    id_map: Arc<Mutex<HashMap<u32, AppCommand>>>,
+    m_capture: MenuItem,
+    m_scroll: MenuItem,
+    m_rec_mp4: MenuItem,
+    m_ocr: MenuItem,
     pub tx: mpsc::Sender<AppCommand>,
     pub rx: mpsc::Receiver<AppCommand>,
 }
@@ -46,8 +455,10 @@ fn build_tray_icon_rgba() -> Option<Icon> {
             let diag_dist = ((fx - cx) + (fy - cy)).abs() / std::f32::consts::SQRT_2;
             let on_slash = diag_dist <= 1.45 && d <= 12.2;
             // Subtle viewfinder corner ticks
-            let near_edge = (x >= 2 && x <= 7 || x >= 24 && x <= 29) && (y == 2 || y == 3 || y == 28 || y == 29)
-                || (y >= 2 && y <= 7 || y >= 24 && y <= 29) && (x == 2 || x == 3 || x == 28 || x == 29);
+            let near_edge = (x >= 2 && x <= 7 || x >= 24 && x <= 29)
+                && (y == 2 || y == 3 || y == 28 || y == 29)
+                || (y >= 2 && y <= 7 || y >= 24 && y <= 29)
+                    && (x == 2 || x == 3 || x == 28 || x == 29);
 
             if on_ring || on_slash || near_edge {
                 let idx = (y * size + x) * 4;
@@ -62,49 +473,24 @@ fn build_tray_icon_rgba() -> Option<Icon> {
 }
 
 impl TrayAndHotkeys {
-    pub fn init(egui_ctx: egui::Context) -> Self {
+    pub fn init(egui_ctx: egui::Context, hotkeys: &HotkeyConfig) -> Self {
         let (tx, rx) = mpsc::channel::<AppCommand>();
+        let id_map: Arc<Mutex<HashMap<u32, AppCommand>>> = Arc::new(Mutex::new(HashMap::new()));
 
-        // 1. Global hotkeys
-        let hk_mod = if cfg!(target_os = "macos") {
-            Modifiers::META | Modifiers::SHIFT
-        } else {
-            Modifiers::CONTROL | Modifiers::SHIFT
-        };
-        let hk_capture = HotKey::new(Some(hk_mod), Code::KeyA);
-        let hk_scroll = HotKey::new(Some(hk_mod), Code::KeyS);
-        let hk_record = HotKey::new(Some(hk_mod), Code::KeyR);
-        let hk_ocr = HotKey::new(Some(hk_mod), Code::KeyO);
-
-        let id_capture = hk_capture.id();
-        let id_scroll = hk_scroll.id();
-        let id_record = hk_record.id();
-        let id_ocr = hk_ocr.id();
-
+        // 1. Global hotkey manager with dynamic ID map
         let hotkey_manager = match GlobalHotKeyManager::new() {
             Ok(mgr) => {
-                for hk in [hk_capture, hk_scroll, hk_record, hk_ocr] {
-                    if let Err(e) = mgr.register(hk) {
-                        warn!("Could not register global hotkey {:?}: {}", hk, e);
-                    }
-                }
                 let tx_hk = tx.clone();
                 let ctx_hk = egui_ctx.clone();
+                let map_hk = id_map.clone();
                 GlobalHotKeyEvent::set_event_handler(Some(move |ev: GlobalHotKeyEvent| {
                     if ev.state != HotKeyState::Pressed {
                         return;
                     }
-                    let cmd = if ev.id == id_capture {
-                        Some(AppCommand::StartCapture)
-                    } else if ev.id == id_scroll {
-                        Some(AppCommand::StartScrollCapture)
-                    } else if ev.id == id_record {
-                        Some(AppCommand::StartRecordMp4)
-                    } else if ev.id == id_ocr {
-                        Some(AppCommand::StartQuickOcr)
-                    } else {
-                        None
-                    };
+                    let cmd = map_hk
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&ev.id).copied());
                     if let Some(c) = cmd {
                         let _ = tx_hk.send(c);
                         ctx_hk.request_repaint();
@@ -120,12 +506,28 @@ impl TrayAndHotkeys {
 
         // 2. System menu bar tray icon
         let menu = Menu::new();
-        let m_capture = MenuItem::new("区域 / 窗口截图 (⌘⇧A)", true, None);
-        let m_scroll = MenuItem::new("滚动长截图 (⌘⇧S)", true, None);
-        let m_rec_mp4 = MenuItem::new("开始 / 停止录屏 MP4 (⌘⇧R)", true, None);
+        let m_capture = MenuItem::new(
+            format_menu_label("区域 / 窗口截图", hotkeys.capture.as_ref()),
+            true,
+            None,
+        );
+        let m_scroll = MenuItem::new(
+            format_menu_label("滚动长截图", hotkeys.scroll.as_ref()),
+            true,
+            None,
+        );
+        let m_rec_mp4 = MenuItem::new(
+            format_menu_label("开始 / 停止录屏 MP4", hotkeys.record.as_ref()),
+            true,
+            None,
+        );
         let m_rec_gif = MenuItem::new("区域录屏 GIF", true, None);
         let m_stop_rec = MenuItem::new("⏹ 停止当前录屏并保存", true, None);
-        let m_ocr = MenuItem::new("极速 OCR 文本提取 (⌘⇧O)", true, None);
+        let m_ocr = MenuItem::new(
+            format_menu_label("极速 OCR 文本提取", hotkeys.ocr.as_ref()),
+            true,
+            None,
+        );
         let m_hub = MenuItem::new("打开 NullShot 控制台", true, None);
         let m_quit = MenuItem::new("退出 NullShot", true, None);
 
@@ -150,7 +552,7 @@ impl TrayAndHotkeys {
 
         let tx_menu = tx.clone();
         let ctx_menu = egui_ctx;
-        MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |ev: MenuEvent| {
+        MenuEvent::set_event_handler(Some(Arc::new(move |ev: MenuEvent| {
             let cmd = if ev.id == id_m_capture {
                 Some(AppCommand::StartCapture)
             } else if ev.id == id_m_scroll {
@@ -185,11 +587,80 @@ impl TrayAndHotkeys {
                 .ok()
         });
 
-        Self {
+        let mut this = Self {
             _tray: tray,
-            _hotkey_manager: hotkey_manager,
+            hotkey_manager,
+            registered: Vec::new(),
+            id_map,
+            m_capture,
+            m_scroll,
+            m_rec_mp4,
+            m_ocr,
             tx,
             rx,
+        };
+        let _ = this.apply_hotkeys(hotkeys);
+        this
+    }
+
+    /// Temporarily unregisters all global hotkeys while the user is recording a new shortcut.
+    pub fn suspend_hotkeys(&mut self) {
+        if let Some(ref mgr) = self.hotkey_manager {
+            for hk in self.registered.drain(..) {
+                let _ = mgr.unregister(hk);
+            }
         }
+        if let Ok(mut map) = self.id_map.lock() {
+            map.clear();
+        }
+    }
+
+    /// Live-rebinds all global hotkeys and refreshes the menu bar labels with zero restart.
+    pub fn apply_hotkeys(&mut self, cfg: &HotkeyConfig) -> Vec<String> {
+        self.suspend_hotkeys();
+        let mut errors = Vec::new();
+
+        self.m_capture
+            .set_text(format_menu_label("区域 / 窗口截图", cfg.capture.as_ref()));
+        self.m_scroll
+            .set_text(format_menu_label("滚动长截图", cfg.scroll.as_ref()));
+        self.m_rec_mp4
+            .set_text(format_menu_label("开始 / 停止录屏 MP4", cfg.record.as_ref()));
+        self.m_ocr
+            .set_text(format_menu_label("极速 OCR 文本提取", cfg.ocr.as_ref()));
+
+        let Some(ref mgr) = self.hotkey_manager else {
+            return errors;
+        };
+
+        let mut new_map = HashMap::new();
+        for slot in HotkeySlot::ALL {
+            let Some(spec) = cfg.get(slot) else {
+                continue;
+            };
+            let Some(hk) = spec.to_global_hotkey() else {
+                errors.push(format!("{}: 不支持的按键 {}", slot.title(), spec.key));
+                continue;
+            };
+            match mgr.register(hk) {
+                Ok(()) => {
+                    new_map.insert(hk.id(), slot.command());
+                    self.registered.push(hk);
+                }
+                Err(e) => {
+                    warn!("Could not register global hotkey {:?}: {}", spec, e);
+                    errors.push(format!(
+                        "{} ({}) 注册失败，可能与系统或其他应用冲突",
+                        slot.title(),
+                        spec.display_label()
+                    ));
+                }
+            }
+        }
+
+        if let Ok(mut map) = self.id_map.lock() {
+            *map = new_map;
+        }
+        errors
     }
 }

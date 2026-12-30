@@ -1,5 +1,6 @@
 use crate::overlay::RedactionUiSettings;
 use crate::theme::AppearancePreference;
+use crate::tray_hotkeys::HotkeyConfig;
 use core_redact::RedactionMode;
 use core_watermark::WatermarkSettings;
 use platform_api::RecordingFormat;
@@ -41,6 +42,8 @@ pub struct AppConfig {
     pub record_show_cursor: bool,
     pub record_show_clicks: bool,
     pub watermark: WatermarkSettings,
+    pub close_to_tray: bool,
+    pub hotkeys: HotkeyConfig,
 }
 
 impl Default for AppConfig {
@@ -65,6 +68,8 @@ impl Default for AppConfig {
             record_show_cursor: true,
             record_show_clicks: false,
             watermark: WatermarkSettings::default(),
+            close_to_tray: true,
+            hotkeys: HotkeyConfig::default(),
         }
     }
 }

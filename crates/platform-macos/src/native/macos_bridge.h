@@ -125,6 +125,7 @@ NsRecordingStatus ns_gif_recording_status(void);
 void ns_enhance_overlay_windows(void);
 void ns_activate_app(void);
 void ns_show_main_window(void);
+void ns_set_dock_icon_visible(bool visible);
 void ns_register_reopen_callback(void (*cb)(void));
 
 typedef void (*NsRecordHudActionCb)(uint8_t action); // 1 = toggle pause, 2 = stop

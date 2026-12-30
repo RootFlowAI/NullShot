@@ -14,7 +14,9 @@ use crate::theme::{
     Appearance, AppearancePreference, Palette, apply_global_style, inset_divider, inset_group,
     mac_slider, mac_toggle, resolve_appearance, segmented_control, setting_row,
 };
-use crate::tray_hotkeys::{AppCommand, TrayAndHotkeys};
+use crate::tray_hotkeys::{
+    AppCommand, HotkeyCaptureEvent, HotkeyConfig, HotkeySlot, TrayAndHotkeys, poll_hotkey_capture,
+};
 use core_redact::{RedactionMode, RedactionOptions, RedactionRegion, render_redaction_patch};
 use core_watermark::{
     BlindWatermarkResult, FooterTheme, ImageWatermarkLayout, MAX_BLIND_PAYLOAD_BYTES,
@@ -56,6 +58,9 @@ pub struct NullShotApp {
     active_tab: NavTab,
     hub_visible: bool,
     quitting: bool,
+    close_to_tray: bool,
+    hotkeys: HotkeyConfig,
+    recording_hotkey: Option<HotkeySlot>,
     overlay: Option<CaptureOverlayState>,
     pins: Vec<PinWindow>,
     next_pin_id: u64,
@@ -90,7 +95,7 @@ impl NullShotApp {
         let appearance_pref = cfg.appearance_enum();
         let appearance = resolve_appearance(appearance_pref, &cc.egui_ctx);
         apply_global_style(&cc.egui_ctx, appearance);
-        let tray_hotkeys = TrayAndHotkeys::init(cc.egui_ctx.clone());
+        let tray_hotkeys = TrayAndHotkeys::init(cc.egui_ctx.clone(), &cfg.hotkeys);
 
         // Handle macOS Dock icon click / `open NullShot.app` reopen while hidden in menu bar!
         let reopen_tx = tray_hotkeys.tx.clone();
@@ -120,6 +125,7 @@ impl NullShotApp {
             let _ = warm_platform.recognize_text_fast(&warm_img);
         });
 
+        let default_redact = cfg.to_redact_settings();
         Self {
             platform,
             tray_hotkeys,
@@ -128,6 +134,9 @@ impl NullShotApp {
             active_tab: NavTab::Redaction,
             hub_visible: true,
             quitting: false,
+            close_to_tray: cfg.close_to_tray,
+            hotkeys: cfg.hotkeys,
+            recording_hotkey: None,
             overlay: None,
             pins: Vec::new(),
             next_pin_id: 1,
@@ -135,7 +144,7 @@ impl NullShotApp {
             cleanup_frames: 0,
             scroll_session: None,
             recording_hud: None,
-            default_redact: cfg.to_redact_settings(),
+            default_redact,
             watermark: cfg.watermark,
             record_fps: cfg.record_fps,
             record_setup: RecordSetupSettings {
@@ -184,9 +193,118 @@ impl NullShotApp {
             record_show_cursor: self.record_setup.show_cursor,
             record_show_clicks: self.record_setup.show_mouse_clicks,
             watermark: self.watermark.clone(),
+            close_to_tray: self.close_to_tray,
+            hotkeys: self.hotkeys.clone(),
         };
         cfg.set_appearance_enum(self.appearance_pref);
         cfg.save();
+    }
+
+    fn hide_hub_to_tray(&mut self, ctx: &egui::Context) {
+        self.cancel_hotkey_recording();
+        self.hub_visible = false;
+        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        self.platform.set_dock_icon_visible(false);
+    }
+
+    fn show_hub_window(&mut self, ctx: &egui::Context) {
+        self.hub_visible = true;
+        self.platform.set_dock_icon_visible(true);
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+        self.platform.show_main_window();
+        ctx.request_repaint();
+    }
+
+    fn quit_app(&mut self, ctx: &egui::Context) {
+        if self.quitting {
+            return;
+        }
+        self.quitting = true;
+        self.cancel_hotkey_recording();
+        if let Some(s) = self.scroll_session.take() {
+            s.cancel();
+        }
+        if self.recording_hud.take().is_some() {
+            self.platform.hide_native_recording_hud();
+            let _ = self.platform.stop_recording();
+        }
+        self.persist_config();
+        if !self.hub_visible {
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        }
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+        // Watchdog fallback: if macOS holds the hidden winit event loop, ensure process exits cleanly.
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(350));
+            std::process::exit(0);
+        });
+    }
+
+    fn begin_hotkey_recording(&mut self, slot: HotkeySlot) {
+        self.recording_hotkey = Some(slot);
+        self.tray_hotkeys.suspend_hotkeys();
+        self.last_message = format!(
+            "请按下「{}」的新快捷键（Esc 取消 · Backspace 清除）",
+            slot.title()
+        );
+    }
+
+    fn cancel_hotkey_recording(&mut self) {
+        if self.recording_hotkey.take().is_some() {
+            let _ = self.tray_hotkeys.apply_hotkeys(&self.hotkeys);
+        }
+    }
+
+    fn handle_hotkey_recording(&mut self, ctx: &egui::Context) {
+        let Some(slot) = self.recording_hotkey else {
+            return;
+        };
+        if !self.hub_visible || self.active_tab != NavTab::General {
+            self.cancel_hotkey_recording();
+            return;
+        }
+        match poll_hotkey_capture(ctx) {
+            HotkeyCaptureEvent::None => {}
+            HotkeyCaptureEvent::Cancel => {
+                self.cancel_hotkey_recording();
+                self.last_message = "已取消修改快捷键".into();
+            }
+            HotkeyCaptureEvent::Clear => {
+                self.recording_hotkey = None;
+                self.hotkeys.set(slot, None);
+                let errs = self.tray_hotkeys.apply_hotkeys(&self.hotkeys);
+                self.persist_config();
+                self.last_message = if errs.is_empty() {
+                    format!("已清除「{}」的全局快捷键", slot.title())
+                } else {
+                    errs.join("；")
+                };
+            }
+            HotkeyCaptureEvent::NeedsModifier => {
+                self.last_message =
+                    "全局快捷键需搭配 ⌘ / ⌃ / ⌥ 修饰键，或直接使用 F1–F12 功能键".into();
+            }
+            HotkeyCaptureEvent::Captured(spec) => {
+                self.recording_hotkey = None;
+                let label = spec.display_label();
+                let displaced = self.hotkeys.set(slot, Some(spec));
+                let errs = self.tray_hotkeys.apply_hotkeys(&self.hotkeys);
+                self.persist_config();
+                if !errs.is_empty() {
+                    self.last_message = errs.join("；");
+                } else if let Some(prev) = displaced {
+                    self.last_message = format!(
+                        "已将「{}」快捷键设为 {}（原「{}」已清空）",
+                        slot.title(),
+                        label,
+                        prev.title()
+                    );
+                } else {
+                    self.last_message = format!("已将「{}」快捷键设为 {}", slot.title(), label);
+                }
+            }
+        }
     }
 
     fn push_history(&mut self, msg: String) {
@@ -348,22 +466,10 @@ impl NullShotApp {
                     self.stop_active_recording(ctx);
                 }
                 AppCommand::ShowHub => {
-                    self.hub_visible = true;
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(ViewportCommand::Focus);
-                    self.platform.show_main_window();
-                    ctx.request_repaint();
+                    self.show_hub_window(ctx);
                 }
                 AppCommand::Quit => {
-                    self.quitting = true;
-                    if let Some(s) = self.scroll_session.take() {
-                        s.cancel();
-                    }
-                    if self.recording_hud.take().is_some() {
-                        self.platform.hide_native_recording_hud();
-                        let _ = self.platform.stop_recording();
-                    }
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    self.quit_app(ctx);
                 }
             }
         }
@@ -766,14 +872,43 @@ impl eframe::App for NullShotApp {
         self.render_active_overlays(&ctx);
 
         if !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.hub_visible = false;
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            if self.close_to_tray {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.hide_hub_to_tray(&ctx);
+            } else {
+                self.quit_app(&ctx);
+            }
             return;
         }
 
         if !self.hub_visible {
             return;
+        }
+
+        // Handle live custom hotkey recording before normal window shortcuts
+        self.handle_hotkey_recording(&ctx);
+
+        // Native macOS/Windows Hub shortcuts (disabled while recording a custom hotkey)
+        if self.recording_hotkey.is_none() {
+            let (quit_pressed, hide_pressed) = ctx.input(|i| {
+                let cmd = i.modifiers.command;
+                (
+                    cmd && i.key_pressed(egui::Key::Q),
+                    cmd && i.key_pressed(egui::Key::W),
+                )
+            });
+            if quit_pressed {
+                self.quit_app(&ctx);
+                return;
+            }
+            if hide_pressed {
+                if self.close_to_tray {
+                    self.hide_hub_to_tray(&ctx);
+                } else {
+                    self.quit_app(&ctx);
+                }
+                return;
+            }
         }
 
         let p = Palette::for_appearance(self.appearance);
@@ -802,7 +937,8 @@ impl eframe::App for NullShotApp {
                 ui.add_space(32.0);
 
                 // Single unified capture trigger (滚动截图 / 录屏 / 提取文本 are integrated right inside the screenshot toolbar!)
-                if sidebar_primary_capture_button(ui, "开始截图", "⌘⇧A", &p) {
+                let capture_hk = self.hotkeys.label_or_empty(HotkeySlot::Capture);
+                if sidebar_primary_capture_button(ui, "开始截图", &capture_hk, &p) {
                     self.launch_capture(&ctx, CaptureIntent::Standard);
                 }
 
@@ -847,20 +983,48 @@ impl eframe::App for NullShotApp {
                         }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let (hide_r, hide_resp) = ui.allocate_exact_size(Vec2::new(92.0, 24.0), Sense::click());
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let (quit_r, quit_resp) =
+                                ui.allocate_exact_size(Vec2::new(42.0, 24.0), Sense::click());
+                            if quit_resp.hovered() {
+                                ui.painter().rect_filled(
+                                    quit_r,
+                                    6.0,
+                                    Color32::from_rgba_unmultiplied(235, 64, 52, 26),
+                                );
+                            }
+                            ui.painter().text(
+                                quit_r.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "退出",
+                                FontId::proportional(11.5),
+                                if quit_resp.hovered() {
+                                    Color32::from_rgb(235, 64, 52)
+                                } else {
+                                    p.text_secondary
+                                },
+                            );
+                            if quit_resp.on_hover_text("完全退出 NullShot (⌘Q)").clicked() {
+                                self.quit_app(&ctx);
+                            }
+
+                            let (hide_r, hide_resp) =
+                                ui.allocate_exact_size(Vec2::new(42.0, 24.0), Sense::click());
                             if hide_resp.hovered() {
                                 ui.painter().rect_filled(hide_r, 6.0, p.row_hover);
                             }
                             ui.painter().text(
                                 hide_r.center(),
                                 egui::Align2::CENTER_CENTER,
-                                "收起到菜单栏",
+                                "收起",
                                 FontId::proportional(11.5),
                                 p.text_secondary,
                             );
-                            if hide_resp.clicked() {
-                                self.hub_visible = false;
-                                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                            if hide_resp
+                                .on_hover_text("收起到顶部菜单栏，并隐藏程序坞与 ⌘+Tab 图标")
+                                .clicked()
+                            {
+                                self.hide_hub_to_tray(&ctx);
                             }
                         });
                     });
@@ -896,11 +1060,15 @@ impl eframe::App for NullShotApp {
                         .inner_margin(egui::Margin::symmetric(12, 8))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
+                                let rec_hk = self.hotkeys.label(HotkeySlot::Record);
                                 ui.label(
-                                    egui::RichText::new("● 正在录屏中（按 ⌘⇧R 或点右侧按钮随时停止并保存）")
-                                        .size(12.0)
-                                        .strong()
-                                        .color(Color32::from_rgb(235, 64, 52)),
+                                    egui::RichText::new(format!(
+                                        "● 正在录屏中（按 {} 或点右侧按钮随时停止并保存）",
+                                        rec_hk
+                                    ))
+                                    .size(12.0)
+                                    .strong()
+                                    .color(Color32::from_rgb(235, 64, 52)),
                                 );
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if ui.button("停止录屏").clicked() {
@@ -1911,83 +2079,236 @@ impl NullShotApp {
                 .size(11.5)
                 .color(p.text_secondary),
         );
-        ui.add_space(14.0);
+        ui.add_space(12.0);
 
         let has_perm = self.platform.check_screen_permission();
         let short_dir = display_short_path(&self.save_dir);
         let default_dl = default_downloads_dir();
         let is_custom_dir = self.save_dir != default_dl;
 
-        inset_group(ui, p, |ui| {
-            setting_row(ui, "默认保存位置", Some(&short_dir), p, |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if ui.button("选择文件夹…").clicked() {
-                    if let Some(folder) = rfd::FileDialog::new()
-                        .set_title("选择 NullShot 默认保存文件夹")
-                        .set_directory(&self.save_dir)
-                        .pick_folder()
-                    {
-                        self.save_dir = folder;
-                        self.persist_config();
-                        self.last_message = format!(
-                            "默认保存位置已更新为 {}",
-                            display_short_path(&self.save_dir)
-                        );
-                    }
-                }
-                if ui.button("打开").clicked() {
-                    open_folder_in_file_manager(&self.save_dir);
-                }
-                if is_custom_dir && ui.button("默认").on_hover_text("恢复为 ~/Downloads").clicked() {
-                    self.save_dir = default_dl.clone();
-                    self.persist_config();
-                    self.last_message = "已恢复默认保存位置为 ~/Downloads".into();
-                }
-            });
-            inset_divider(ui, p);
-            setting_row(ui, "屏幕录制权限", Some("截图、滚动拼接与硬件录屏必需"), p, |ui| {
-                if has_perm {
-                    ui.label(egui::RichText::new("已授权").size(12.0).color(p.green));
-                } else if ui.button("去授权").clicked() {
-                    self.platform.request_screen_permission();
-                }
-            });
-            inset_divider(ui, p);
-            setting_row(ui, "外观主题", Some("默认自动跟随 macOS 深浅色切换"), p, |ui| {
-                let mut pref = self.appearance_pref;
-                if segmented_control(
-                    ui,
-                    &mut pref,
-                    &[
-                        ("跟随系统", AppearancePreference::System),
-                        ("浅色", AppearancePreference::Light),
-                        ("深色", AppearancePreference::Dark),
-                    ],
-                    p,
-                    false,
-                ) {
-                    self.appearance_pref = pref;
-                    self.sync_system_appearance(ui.ctx());
-                    self.persist_config();
-                }
-            });
-        });
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .max_height((ui.available_height() - 24.0).max(160.0))
+            .show(ui, |ui| {
+                // 1. Global Customizable Shortcuts
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("全局快捷键")
+                            .size(11.5)
+                            .strong()
+                            .color(p.text_secondary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let is_default = self.hotkeys == HotkeyConfig::default();
+                        if !is_default && ui.small_button("恢复默认").clicked() {
+                            self.recording_hotkey = None;
+                            self.hotkeys = HotkeyConfig::default();
+                            let errs = self.tray_hotkeys.apply_hotkeys(&self.hotkeys);
+                            self.persist_config();
+                            self.last_message = if errs.is_empty() {
+                                "已恢复默认全局快捷键".into()
+                            } else {
+                                errs.join("；")
+                            };
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                inset_group(ui, p, |ui| {
+                    for (idx, slot) in HotkeySlot::ALL.iter().copied().enumerate() {
+                        if idx > 0 {
+                            inset_divider(ui, p);
+                        }
+                        let is_recording = self.recording_hotkey == Some(slot);
+                        let bound = self.hotkeys.get(slot).is_some();
+                        let label = if is_recording {
+                            "请按下快捷键…".to_string()
+                        } else {
+                            self.hotkeys.label(slot)
+                        };
+                        setting_row(ui, slot.title(), Some(slot.subtitle()), p, |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if bound && !is_recording {
+                                let (clr_r, clr_resp) =
+                                    ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::click());
+                                if clr_resp.hovered() {
+                                    ui.painter().rect_filled(clr_r, 5.0, p.row_hover);
+                                }
+                                ui.painter().text(
+                                    clr_r.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "×",
+                                    FontId::proportional(13.0),
+                                    if clr_resp.hovered() {
+                                        p.text_primary
+                                    } else {
+                                        p.text_muted
+                                    },
+                                );
+                                if clr_resp.on_hover_text("清除此快捷键").clicked() {
+                                    self.hotkeys.set(slot, None);
+                                    let errs = self.tray_hotkeys.apply_hotkeys(&self.hotkeys);
+                                    self.persist_config();
+                                    self.last_message = if errs.is_empty() {
+                                        format!("已清除「{}」的全局快捷键", slot.title())
+                                    } else {
+                                        errs.join("；")
+                                    };
+                                }
+                            }
 
-        if !self.recent_outputs.is_empty() {
-            ui.add_space(14.0);
-            ui.label(egui::RichText::new("最近操作").size(11.5).color(p.text_muted));
-            ui.add_space(4.0);
-            inset_group(ui, p, |ui| {
-                for (i, item) in self.recent_outputs.iter().enumerate() {
-                    if i > 0 {
-                        inset_divider(ui, p);
+                            let pill_w = if is_recording { 104.0 } else { 88.0 };
+                            let (r, resp) =
+                                ui.allocate_exact_size(Vec2::new(pill_w, 25.0), Sense::click());
+                            let bg = if is_recording {
+                                p.accent
+                            } else if resp.hovered() {
+                                p.row_hover
+                            } else {
+                                p.track_bg
+                            };
+                            let border_col = if is_recording { p.accent } else { p.border };
+                            ui.painter().rect_filled(r, CornerRadius::same(6), bg);
+                            ui.painter().rect_stroke(
+                                r,
+                                CornerRadius::same(6),
+                                Stroke::new(0.9, border_col),
+                                egui::StrokeKind::Inside,
+                            );
+                            let txt_col = if is_recording {
+                                Color32::WHITE
+                            } else if bound {
+                                p.text_primary
+                            } else {
+                                p.text_muted
+                            };
+                            ui.painter().text(
+                                r.center(),
+                                egui::Align2::CENTER_CENTER,
+                                &label,
+                                if is_recording || !bound {
+                                    FontId::proportional(11.5)
+                                } else {
+                                    FontId::monospace(12.0)
+                                },
+                                txt_col,
+                            );
+                            let tip = if is_recording {
+                                "按下组合键即可生效 · Esc 取消 · Backspace 清除"
+                            } else {
+                                "点击自定义快捷键（支持 ⌘/⌃/⌥ 组合键或 F1–F12）"
+                            };
+                            if resp.on_hover_text(tip).clicked() {
+                                if is_recording {
+                                    self.cancel_hotkey_recording();
+                                    self.last_message = "已取消修改快捷键".into();
+                                } else {
+                                    self.begin_hotkey_recording(slot);
+                                }
+                            }
+                        });
                     }
-                    ui.add_space(6.0);
-                    ui.label(egui::RichText::new(item).size(11.5).color(p.text_secondary));
-                    ui.add_space(6.0);
+                });
+
+                ui.add_space(12.0);
+
+                // 2. Window Lifecycle, Save Folder, Permissions & Appearance
+                inset_group(ui, p, |ui| {
+                    setting_row(
+                        ui,
+                        "关闭主窗口 (×) 时",
+                        Some("收起到菜单栏时自动从程序坞和 ⌘+Tab 隐藏，不再占位"),
+                        p,
+                        |ui| {
+                            if segmented_control(
+                                ui,
+                                &mut self.close_to_tray,
+                                &[("收起到菜单栏", true), ("直接退出", false)],
+                                p,
+                                false,
+                            ) {
+                                self.persist_config();
+                            }
+                        },
+                    );
+                    inset_divider(ui, p);
+                    setting_row(ui, "默认保存位置", Some(&short_dir), p, |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if ui.button("选择文件夹…").clicked() {
+                            if let Some(folder) = rfd::FileDialog::new()
+                                .set_title("选择 NullShot 默认保存文件夹")
+                                .set_directory(&self.save_dir)
+                                .pick_folder()
+                            {
+                                self.save_dir = folder;
+                                self.persist_config();
+                                self.last_message = format!(
+                                    "默认保存位置已更新为 {}",
+                                    display_short_path(&self.save_dir)
+                                );
+                            }
+                        }
+                        if ui.button("打开").clicked() {
+                            open_folder_in_file_manager(&self.save_dir);
+                        }
+                        if is_custom_dir
+                            && ui
+                                .button("默认")
+                                .on_hover_text("恢复为 ~/Downloads")
+                                .clicked()
+                        {
+                            self.save_dir = default_dl.clone();
+                            self.persist_config();
+                            self.last_message = "已恢复默认保存位置为 ~/Downloads".into();
+                        }
+                    });
+                    inset_divider(ui, p);
+                    setting_row(ui, "屏幕录制权限", Some("截图、滚动拼接与硬件录屏必需"), p, |ui| {
+                        if has_perm {
+                            ui.label(egui::RichText::new("已授权").size(12.0).color(p.green));
+                        } else if ui.button("去授权").clicked() {
+                            self.platform.request_screen_permission();
+                        }
+                    });
+                    inset_divider(ui, p);
+                    setting_row(ui, "外观主题", Some("默认自动跟随 macOS 深浅色切换"), p, |ui| {
+                        let mut pref = self.appearance_pref;
+                        if segmented_control(
+                            ui,
+                            &mut pref,
+                            &[
+                                ("跟随系统", AppearancePreference::System),
+                                ("浅色", AppearancePreference::Light),
+                                ("深色", AppearancePreference::Dark),
+                            ],
+                            p,
+                            false,
+                        ) {
+                            self.appearance_pref = pref;
+                            self.sync_system_appearance(ui.ctx());
+                            self.persist_config();
+                        }
+                    });
+                });
+
+                if !self.recent_outputs.is_empty() {
+                    ui.add_space(12.0);
+                    ui.label(egui::RichText::new("最近操作").size(11.5).color(p.text_muted));
+                    ui.add_space(4.0);
+                    inset_group(ui, p, |ui| {
+                        for (i, item) in self.recent_outputs.iter().enumerate() {
+                            if i > 0 {
+                                inset_divider(ui, p);
+                            }
+                            ui.add_space(6.0);
+                            ui.label(egui::RichText::new(item).size(11.5).color(p.text_secondary));
+                            ui.add_space(6.0);
+                        }
+                    });
                 }
+
+                ui.add_space(8.0);
             });
-        }
     }
 }
 

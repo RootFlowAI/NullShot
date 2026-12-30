@@ -1901,7 +1901,7 @@ NsRecordingStatus ns_gif_recording_status(void) {
 
 void ns_enhance_overlay_windows(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        BOOL hasCaptureOverlay = NO;
+        NSWindow *captureWin = nil;
         NSWindow *hudWin = nil;
         NSWindow *frameWin = nil;
         for (NSWindow *win in [NSApp windows]) {
@@ -1916,7 +1916,7 @@ void ns_enhance_overlay_windows(void) {
                     NSWindowCollectionBehaviorFullScreenAuxiliary |
                     NSWindowCollectionBehaviorStationary;
                 if ([win.title isEqualToString:@"NullShot Capture"]) {
-                    hasCaptureOverlay = YES;
+                    captureWin = win;
                     win.ignoresMouseEvents = NO;
                     // Place above macOS menu bar & Dock so (0, 0) matches display (0, 0) with 0px offset!
                     win.level = NSScreenSaverWindowLevel;
@@ -1949,8 +1949,9 @@ void ns_enhance_overlay_windows(void) {
         if (hudWin && hudWin.isVisible) {
             [hudWin orderFrontRegardless];
         }
-        if (hasCaptureOverlay) {
+        if (captureWin) {
             [NSApp activateIgnoringOtherApps:YES];
+            [captureWin makeKeyAndOrderFront:nil];
         }
     });
 }
@@ -1961,16 +1962,41 @@ void ns_activate_app(void) {
     });
 }
 
-void ns_show_main_window(void) {
+static void ns_bring_main_windows_front(void) {
+    [NSApp unhide:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+    for (NSWindow *win in [NSApp windows]) {
+        if ((win.styleMask & NSWindowStyleMaskTitled) != 0) {
+            [win deminiaturize:nil];
+            [win makeKeyAndOrderFront:nil];
+        }
+    }
+}
+
+void ns_set_dock_icon_visible(bool visible) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        [NSApp activateIgnoringOtherApps:YES];
-        for (NSWindow *win in [NSApp windows]) {
-            if ((win.styleMask & NSWindowStyleMaskTitled) != 0) {
-                [win deminiaturize:nil];
-                [win makeKeyAndOrderFront:nil];
+        NSApplicationActivationPolicy target = visible
+            ? NSApplicationActivationPolicyRegular
+            : NSApplicationActivationPolicyAccessory;
+        BOOL policyChanged = ([NSApp activationPolicy] != target);
+        if (policyChanged) {
+            [NSApp setActivationPolicy:target];
+        }
+        if (visible) {
+            if (policyChanged) {
+                // Promoting Accessory -> Regular needs one runloop tick before activation takes reliably.
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    ns_bring_main_windows_front();
+                });
+            } else {
+                ns_bring_main_windows_front();
             }
         }
     });
+}
+
+void ns_show_main_window(void) {
+    ns_set_dock_icon_visible(true);
 }
 
 static void (*gReopenCallback)(void) = NULL;

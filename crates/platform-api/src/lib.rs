@@ -344,6 +344,11 @@ pub trait PlatformBackend: Send + Sync {
     /// Restores and brings the main non-borderless window to front (handles hidden/minimized states).
     fn show_main_window(&self) {}
 
+    /// Controls whether the application appears in the OS Dock / App Switcher (e.g. macOS
+    /// `NSApplicationActivationPolicyRegular` vs `NSApplicationActivationPolicyAccessory`).
+    /// Setting `false` when hidden to the menu bar removes the zombie Dock / Cmd+Tab entry cleanly.
+    fn set_dock_icon_visible(&self, _visible: bool) {}
+
     /// Registers a callback invoked when the OS asks to reopen the app (e.g. clicking macOS Dock icon
     /// or re-launching the app bundle while its main window is hidden in the menu bar).
     fn register_reopen_handler(&self, _handler: Box<dyn Fn() + Send + Sync>) {}

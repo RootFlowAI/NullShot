@@ -150,6 +150,7 @@ mod ffi {
         pub fn ns_enhance_overlay_windows();
         pub fn ns_activate_app();
         pub fn ns_show_main_window();
+        pub fn ns_set_dock_icon_visible(visible: bool);
         pub fn ns_register_reopen_callback(cb: extern "C" fn());
 
         pub fn ns_show_recording_panels(
@@ -665,6 +666,10 @@ impl PlatformBackend for MacOsPlatform {
 
     fn show_main_window(&self) {
         unsafe { ffi::ns_show_main_window() };
+    }
+
+    fn set_dock_icon_visible(&self, visible: bool) {
+        unsafe { ffi::ns_set_dock_icon_visible(visible) };
     }
 
     fn register_reopen_handler(&self, handler: Box<dyn Fn() + Send + Sync>) {

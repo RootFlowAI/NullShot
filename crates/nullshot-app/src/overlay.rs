@@ -126,8 +126,12 @@ pub struct CaptureOverlayState {
     pub session: Option<CaptureSession>,
     pub is_standalone_image: bool,
     pub intent: CaptureIntent,
-    /// Selection rectangle in display-local logical coordinates.
+    /// Selection / crop rectangle in display-local logical coordinates.
     pub selection: Option<Rect>,
+    /// Original on-screen frame of `session.base_image` (moves together with `selection` on drag,
+    /// stays fixed during handle resize so handles perform clean non-destructive cropping without
+    /// stretching or re-capturing live desktop pixels).
+    capture_origin_rect: Option<Rect>,
     hovered_target: Option<SnapTarget>,
     last_ax_probe: Instant,
     last_ax_pos: Option<Pos2>,
@@ -180,6 +184,7 @@ impl CaptureOverlayState {
             is_standalone_image: false,
             intent,
             selection: None,
+            capture_origin_rect: None,
             hovered_target: None,
             last_ax_probe: Instant::now() - Duration::from_secs(1),
             last_ax_pos: None,
@@ -244,6 +249,8 @@ impl CaptureOverlayState {
         ) {
             Ok(img) => {
                 self.session = Some(CaptureSession::new(img));
+                self.capture_origin_rect = Some(sel);
+                self.selection = Some(sel);
                 self.texture = None;
                 self.redaction_patches.clear();
                 self.cached_full_ocr = false;
@@ -261,11 +268,11 @@ impl CaptureOverlayState {
         }
     }
 
-    /// On-screen UI rect where the captured region image is displayed.
+    /// On-screen UI rect of the full locked `session.base_image` (used for 1:1 coordinate mapping).
     fn active_image_rect(&self, viewport_rect: Rect) -> Option<Rect> {
         let session = self.session.as_ref()?;
         if !self.is_standalone_image {
-            return self.selection;
+            return self.capture_origin_rect.or(self.selection);
         }
         let margin = 48.0;
         let avail_w = (viewport_rect.width() - margin * 2.0).max(100.0);
@@ -279,6 +286,23 @@ impl CaptureOverlayState {
             Pos2::new(viewport_rect.center().x, viewport_rect.center().y - 26.0),
             Vec2::new(w, h),
         ))
+    }
+
+    fn current_crop_physical(&self, img_rect: Rect) -> PhysicalRect {
+        let Some(session) = &self.session else {
+            return PhysicalRect::default();
+        };
+        let Some(sel) = self.selection else {
+            return PhysicalRect::new(0, 0, session.base_image.width, session.base_image.height);
+        };
+        let (x0, y0) = self.ui_to_img(sel.min, img_rect);
+        let (x1, y1) = self.ui_to_img(sel.max, img_rect);
+        let rx = x0.min(x1).round() as i32;
+        let ry = y0.min(y1).round() as i32;
+        let rw = (x1 - x0).abs().round().max(1.0) as u32;
+        let rh = (y1 - y0).abs().round().max(1.0) as u32;
+        PhysicalRect::new(rx, ry, rw, rh)
+            .clamp_to(session.base_image.width, session.base_image.height)
     }
 
     fn ui_to_img(&self, pos: Pos2, img_rect: Rect) -> (f32, f32) {
@@ -745,14 +769,18 @@ pub fn show_capture_overlay(
                 && (vp_ctx.input(|i| i.key_pressed(egui::Key::Enter))
                     || (cmd_mod && vp_ctx.input(|i| i.key_pressed(egui::Key::C))))
             {
-                if let Some(session) = &state.session {
-                    if let Ok(png) = session.export_clean_png() {
-                        if platform.copy_image_to_clipboard(&png).is_ok() {
-                            outcome = OverlayOutcome::CopiedToClipboard(format!(
-                                "已复制无痕净图 ({}×{} px)",
-                                session.base_image.width, session.base_image.height
-                            ));
-                            return;
+                if let Some(img_rect) = state.active_image_rect(viewport_rect) {
+                    let crop = state.current_crop_physical(img_rect);
+                    if let Some(session) = &mut state.session {
+                        session.set_crop(crop);
+                        if let Ok(png) = session.export_clean_png() {
+                            if platform.copy_image_to_clipboard(&png).is_ok() {
+                                outcome = OverlayOutcome::CopiedToClipboard(format!(
+                                    "已复制无痕净图 ({}×{} px)",
+                                    crop.width, crop.height
+                                ));
+                                return;
+                            }
                         }
                     }
                 }
@@ -771,12 +799,13 @@ pub fn show_capture_overlay(
                 .rect_filled(viewport_rect, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 1));
         }
 
-        // If a region has already been captured, paint ONLY that region texture + its redaction patches!
+        // Paint ONLY the locked captured image clipped cleanly to `selection` (never re-captures on move/crop!)
         let img_rect_opt = state.active_image_rect(viewport_rect);
-        if let (Some(img_rect), Some(tex), Some(session)) =
-            (img_rect_opt, &state.texture, &state.session)
+        if let (Some(img_rect), Some(sel), Some(tex), Some(session)) =
+            (img_rect_opt, state.selection, &state.texture, &state.session)
         {
-            ui.painter().image(
+            let clipped_painter = ui.painter().with_clip_rect(sel);
+            clipped_painter.image(
                 tex.id(),
                 img_rect,
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
@@ -787,7 +816,7 @@ pub fn show_capture_overlay(
                     if let Some((patch_rect, ptex)) = state.redaction_patches.get(&region.nonce) {
                         let p0 = state.img_to_ui(patch_rect.x as f32, patch_rect.y as f32, img_rect);
                         let p1 = state.img_to_ui(patch_rect.right() as f32, patch_rect.bottom() as f32, img_rect);
-                        ui.painter().image(
+                        clipped_painter.image(
                             ptex.id(),
                             Rect::from_two_pos(p0, p1),
                             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
@@ -842,8 +871,9 @@ pub fn show_capture_overlay(
                             state.live_drag_end = Some(img_pt);
                             state.drag_mode = DragMode::Drawing { start_img: img_pt };
                         } else if !state.is_standalone_image {
-                            // Start a brand-new live selection anywhere on screen
+                            // Start a brand-new live selection anywhere outside the locked box
                             state.session = None;
+                            state.capture_origin_rect = None;
                             state.texture = None;
                             state.redaction_patches.clear();
                             state.drag_mode = DragMode::Selecting { anchor: pos };
@@ -867,34 +897,49 @@ pub fn show_capture_overlay(
                                 let size = sel.size();
                                 let nx = (pos.x - offset.x).clamp(viewport_rect.left(), viewport_rect.right() - size.x);
                                 let ny = (pos.y - offset.y).clamp(viewport_rect.top(), viewport_rect.bottom() - size.y);
-                                state.selection = Some(Rect::from_min_size(Pos2::new(nx, ny), size));
+                                let delta = Pos2::new(nx, ny) - sel.min;
+                                state.selection = Some(sel.translate(delta));
+                                // Translate the locked snapshot frame together so image & annotations stay 100% frozen!
+                                if let Some(orig) = state.capture_origin_rect {
+                                    state.capture_origin_rect = Some(orig.translate(delta));
+                                }
                             }
                         }
                         DragMode::Resizing { handle } => {
                             if let Some(mut sel) = state.selection {
+                                // Clamp crop handles inside the locked captured frame (non-destructive crop!)
+                                let bounds = state.capture_origin_rect.unwrap_or(viewport_rect);
                                 match handle {
                                     ResizeHandle::TopLeft => {
-                                        sel.min.x = pos.x.min(sel.max.x - 16.0);
-                                        sel.min.y = pos.y.min(sel.max.y - 16.0);
+                                        sel.min.x = pos.x.clamp(bounds.left(), sel.max.x - 16.0);
+                                        sel.min.y = pos.y.clamp(bounds.top(), sel.max.y - 16.0);
                                     }
-                                    ResizeHandle::Top => sel.min.y = pos.y.min(sel.max.y - 16.0),
+                                    ResizeHandle::Top => {
+                                        sel.min.y = pos.y.clamp(bounds.top(), sel.max.y - 16.0);
+                                    }
                                     ResizeHandle::TopRight => {
-                                        sel.max.x = pos.x.max(sel.min.x + 16.0);
-                                        sel.min.y = pos.y.min(sel.max.y - 16.0);
+                                        sel.max.x = pos.x.clamp(sel.min.x + 16.0, bounds.right());
+                                        sel.min.y = pos.y.clamp(bounds.top(), sel.max.y - 16.0);
                                     }
-                                    ResizeHandle::Left => sel.min.x = pos.x.min(sel.max.x - 16.0),
-                                    ResizeHandle::Right => sel.max.x = pos.x.max(sel.min.x + 16.0),
+                                    ResizeHandle::Left => {
+                                        sel.min.x = pos.x.clamp(bounds.left(), sel.max.x - 16.0);
+                                    }
+                                    ResizeHandle::Right => {
+                                        sel.max.x = pos.x.clamp(sel.min.x + 16.0, bounds.right());
+                                    }
                                     ResizeHandle::BottomLeft => {
-                                        sel.min.x = pos.x.min(sel.max.x - 16.0);
-                                        sel.max.y = pos.y.max(sel.min.y + 16.0);
+                                        sel.min.x = pos.x.clamp(bounds.left(), sel.max.x - 16.0);
+                                        sel.max.y = pos.y.clamp(sel.min.y + 16.0, bounds.bottom());
                                     }
-                                    ResizeHandle::Bottom => sel.max.y = pos.y.max(sel.min.y + 16.0),
+                                    ResizeHandle::Bottom => {
+                                        sel.max.y = pos.y.clamp(sel.min.y + 16.0, bounds.bottom());
+                                    }
                                     ResizeHandle::BottomRight => {
-                                        sel.max.x = pos.x.max(sel.min.x + 16.0);
-                                        sel.max.y = pos.y.max(sel.min.y + 16.0);
+                                        sel.max.x = pos.x.clamp(sel.min.x + 16.0, bounds.right());
+                                        sel.max.y = pos.y.clamp(sel.min.y + 16.0, bounds.bottom());
                                     }
                                 }
-                                state.selection = Some(sel.intersect(viewport_rect));
+                                state.selection = Some(sel);
                             }
                         }
                         DragMode::Drawing { .. } => {
@@ -957,12 +1002,7 @@ pub fn show_capture_overlay(
                         }
                     }
                     DragMode::MovingSelection { .. } | DragMode::Resizing { .. } => {
-                        // Re-capture updated bounds cleanly if no standalone stitched image
-                        if !state.is_standalone_image {
-                            if let Some(sel) = state.selection {
-                                state.capture_selected_region(platform, sel);
-                            }
-                        }
+                        // Snapshot stays 100% locked — never re-captures live pixels behind the box!
                     }
                     DragMode::Drawing { start_img } => {
                         let end_img = state.live_drag_end.unwrap_or(start_img);
@@ -1155,8 +1195,9 @@ pub fn show_capture_overlay(
 
             // Sleek frosted dimension (+ snapped app name) pill above selection
             let scale = state.display.scale_factor.max(1.0);
-            let (pw, ph) = if let Some(session) = &state.session {
-                (session.base_image.width, session.base_image.height)
+            let (pw, ph) = if let Some(img_rect) = img_rect_opt {
+                let c = state.current_crop_physical(img_rect);
+                (c.width, c.height)
             } else {
                 ((sel.width() * scale).round() as u32, (sel.height() * scale).round() as u32)
             };
@@ -1209,10 +1250,11 @@ pub fn show_capture_overlay(
             }
         }
 
-        // Committed vector annotations inside captured region
-        if let (Some(img_rect), Some(session)) = (img_rect_opt, &state.session) {
+        // Committed vector annotations inside captured region (clipped to active crop)
+        if let (Some(img_rect), Some(sel), Some(session)) = (img_rect_opt, state.selection, &state.session) {
+            let clipped_painter = ui.painter().with_clip_rect(sel);
             for ann in &session.annotations {
-                paint_vector_annotation(ui.painter(), ann, state, img_rect);
+                paint_vector_annotation(&clipped_painter, ann, state, img_rect);
             }
         }
 
@@ -1538,15 +1580,19 @@ pub fn show_capture_overlay(
                                     state.trigger_async_auto_redact(platform, &vp_ctx);
                                 }
                                 if tool_icon_button(ui, IconKind::Pin, false, true, &p, "贴图到屏幕置顶 (Pin)").clicked() {
-                                    if let Some(session) = &state.session {
-                                        let flat = session.render_flattened(true);
-                                        outcome = OverlayOutcome::PinImage {
-                                            image: flat,
-                                            pos: Pos2::new(
-                                                state.display.logical_x + sel.left(),
-                                                state.display.logical_y + sel.top(),
-                                            ),
-                                        };
+                                    if let Some(img_rect) = img_rect_opt {
+                                        let crop = state.current_crop_physical(img_rect);
+                                        if let Some(session) = &mut state.session {
+                                            session.set_crop(crop);
+                                            let flat = session.render_flattened(true);
+                                            outcome = OverlayOutcome::PinImage {
+                                                image: flat,
+                                                pos: Pos2::new(
+                                                    state.display.logical_x + sel.left(),
+                                                    state.display.logical_y + sel.top(),
+                                                ),
+                                            };
+                                        }
                                     }
                                 }
                                 if tool_icon_button(ui, IconKind::QrCode, false, true, &p, "二维码 / 条码识别").clicked() {
@@ -1647,18 +1693,22 @@ pub fn show_capture_overlay(
                                     }
                                 }
                                 if tool_icon_button(ui, IconKind::Save, false, true, &p, "保存无痕净图 (PNG)").clicked() {
-                                    if let Some(session) = &state.session {
-                                        if let Ok(png) = session.export_clean_png() {
-                                            let default_name = format!(
-                                                "NullShot_{}.png",
-                                                chrono::Local::now().format("%Y%m%d_%H%M%S")
-                                            );
-                                            let _ = std::fs::create_dir_all(&state.save_dir);
-                                            let save_path = state.save_dir.join(&default_name);
-                                            if std::fs::write(&save_path, png).is_ok() {
-                                                outcome = OverlayOutcome::SavedToFile(
-                                                    save_path.display().to_string(),
+                                    if let Some(img_rect) = img_rect_opt {
+                                        let crop = state.current_crop_physical(img_rect);
+                                        if let Some(session) = &mut state.session {
+                                            session.set_crop(crop);
+                                            if let Ok(png) = session.export_clean_png() {
+                                                let default_name = format!(
+                                                    "NullShot_{}.png",
+                                                    chrono::Local::now().format("%Y%m%d_%H%M%S")
                                                 );
+                                                let _ = std::fs::create_dir_all(&state.save_dir);
+                                                let save_path = state.save_dir.join(&default_name);
+                                                if std::fs::write(&save_path, png).is_ok() {
+                                                    outcome = OverlayOutcome::SavedToFile(
+                                                        save_path.display().to_string(),
+                                                    );
+                                                }
                                             }
                                         }
                                     }
@@ -1667,14 +1717,17 @@ pub fn show_capture_overlay(
                                     outcome = OverlayOutcome::Cancelled;
                                 }
                                 if tool_icon_button(ui, IconKind::Confirm, false, true, &p, "复制无痕净图 (Enter)").clicked() {
-                                    if let Some(session) = &state.session {
-                                        if let Ok(png) = session.export_clean_png() {
-                                            if platform.copy_image_to_clipboard(&png).is_ok() {
-                                                outcome = OverlayOutcome::CopiedToClipboard(format!(
-                                                    "已复制无痕净图 ({}×{} px)",
-                                                    session.base_image.width,
-                                                    session.base_image.height
-                                                ));
+                                    if let Some(img_rect) = img_rect_opt {
+                                        let crop = state.current_crop_physical(img_rect);
+                                        if let Some(session) = &mut state.session {
+                                            session.set_crop(crop);
+                                            if let Ok(png) = session.export_clean_png() {
+                                                if platform.copy_image_to_clipboard(&png).is_ok() {
+                                                    outcome = OverlayOutcome::CopiedToClipboard(format!(
+                                                        "已复制无痕净图 ({}×{} px)",
+                                                        crop.width, crop.height
+                                                    ));
+                                                }
                                             }
                                         }
                                     }

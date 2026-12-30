@@ -86,6 +86,40 @@ bool ns_resume_mp4_recording(void);
 char *ns_stop_mp4_recording(void);
 NsRecordingStatus ns_mp4_recording_status(void);
 
+typedef struct {
+    uint8_t *rgba;
+    uint32_t width;
+    uint32_t height;
+    uint16_t delay_cs;
+} NsGifFrame;
+
+typedef struct {
+    NsGifFrame *frames;
+    size_t count;
+    char *error;
+} NsGifCaptureResult;
+
+char *ns_start_gif_recording(
+    uint32_t display_id,
+    float x,
+    float y,
+    float w,
+    float h,
+    uint32_t fps,
+    bool show_cursor,
+    bool show_mouse_clicks,
+    const NsLiveRedaction *redactions,
+    size_t redaction_count,
+    const uint8_t *watermark_rgba,
+    uint32_t watermark_w,
+    uint32_t watermark_h
+);
+bool ns_pause_gif_recording(void);
+bool ns_resume_gif_recording(void);
+NsGifCaptureResult ns_stop_gif_recording(void);
+void ns_free_gif_capture_result(NsGifCaptureResult res);
+NsRecordingStatus ns_gif_recording_status(void);
+
 void ns_enhance_overlay_windows(void);
 void ns_activate_app(void);
 void ns_show_main_window(void);

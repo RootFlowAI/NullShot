@@ -143,3 +143,16 @@ pub fn open_folder_in_file_manager(path: &std::path::Path) {
         let _ = std::process::Command::new("explorer").arg(path).spawn();
     }
 }
+
+/// Reveals and selects a newly saved file directly in macOS Finder / Windows Explorer.
+pub fn reveal_file_in_file_manager(path: &std::path::Path) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let arg = format!("/select,{}", path.display());
+        let _ = std::process::Command::new("explorer").arg(arg).spawn();
+    }
+}

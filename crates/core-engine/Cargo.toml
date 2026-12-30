@@ -11,5 +11,6 @@ gif.workspace = true
 image.workspace = true
 platform-api = { path = "../platform-api" }
 png.workspace = true
+rayon.workspace = true
 serde.workspace = true
 thiserror.workspace = true

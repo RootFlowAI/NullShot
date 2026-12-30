@@ -9,7 +9,9 @@ use platform_api::{BarcodeResult, OcrTextBlock, PhysicalRect, RgbaImage};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub use export::{export_clean_jpeg, export_clean_png, export_gif_animation};
+pub use export::{
+    export_clean_jpeg, export_clean_png, export_gif_animation, export_gif_animation_timed,
+};
 
 #[derive(Debug, Error)]
 pub enum EngineError {

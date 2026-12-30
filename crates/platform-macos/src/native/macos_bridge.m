@@ -679,23 +679,41 @@ static void blend_watermark_rgba_onto_bgra(
     size_t wmW,
     size_t wmH
 ) {
-    if (!wmRgba || wmW == 0 || wmH == 0) return;
-    size_t h = MIN(dstH, wmH);
-    size_t w = MIN(dstW, wmW);
-    for (size_t y = 0; y < h; y++) {
-        uint8_t *dRow = dstBase + y * dstStride;
-        const uint8_t *sRow = wmRgba + y * wmW * 4;
-        for (size_t x = 0; x < w; x++) {
-            const uint8_t *s = sRow + x * 4;
-            uint32_t a = s[3];
-            if (a == 0) continue;
-            uint8_t *d = dRow + x * 4;
-            if (a == 255) {
-                d[0] = s[2];
-                d[1] = s[1];
-                d[2] = s[0];
-                d[3] = 255;
-            } else {
+    if (!wmRgba || wmW == 0 || wmH == 0 || dstW == 0 || dstH == 0) return;
+    if (wmW == dstW && wmH == dstH) {
+        for (size_t y = 0; y < dstH; y++) {
+            uint8_t *dRow = dstBase + y * dstStride;
+            const uint8_t *sRow = wmRgba + y * wmW * 4;
+            for (size_t x = 0; x < dstW; x++) {
+                const uint8_t *s = sRow + x * 4;
+                uint32_t a = s[3];
+                if (a == 0) continue;
+                uint8_t *d = dRow + x * 4;
+                if (a == 255) {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = 255;
+                } else {
+                    uint32_t inv = 255 - a;
+                    d[0] = (uint8_t)((s[2] * a + d[0] * inv + 127) / 255);
+                    d[1] = (uint8_t)((s[1] * a + d[1] * inv + 127) / 255);
+                    d[2] = (uint8_t)((s[0] * a + d[2] * inv + 127) / 255);
+                    d[3] = 255;
+                }
+            }
+        }
+    } else {
+        for (size_t y = 0; y < dstH; y++) {
+            size_t sy = (y * wmH) / dstH;
+            uint8_t *dRow = dstBase + y * dstStride;
+            const uint8_t *sRow = wmRgba + sy * wmW * 4;
+            for (size_t x = 0; x < dstW; x++) {
+                size_t sx = (x * wmW) / dstW;
+                const uint8_t *s = sRow + sx * 4;
+                uint32_t a = s[3];
+                if (a == 0) continue;
+                uint8_t *d = dRow + x * 4;
                 uint32_t inv = 255 - a;
                 d[0] = (uint8_t)((s[2] * a + d[0] * inv + 127) / 255);
                 d[1] = (uint8_t)((s[1] * a + d[1] * inv + 127) / 255);
@@ -1374,6 +1392,322 @@ NsRecordingStatus ns_mp4_recording_status(void) {
     uint64_t totalPaused = gRecorder.pausedAccumMs + pausedNow;
     st.elapsed_ms = now > (gRecorder.startMonotonicMs + totalPaused)
         ? (now - gRecorder.startMonotonicMs - totalPaused)
+        : 0;
+    return st;
+}
+
+// ---------------------------------------------------------------------------
+// Hardware-Timed ScreenCaptureKit GIF Recorder (smooth 15 FPS, GPU-scaled <= 840px, real frame pacing)
+// ---------------------------------------------------------------------------
+
+@interface NullShotGifRecorder : NSObject <SCStreamOutput, SCStreamDelegate>
+@property (nonatomic, strong) SCStream *stream;
+@property (nonatomic, strong) dispatch_queue_t sampleQueue;
+@property (nonatomic, assign) BOOL recording;
+@property (nonatomic, assign) BOOL paused;
+@property (nonatomic, assign) uint64_t startMonotonicMs;
+@property (nonatomic, assign) uint64_t pausedAccumMs;
+@property (nonatomic, assign) uint64_t pauseEnteredMs;
+@property (nonatomic, assign) uint64_t lastFrameMs;
+@property (nonatomic, assign) uint32_t targetFps;
+@property (nonatomic, assign) NsLiveRedaction *redactions;
+@property (nonatomic, assign) size_t redactionCount;
+@property (nonatomic, assign) double redactionScale;
+@property (nonatomic, assign) uint8_t *watermarkRgba;
+@property (nonatomic, assign) size_t watermarkW;
+@property (nonatomic, assign) size_t watermarkH;
+@property (nonatomic, assign) NsGifFrame *frames;
+@property (nonatomic, assign) size_t frameCount;
+@property (nonatomic, assign) size_t frameCap;
+@end
+
+@implementation NullShotGifRecorder
+
+- (void)dealloc {
+    if (self.redactions) { free(self.redactions); self.redactions = NULL; }
+    if (self.watermarkRgba) { free(self.watermarkRgba); self.watermarkRgba = NULL; }
+    if (self.frames) {
+        for (size_t i = 0; i < self.frameCount; i++) {
+            if (self.frames[i].rgba) free(self.frames[i].rgba);
+        }
+        free(self.frames);
+        self.frames = NULL;
+    }
+}
+
+- (void)stream:(SCStream *)stream
+didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
+        ofType:(SCStreamOutputType)type {
+    (void)stream;
+    if (type != SCStreamOutputTypeScreen || !self.recording || self.paused) return;
+    if (!CMSampleBufferIsValid(sampleBuffer) || self.frameCount >= self.frameCap) return;
+
+    CVImageBufferRef imgBuf = CMSampleBufferGetImageBuffer(sampleBuffer);
+    if (!imgBuf) return;
+
+    uint64_t now = now_monotonic_ms();
+    uint64_t minGapMs = (uint64_t)(1000 / MAX(1u, self.targetFps));
+    if (self.lastFrameMs > 0 && now > self.lastFrameMs && (now - self.lastFrameMs) + 4 < minGapMs) {
+        return;
+    }
+
+    CVPixelBufferLockBaseAddress(imgBuf, kCVPixelBufferLock_ReadOnly);
+    size_t w = CVPixelBufferGetWidth(imgBuf);
+    size_t h = CVPixelBufferGetHeight(imgBuf);
+    size_t srcStride = CVPixelBufferGetBytesPerRow(imgBuf);
+    const uint8_t *srcBase = (const uint8_t *)CVPixelBufferGetBaseAddress(imgBuf);
+
+    if (srcBase && w > 0 && h > 0) {
+        size_t byteCount = w * h * 4;
+        uint8_t *bgraTmp = (uint8_t *)malloc(byteCount);
+        if (bgraTmp) {
+            for (size_t y = 0; y < h; y++) {
+                memcpy(bgraTmp + y * w * 4, srcBase + y * srcStride, w * 4);
+            }
+            if (self.redactionCount > 0) {
+                burn_live_redactions_bgra(bgraTmp, w, h, w * 4, self.redactions, self.redactionCount);
+            }
+            if (self.watermarkRgba != NULL) {
+                blend_watermark_rgba_onto_bgra(bgraTmp, w, h, w * 4, self.watermarkRgba, self.watermarkW, self.watermarkH);
+            }
+            // In-place BGRA -> RGBA swap
+            for (size_t i = 0; i < byteCount; i += 4) {
+                uint8_t b = bgraTmp[i];
+                bgraTmp[i] = bgraTmp[i + 2];
+                bgraTmp[i + 2] = b;
+                bgraTmp[i + 3] = 255;
+            }
+
+            // Record exact real elapsed delay onto the previous frame so playback speed is 100% real-time!
+            uint16_t defaultCs = (uint16_t)MAX(4u, 100u / MAX(1u, self.targetFps));
+            if (self.frameCount > 0 && self.lastFrameMs > 0 && now > self.lastFrameMs) {
+                uint64_t deltaCs = (now - self.lastFrameMs + 5) / 10;
+                self.frames[self.frameCount - 1].delay_cs = (uint16_t)MAX((uint64_t)3, MIN((uint64_t)120, deltaCs));
+            }
+            self.frames[self.frameCount].rgba = bgraTmp;
+            self.frames[self.frameCount].width = (uint32_t)w;
+            self.frames[self.frameCount].height = (uint32_t)h;
+            self.frames[self.frameCount].delay_cs = defaultCs;
+            self.frameCount += 1;
+            self.lastFrameMs = now;
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(imgBuf, kCVPixelBufferLock_ReadOnly);
+}
+
+- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
+    (void)stream;
+    (void)error;
+    self.recording = NO;
+}
+@end
+
+static NullShotGifRecorder *gGifRecorder = nil;
+
+char *ns_start_gif_recording(
+    uint32_t display_id,
+    float x,
+    float y,
+    float w,
+    float h,
+    uint32_t fps,
+    bool show_cursor,
+    bool show_mouse_clicks,
+    const NsLiveRedaction *redactions,
+    size_t redaction_count,
+    const uint8_t *watermark_rgba,
+    uint32_t watermark_w,
+    uint32_t watermark_h
+) {
+    @autoreleasepool {
+        if (gGifRecorder && gGifRecorder.recording) {
+            return strdup("A GIF recording session is already in progress");
+        }
+        __block char *errOut = NULL;
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+
+        [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                                   onScreenWindowsOnly:YES
+                                                     completionHandler:^(SCShareableContent *content, NSError *err) {
+            if (err || !content) {
+                errOut = ns_dup_nsstring(err ? err.localizedDescription : @"SCShareableContent unavailable");
+                dispatch_semaphore_signal(sem);
+                return;
+            }
+            SCDisplay *target = nil;
+            for (SCDisplay *d in content.displays) {
+                if (d.displayID == display_id) { target = d; break; }
+            }
+            if (!target) target = content.displays.firstObject;
+            if (!target) {
+                errOut = strdup("No display found");
+                dispatch_semaphore_signal(sem);
+                return;
+            }
+
+            pid_t myPid = getpid();
+            NSMutableArray<SCRunningApplication *> *excluded = [NSMutableArray array];
+            for (SCRunningApplication *app in content.applications) {
+                if (app.processID == myPid) [excluded addObject:app];
+            }
+            SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target
+                                                         excludingApplications:excluded
+                                                              exceptingWindows:@[]];
+
+            double dispW = (double)target.width;
+            double dispH = (double)target.height;
+            double rx = MAX(0.0, MIN((double)x, dispW - 16.0));
+            double ry = MAX(0.0, MIN((double)y, dispH - 16.0));
+            double rw = MAX(16.0, MIN((double)w, dispW - rx));
+            double rh = MAX(16.0, MIN((double)h, dispH - ry));
+
+            float dispScale = scale_for_display(target.displayID);
+            double fullW = rw * dispScale;
+            double fullH = rh * dispScale;
+            // Hardware GPU downscale directly to <= 840px wide for silky 15 FPS + fast encoding + small GIF!
+            double gifRatio = (fullW > 840.0) ? (840.0 / fullW) : 1.0;
+            size_t outW = (size_t)MAX(16.0, round(fullW * gifRatio));
+            size_t outH = (size_t)MAX(16.0, round(fullH * gifRatio));
+            uint32_t clampedFps = (fps > 0) ? MIN(15u, MAX(6u, fps)) : 15u;
+
+            SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
+            cfg.sourceRect = CGRectMake(rx, ry, rw, rh);
+            cfg.width = outW;
+            cfg.height = outH;
+            cfg.scalesToFit = YES;
+            cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)clampedFps);
+            cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+            cfg.showsCursor = show_cursor ? YES : NO;
+            cfg.queueDepth = 5;
+            if (@available(macOS 15.0, *)) {
+                cfg.showMouseClicks = show_mouse_clicks ? YES : NO;
+            }
+
+            NullShotGifRecorder *rec = [[NullShotGifRecorder alloc] init];
+            rec.sampleQueue = dispatch_queue_create("com.nullshot.gif.samples", DISPATCH_QUEUE_SERIAL);
+            rec.targetFps = clampedFps;
+            rec.frameCap = 360; // Up to 24s @ 15fps
+            rec.frames = (NsGifFrame *)calloc(rec.frameCap, sizeof(NsGifFrame));
+
+            if (redactions && redaction_count > 0) {
+                rec.redactions = (NsLiveRedaction *)calloc(redaction_count, sizeof(NsLiveRedaction));
+                for (size_t i = 0; i < redaction_count; i++) {
+                    NsLiveRedaction r = redactions[i];
+                    r.x = (int32_t)round(r.x * gifRatio);
+                    r.y = (int32_t)round(r.y * gifRatio);
+                    r.width = (uint32_t)MAX(1.0, round(r.width * gifRatio));
+                    r.height = (uint32_t)MAX(1.0, round(r.height * gifRatio));
+                    rec.redactions[i] = r;
+                }
+                rec.redactionCount = redaction_count;
+            }
+            if (watermark_rgba && watermark_w > 0 && watermark_h > 0) {
+                size_t wmBytes = (size_t)watermark_w * (size_t)watermark_h * 4;
+                rec.watermarkRgba = (uint8_t *)malloc(wmBytes);
+                if (rec.watermarkRgba) {
+                    memcpy(rec.watermarkRgba, watermark_rgba, wmBytes);
+                    rec.watermarkW = watermark_w;
+                    rec.watermarkH = watermark_h;
+                }
+            }
+
+            SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:rec];
+            NSError *addErr = nil;
+            [stream addStreamOutput:rec type:SCStreamOutputTypeScreen sampleHandlerQueue:rec.sampleQueue error:&addErr];
+            if (addErr) {
+                errOut = ns_dup_nsstring(addErr.localizedDescription);
+                dispatch_semaphore_signal(sem);
+                return;
+            }
+
+            rec.stream = stream;
+            rec.recording = YES;
+            rec.startMonotonicMs = now_monotonic_ms();
+            gGifRecorder = rec;
+
+            [stream startCaptureWithCompletionHandler:^(NSError *startErr) {
+                if (startErr) {
+                    rec.recording = NO;
+                    gGifRecorder = nil;
+                    errOut = ns_dup_nsstring(startErr.localizedDescription);
+                }
+                dispatch_semaphore_signal(sem);
+            }];
+        }];
+
+        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC))) != 0) {
+            if (gGifRecorder) { gGifRecorder.recording = NO; gGifRecorder = nil; }
+            return strdup("Timed out starting GIF ScreenCaptureKit stream");
+        }
+        return errOut;
+    }
+}
+
+bool ns_pause_gif_recording(void) {
+    if (!gGifRecorder || !gGifRecorder.recording || gGifRecorder.paused) return false;
+    gGifRecorder.paused = YES;
+    gGifRecorder.pauseEnteredMs = now_monotonic_ms();
+    return true;
+}
+
+bool ns_resume_gif_recording(void) {
+    if (!gGifRecorder || !gGifRecorder.recording || !gGifRecorder.paused) return false;
+    gGifRecorder.pausedAccumMs += (now_monotonic_ms() - gGifRecorder.pauseEnteredMs);
+    gGifRecorder.paused = NO;
+    gGifRecorder.lastFrameMs = now_monotonic_ms();
+    return true;
+}
+
+NsGifCaptureResult ns_stop_gif_recording(void) {
+    @autoreleasepool {
+        NsGifCaptureResult out = {0};
+        if (!gGifRecorder) {
+            out.error = strdup("No active GIF recording");
+            return out;
+        }
+        NullShotGifRecorder *rec = gGifRecorder;
+        gGifRecorder = nil;
+        rec.recording = NO;
+
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        [rec.stream stopCaptureWithCompletionHandler:^(NSError *stopErr) {
+            (void)stopErr;
+            dispatch_async(rec.sampleQueue, ^{
+                dispatch_semaphore_signal(sem);
+            });
+        }];
+        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)));
+
+        // Transfer ownership of frames array to caller
+        out.frames = rec.frames;
+        out.count = rec.frameCount;
+        rec.frames = NULL;
+        rec.frameCount = 0;
+        return out;
+    }
+}
+
+void ns_free_gif_capture_result(NsGifCaptureResult res) {
+    if (res.frames) {
+        for (size_t i = 0; i < res.count; i++) {
+            if (res.frames[i].rgba) free(res.frames[i].rgba);
+        }
+        free(res.frames);
+    }
+    if (res.error) free(res.error);
+}
+
+NsRecordingStatus ns_gif_recording_status(void) {
+    NsRecordingStatus st = {0};
+    if (!gGifRecorder) return st;
+    st.is_recording = gGifRecorder.recording;
+    st.is_paused = gGifRecorder.paused;
+    st.frames_written = gGifRecorder.frameCount;
+    uint64_t now = now_monotonic_ms();
+    uint64_t pausedNow = gGifRecorder.paused ? (now - gGifRecorder.pauseEnteredMs) : 0;
+    uint64_t totalPaused = gGifRecorder.pausedAccumMs + pausedNow;
+    st.elapsed_ms = now > (gGifRecorder.startMonotonicMs + totalPaused)
+        ? (now - gGifRecorder.startMonotonicMs - totalPaused)
         : 0;
     return st;
 }

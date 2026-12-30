@@ -1,5 +1,6 @@
 use crate::config::{
     AppConfig, default_downloads_dir, display_short_path, open_folder_in_file_manager,
+    reveal_file_in_file_manager,
 };
 use crate::icons::{IconKind, draw_icon};
 use crate::overlay::{
@@ -284,6 +285,7 @@ impl NullShotApp {
             }
             match self.platform.stop_recording() {
                 Ok(path) => {
+                    reveal_file_in_file_manager(&path);
                     self.push_history(format!("录屏已保存: {}", path.display()));
                 }
                 Err(e) => {

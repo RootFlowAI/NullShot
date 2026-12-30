@@ -764,6 +764,7 @@ dependencies = [
  "image",
  "platform-api",
  "png 0.17.16",
+ "rayon",
  "serde",
  "thiserror 2.0.27",
 ]

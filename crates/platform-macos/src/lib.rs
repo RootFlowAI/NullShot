@@ -1,15 +1,11 @@
-use core_engine::export_gif_animation;
-use core_redact::{RedactionMode, RedactionOptions, RedactionRegion, apply_redaction};
+use core_engine::export_gif_animation_timed;
 use platform_api::{
     BarcodeResult, DisplayInfo, MediaDeviceInfo, OcrTextBlock, PlatformBackend, PlatformError,
     PlatformResult, RecordingConfig, RecordingFormat, RecordingStatus, RgbaImage, WindowInfo,
 };
 use std::ffi::{CStr, CString};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::sync::Mutex;
 
 #[cfg(target_os = "macos")]
 mod ffi {
@@ -44,6 +40,21 @@ mod ffi {
         pub is_paused: bool,
         pub elapsed_ms: u64,
         pub frames_written: u64,
+    }
+
+    #[repr(C)]
+    pub struct NsGifFrame {
+        pub rgba: *mut u8,
+        pub width: u32,
+        pub height: u32,
+        pub delay_cs: u16,
+    }
+
+    #[repr(C)]
+    pub struct NsGifCaptureResult {
+        pub frames: *mut NsGifFrame,
+        pub count: usize,
+        pub error: *mut c_char,
     }
 
     unsafe extern "C" {
@@ -113,6 +124,27 @@ mod ffi {
         pub fn ns_stop_mp4_recording() -> *mut c_char;
         pub fn ns_mp4_recording_status() -> NsRecordingStatus;
 
+        pub fn ns_start_gif_recording(
+            display_id: u32,
+            x: f32,
+            y: f32,
+            w: f32,
+            h: f32,
+            fps: u32,
+            show_cursor: bool,
+            show_mouse_clicks: bool,
+            redactions: *const NsLiveRedaction,
+            redaction_count: usize,
+            watermark_rgba: *const u8,
+            watermark_w: u32,
+            watermark_h: u32,
+        ) -> *mut c_char;
+        pub fn ns_pause_gif_recording() -> bool;
+        pub fn ns_resume_gif_recording() -> bool;
+        pub fn ns_stop_gif_recording() -> NsGifCaptureResult;
+        pub fn ns_free_gif_capture_result(res: NsGifCaptureResult);
+        pub fn ns_gif_recording_status() -> NsRecordingStatus;
+
         pub fn ns_enhance_overlay_windows();
         pub fn ns_activate_app();
         pub fn ns_show_main_window();
@@ -172,12 +204,7 @@ fn downscale_2x_box(image: &RgbaImage) -> RgbaImage {
 }
 
 struct GifSession {
-    stop_flag: Arc<AtomicBool>,
-    pause_flag: Arc<AtomicBool>,
-    frames_written: Arc<AtomicU64>,
-    started_at: Instant,
     output_path: PathBuf,
-    handle: Option<thread::JoinHandle<PlatformResult<PathBuf>>>,
 }
 
 pub struct MacOsPlatform {
@@ -491,94 +518,54 @@ impl PlatformBackend for MacOsPlatform {
                         "GIF recording already active".into(),
                     ));
                 }
-                let stop_flag = Arc::new(AtomicBool::new(false));
-                let pause_flag = Arc::new(AtomicBool::new(false));
-                let frames_written = Arc::new(AtomicU64::new(0));
-                let stop_c = stop_flag.clone();
-                let pause_c = pause_flag.clone();
-                let count_c = frames_written.clone();
-                let out_path = config.output_path.clone();
-
-                let handle = thread::spawn(move || {
-                    let fps = config.fps.clamp(4, 15);
-                    let interval = Duration::from_millis((1000 / fps) as u64);
-                    let mut frames: Vec<RgbaImage> = Vec::new();
-                    let max_frames = 300usize; // ~25s @ 12fps cap for low memory
-
-                    while !stop_c.load(Ordering::Relaxed) && frames.len() < max_frames {
-                        let tick = Instant::now();
-                        if !pause_c.load(Ordering::Relaxed) {
-                            let buf = unsafe {
-                                ffi::ns_capture_region(
-                                    config.display_id,
-                                    config.logical_x,
-                                    config.logical_y,
-                                    config.logical_width,
-                                    config.logical_height,
-                                )
-                            };
-                            if let Ok(mut img) = Self::take_image_buffer(buf) {
-                                // Burn zero-info live redactions before GIF encoding
-                                for z in &config.live_redactions {
-                                    let reg = RedactionRegion::new(
-                                        z.rect,
-                                        RedactionOptions {
-                                            mode: if z.fake_mosaic {
-                                                RedactionMode::FakeMosaic
-                                            } else {
-                                                RedactionMode::SolidBlock
-                                            },
-                                            fill_color: z.rgba,
-                                            safe_padding_px: 0,
-                                            ..Default::default()
-                                        },
-                                    );
-                                    apply_redaction(&mut img, &reg, true);
-                                }
-                                // Blend pre-rendered transparent watermark overlay onto GIF frame
-                                if let Some(wm) = &config.watermark_overlay {
-                                    let bw = img.width.min(wm.width);
-                                    let bh = img.height.min(wm.height);
-                                    for y in 0..bh {
-                                        for x in 0..bw {
-                                            let s = wm.get_pixel(x, y);
-                                            let a = s[3] as u32;
-                                            if a == 0 {
-                                                continue;
-                                            }
-                                            let d = img.get_pixel(x, y);
-                                            let inv = 255 - a;
-                                            let r = ((s[0] as u32 * a + d[0] as u32 * inv + 127) / 255) as u8;
-                                            let g = ((s[1] as u32 * a + d[1] as u32 * inv + 127) / 255) as u8;
-                                            let b = ((s[2] as u32 * a + d[2] as u32 * inv + 127) / 255) as u8;
-                                            img.set_pixel(x, y, [r, g, b, 255]);
-                                        }
-                                    }
-                                }
-                                frames.push(img);
-                                count_c.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                        let spent = tick.elapsed();
-                        if spent < interval {
-                            thread::sleep(interval - spent);
-                        }
+                let c_redactions: Vec<ffi::NsLiveRedaction> = config
+                    .live_redactions
+                    .iter()
+                    .map(|z| ffi::NsLiveRedaction {
+                        x: z.rect.x,
+                        y: z.rect.y,
+                        width: z.rect.width,
+                        height: z.rect.height,
+                        r: z.rgba[0],
+                        g: z.rgba[1],
+                        b: z.rgba[2],
+                        a: z.rgba[3],
+                        fake_mosaic: z.fake_mosaic,
+                    })
+                    .collect();
+                let (wm_ptr, wm_w, wm_h) = match &config.watermark_overlay {
+                    Some(wm) if wm.width > 0 && wm.height > 0 => {
+                        (wm.pixels.as_ptr(), wm.width, wm.height)
                     }
+                    _ => (std::ptr::null(), 0u32, 0u32),
+                };
 
-                    let delay_cs = (100 / fps).max(4) as u16;
-                    let gif_bytes = export_gif_animation(&frames, delay_cs, 960)
-                        .map_err(|e| PlatformError::RecordingFailed(e.to_string()))?;
-                    std::fs::write(&out_path, gif_bytes)?;
-                    Ok(out_path)
-                });
-
+                let err_ptr = unsafe {
+                    ffi::ns_start_gif_recording(
+                        config.display_id,
+                        config.logical_x,
+                        config.logical_y,
+                        config.logical_width,
+                        config.logical_height,
+                        config.fps.min(15),
+                        config.show_cursor,
+                        config.show_mouse_clicks,
+                        if c_redactions.is_empty() {
+                            std::ptr::null()
+                        } else {
+                            c_redactions.as_ptr()
+                        },
+                        c_redactions.len(),
+                        wm_ptr,
+                        wm_w,
+                        wm_h,
+                    )
+                };
+                if let Some(err_msg) = Self::take_c_string(err_ptr) {
+                    return Err(PlatformError::RecordingFailed(err_msg));
+                }
                 *guard = Some(GifSession {
-                    stop_flag,
-                    pause_flag,
-                    frames_written,
-                    started_at: Instant::now(),
                     output_path: config.output_path,
-                    handle: Some(handle),
                 });
                 Ok(())
             }
@@ -586,8 +573,8 @@ impl PlatformBackend for MacOsPlatform {
     }
 
     fn pause_recording(&self) -> PlatformResult<()> {
-        if let Some(gif) = self.gif_session.lock().unwrap().as_ref() {
-            gif.pause_flag.store(true, Ordering::Relaxed);
+        if self.gif_session.lock().unwrap().is_some() {
+            unsafe { ffi::ns_pause_gif_recording() };
             return Ok(());
         }
         unsafe { ffi::ns_pause_mp4_recording() };
@@ -595,8 +582,8 @@ impl PlatformBackend for MacOsPlatform {
     }
 
     fn resume_recording(&self) -> PlatformResult<()> {
-        if let Some(gif) = self.gif_session.lock().unwrap().as_ref() {
-            gif.pause_flag.store(false, Ordering::Relaxed);
+        if self.gif_session.lock().unwrap().is_some() {
+            unsafe { ffi::ns_resume_gif_recording() };
             return Ok(());
         }
         unsafe { ffi::ns_resume_mp4_recording() };
@@ -604,13 +591,29 @@ impl PlatformBackend for MacOsPlatform {
     }
 
     fn stop_recording(&self) -> PlatformResult<PathBuf> {
-        if let Some(mut gif) = self.gif_session.lock().unwrap().take() {
-            gif.stop_flag.store(true, Ordering::Relaxed);
-            if let Some(handle) = gif.handle.take() {
-                return handle
-                    .join()
-                    .map_err(|_| PlatformError::RecordingFailed("gif thread panicked".into()))?;
+        if let Some(gif) = self.gif_session.lock().unwrap().take() {
+            let res = unsafe { ffi::ns_stop_gif_recording() };
+            if !res.error.is_null() {
+                let err_msg = unsafe { CStr::from_ptr(res.error).to_string_lossy().into_owned() };
+                unsafe { ffi::ns_free_gif_capture_result(res) };
+                return Err(PlatformError::RecordingFailed(err_msg));
             }
+            let mut frames: Vec<(RgbaImage, u16)> = Vec::with_capacity(res.count);
+            if !res.frames.is_null() && res.count > 0 {
+                let slice = unsafe { std::slice::from_raw_parts(res.frames, res.count) };
+                for f in slice {
+                    if !f.rgba.is_null() && f.width > 0 && f.height > 0 {
+                        let byte_len = (f.width as usize) * (f.height as usize) * 4;
+                        let pixels = unsafe { std::slice::from_raw_parts(f.rgba, byte_len) }.to_vec();
+                        frames.push((RgbaImage::new(f.width, f.height, pixels), f.delay_cs));
+                    }
+                }
+            }
+            unsafe { ffi::ns_free_gif_capture_result(res) };
+
+            let gif_bytes = export_gif_animation_timed(&frames, 840)
+                .map_err(|e| PlatformError::RecordingFailed(e.to_string()))?;
+            std::fs::write(&gif.output_path, gif_bytes)?;
             return Ok(gif.output_path);
         }
 
@@ -624,11 +627,12 @@ impl PlatformBackend for MacOsPlatform {
 
     fn recording_status(&self) -> RecordingStatus {
         if let Some(gif) = self.gif_session.lock().unwrap().as_ref() {
+            let st = unsafe { ffi::ns_gif_recording_status() };
             return RecordingStatus {
-                is_recording: true,
-                is_paused: gif.pause_flag.load(Ordering::Relaxed),
-                elapsed_ms: gif.started_at.elapsed().as_millis() as u64,
-                frames_written: gif.frames_written.load(Ordering::Relaxed),
+                is_recording: st.is_recording,
+                is_paused: st.is_paused,
+                elapsed_ms: st.elapsed_ms,
+                frames_written: st.frames_written,
                 output_path: Some(gif.output_path.clone()),
             };
         }

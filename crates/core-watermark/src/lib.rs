@@ -17,6 +17,8 @@ pub use visible::{apply_visible_watermark, render_recording_watermark_overlay};
 pub enum WatermarkStyle {
     /// Diagonal full-canvas array with adaptive contrast & anti-AI micro-jitter.
     AntiAiTiled,
+    /// Pure PNG image watermark (single stamp at anchor OR diagonal full-canvas tiled PNG with Anti-AI jitter).
+    ImageWatermark,
     /// 9-grid corner stamp supporting text + custom PNG Logo + frosted pill or minimal text.
     CornerStamp,
     /// Camera-EXIF / editorial signature bar extended cleanly below the screenshot (zero occlusion).
@@ -29,11 +31,20 @@ impl WatermarkStyle {
     pub fn label(self) -> &'static str {
         match self {
             Self::AntiAiTiled => "抗 AI 全屏平铺",
+            Self::ImageWatermark => "PNG 图片水印",
             Self::CornerStamp => "精装角标 / Logo",
             Self::FooterFrame => "底部 EXIF 签名栏",
             Self::RegionStamp => "局部区域盖印",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ImageWatermarkLayout {
+    /// Stamp a single transparent PNG logo/seal at the selected anchor with custom scale & angle.
+    Single,
+    /// Tile the transparent PNG diagonally across the entire canvas (supports Anti-AI micro-jitter).
+    Tiled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,6 +201,26 @@ pub fn builtin_presets() -> Vec<WatermarkPreset> {
             blind_text_template: "BY:{{user}}|{{short_date}}|#{{id}}".into(),
         },
         WatermarkPreset {
+            id: "image_png_stamp".into(),
+            name: "PNG 图片水印".into(),
+            description: "上传透明 PNG（Logo / 签名 / 电子印章），支持单图定位或全屏抗 AI 平铺".into(),
+            visible_enabled: true,
+            blind_enabled: true,
+            style: WatermarkStyle::ImageWatermark,
+            text_template: "".into(),
+            font_size: 18.0,
+            opacity: 0.42,
+            angle_deg: -24.0,
+            tile_spacing: 1.05,
+            adaptive_contrast: false,
+            anti_ai_jitter: true,
+            anchor: WatermarkAnchor::BottomRight,
+            badge_style: WatermarkBadgeStyle::Minimal,
+            footer_theme: FooterTheme::Light,
+            footer_meta_template: "{{window}} · {{date}} {{time}}".into(),
+            blind_text_template: "IMG:{{user}}|{{short_date}}|#{{id}}".into(),
+        },
+        WatermarkPreset {
             id: "stealth_blind".into(),
             name: "纯隐形溯源".into(),
             description: "画面 0 遮挡肉眼不可见，抗压缩抗裁剪，拖图即可溯源".into(),
@@ -239,6 +270,7 @@ pub struct WatermarkSettings {
     pub footer_meta_template: String,
     pub logo_path: Option<PathBuf>,
     pub logo_scale: f32,
+    pub image_layout: ImageWatermarkLayout,
     pub blind_text_template: String,
     pub blind_secret_key: String,
     pub blind_strength: f32,
@@ -269,6 +301,7 @@ impl Default for WatermarkSettings {
             footer_meta_template: p.footer_meta_template.clone(),
             logo_path: None,
             logo_scale: 1.0,
+            image_layout: ImageWatermarkLayout::Tiled,
             blind_text_template: p.blind_text_template.clone(),
             blind_secret_key: "NullShot-Forensic-Key".into(),
             blind_strength: 18.0,
@@ -472,5 +505,52 @@ mod tests {
         let decoded = extract_blind_watermark(&out, &settings.blind_secret_key)
             .expect("blind watermark embedded after FooterFrame must decode cleanly");
         assert!(decoded.text.contains(&ctx.trace_id));
+    }
+
+    #[test]
+    fn png_image_watermark_renders_in_single_and_tiled_modes() {
+        // Write a tiny transparent red-circle PNG badge to temp dir
+        let tmp_png = std::env::temp_dir().join("nullshot_test_wm_logo.png");
+        let mut logo = image::RgbaImage::from_pixel(40, 40, image::Rgba([0, 0, 0, 0]));
+        for y in 8..32 {
+            for x in 8..32 {
+                logo.put_pixel(x, y, image::Rgba([220, 40, 40, 220]));
+            }
+        }
+        logo.save(&tmp_png).expect("save temp PNG logo");
+
+        let base = RgbaImage::from_solid(400, 260, [245, 245, 245, 255]);
+        let ctx = WatermarkContext::new("Preview", base.width, base.height, 1.0);
+
+        let mut cfg = WatermarkSettings::default();
+        cfg.visible_enabled = true;
+        cfg.style = WatermarkStyle::ImageWatermark;
+        cfg.logo_path = Some(tmp_png.clone());
+        cfg.opacity = 0.7;
+
+        // 1. Single stamp mode
+        cfg.image_layout = ImageWatermarkLayout::Single;
+        let single = apply_visible_watermark(&base, &cfg, &ctx, &[]);
+        let single_diff = single
+            .pixels
+            .chunks_exact(4)
+            .filter(|p| p[0] != 245 || p[1] != 245 || p[2] != 245)
+            .count();
+        assert!(single_diff > 100, "Single PNG stamp should paint visible pixels, got {single_diff}");
+
+        // 2. Full-canvas Anti-AI Tiled PNG mode
+        cfg.image_layout = ImageWatermarkLayout::Tiled;
+        let tiled = apply_visible_watermark(&base, &cfg, &ctx, &[]);
+        let tiled_diff = tiled
+            .pixels
+            .chunks_exact(4)
+            .filter(|p| p[0] != 245 || p[1] != 245 || p[2] != 245)
+            .count();
+        assert!(
+            tiled_diff > single_diff,
+            "Tiled PNG watermark should cover more pixels ({tiled_diff}) than single stamp ({single_diff})"
+        );
+
+        let _ = std::fs::remove_file(tmp_png);
     }
 }

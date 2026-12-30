@@ -6,8 +6,8 @@ use core_redact::{
     expand_with_ocr_guard, render_redaction_patch,
 };
 use core_watermark::{
-    FooterTheme, RegionWatermark, WatermarkContext, WatermarkSettings, WatermarkStyle,
-    apply_visible_watermark, builtin_presets,
+    FooterTheme, ImageWatermarkLayout, RegionWatermark, WatermarkContext, WatermarkSettings,
+    WatermarkStyle, apply_visible_watermark, builtin_presets,
 };
 use egui::{
     Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, Sense, Shadow, Stroke, StrokeKind,
@@ -2256,9 +2256,10 @@ pub fn show_capture_overlay(
                                 // Style selector
                                 ui.horizontal(|ui| {
                                     for (label, style) in [
-                                        ("抗 AI 平铺", WatermarkStyle::AntiAiTiled),
-                                        ("角标 Logo", WatermarkStyle::CornerStamp),
-                                        ("底部 EXIF 栏", WatermarkStyle::FooterFrame),
+                                        ("文字平铺", WatermarkStyle::AntiAiTiled),
+                                        ("PNG 图片", WatermarkStyle::ImageWatermark),
+                                        ("角标", WatermarkStyle::CornerStamp),
+                                        ("EXIF 底栏", WatermarkStyle::FooterFrame),
                                     ] {
                                         let on = state.watermark.style == style;
                                         let b = egui::Button::new(
@@ -2282,35 +2283,66 @@ pub fn show_capture_overlay(
                                                 FooterTheme::Dark
                                             };
                                         }
+                                    } else if state.watermark.style == WatermarkStyle::ImageWatermark {
+                                        let is_tiled = state.watermark.image_layout == ImageWatermarkLayout::Tiled;
+                                        if ui.small_button(if is_tiled { "平铺" } else { "单图" }).clicked() {
+                                            state.watermark.image_layout = if is_tiled {
+                                                ImageWatermarkLayout::Single
+                                            } else {
+                                                ImageWatermarkLayout::Tiled
+                                            };
+                                        }
                                     }
                                 });
                                 ui.add_space(6.0);
 
-                                // Inline text template + quick opacity slider
-                                ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new("文案").size(11.5).color(p.text_secondary));
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut state.watermark.text_template)
-                                            .desired_width(292.0)
-                                            .hint_text("支持 {{user}} {{date}} {{time}} {{window}} {{id}}"),
-                                    );
-                                });
+                                // Inline text template OR PNG image scale row
+                                if state.watermark.style == WatermarkStyle::ImageWatermark {
+                                    ui.horizontal(|ui| {
+                                        ui.label(egui::RichText::new("大小").size(11.5).color(p.text_secondary));
+                                        let mut sc = (state.watermark.logo_scale * 100.0).round() as i32;
+                                        mac_slider(ui, &mut sc, 25, 250, "%", &p);
+                                        state.watermark.logo_scale = sc as f32 / 100.0;
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            if ui.small_button("上传 PNG…").clicked() {
+                                                if let Some(path) = rfd::FileDialog::new()
+                                                    .set_title("选择 PNG 水印图片")
+                                                    .add_filter("PNG / 图片", &["png", "jpg", "jpeg"])
+                                                    .pick_file()
+                                                {
+                                                    state.watermark.logo_path = Some(path);
+                                                    state.watermark.visible_enabled = true;
+                                                }
+                                            }
+                                        });
+                                    });
+                                } else {
+                                    ui.horizontal(|ui| {
+                                        ui.label(egui::RichText::new("文案").size(11.5).color(p.text_secondary));
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut state.watermark.text_template)
+                                                .desired_width(292.0)
+                                                .hint_text("支持 {{user}} {{date}} {{time}} {{window}} {{id}}"),
+                                        );
+                                    });
+                                }
                                 ui.add_space(5.0);
                                 ui.horizontal(|ui| {
                                     ui.label(egui::RichText::new("透明度").size(11.5).color(p.text_secondary));
                                     let mut pct = (state.watermark.opacity * 100.0).round() as i32;
-                                    mac_slider(ui, &mut pct, 8, 95, "%", &p);
+                                    mac_slider(ui, &mut pct, 8, 100, "%", &p);
                                     state.watermark.opacity = pct as f32 / 100.0;
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if ui.small_button("选 Logo…").clicked() {
+                                        if state.watermark.style != WatermarkStyle::ImageWatermark
+                                            && ui.small_button("上传 PNG…").clicked()
+                                        {
                                             if let Some(path) = rfd::FileDialog::new()
-                                                .add_filter("图片 Logo", &["png", "jpg", "jpeg"])
+                                                .set_title("选择 PNG 水印图片")
+                                                .add_filter("PNG / 图片", &["png", "jpg", "jpeg"])
                                                 .pick_file()
                                             {
                                                 state.watermark.logo_path = Some(path);
-                                                if matches!(state.watermark.style, WatermarkStyle::AntiAiTiled) {
-                                                    state.watermark.style = WatermarkStyle::CornerStamp;
-                                                }
+                                                state.watermark.style = WatermarkStyle::ImageWatermark;
                                                 state.watermark.visible_enabled = true;
                                             }
                                         }

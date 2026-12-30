@@ -1,7 +1,7 @@
 use crate::template::expand_template;
 use crate::{
-    FooterTheme, RegionWatermark, WatermarkAnchor, WatermarkBadgeStyle, WatermarkContext,
-    WatermarkSettings, WatermarkStyle,
+    FooterTheme, ImageWatermarkLayout, RegionWatermark, WatermarkAnchor, WatermarkBadgeStyle,
+    WatermarkContext, WatermarkSettings, WatermarkStyle,
 };
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use platform_api::{PhysicalRect, RgbaImage};
@@ -734,6 +734,134 @@ fn render_footer_frame(
     out
 }
 
+/// Renders a pure PNG image watermark (either Single anchor stamp or Anti-AI diagonal Tiled array).
+fn render_image_watermark_into(
+    target: &mut RgbaImage,
+    settings: &WatermarkSettings,
+    ctx: &WatermarkContext,
+    clip: Option<PhysicalRect>,
+) {
+    let Some(raw_logo) = settings.logo_path.as_deref().and_then(load_logo_cached) else {
+        return;
+    };
+
+    let scale = ctx.scale_factor.max(1.0);
+    let base_dim = (target.width.min(target.height) as f32).max(120.0);
+    let desired_h = match settings.image_layout {
+        ImageWatermarkLayout::Single => {
+            (base_dim * 0.16 * settings.logo_scale.clamp(0.2, 3.0))
+                .round()
+                .clamp(20.0, (target.height as f32 * 0.85).max(24.0)) as u32
+        }
+        ImageWatermarkLayout::Tiled => {
+            ((54.0 * scale) * settings.logo_scale.clamp(0.25, 2.5))
+                .round()
+                .clamp(20.0, 320.0) as u32
+        }
+    };
+    let stamp = resize_logo_to_height(&raw_logo, desired_h);
+    let op = settings.opacity.clamp(0.05, 1.0);
+
+    match settings.image_layout {
+        ImageWatermarkLayout::Single => {
+            let region = clip.unwrap_or_else(|| PhysicalRect::new(0, 0, target.width, target.height));
+            let margin = (22.0 * scale).round();
+            let hw = stamp.width as f32 * 0.5;
+            let hh = stamp.height as f32 * 0.5;
+
+            let cx = if clip.is_some() {
+                region.x as f32 + region.width as f32 * 0.5
+            } else {
+                match settings.anchor {
+                    WatermarkAnchor::TopLeft
+                    | WatermarkAnchor::MiddleLeft
+                    | WatermarkAnchor::BottomLeft => region.x as f32 + margin + hw,
+                    WatermarkAnchor::TopCenter
+                    | WatermarkAnchor::Center
+                    | WatermarkAnchor::BottomCenter => region.x as f32 + region.width as f32 * 0.5,
+                    WatermarkAnchor::TopRight
+                    | WatermarkAnchor::MiddleRight
+                    | WatermarkAnchor::BottomRight => {
+                        region.right() as f32 - margin - hw
+                    }
+                }
+            };
+            let cy = if clip.is_some() {
+                region.y as f32 + region.height as f32 * 0.5
+            } else {
+                match settings.anchor {
+                    WatermarkAnchor::TopLeft
+                    | WatermarkAnchor::TopCenter
+                    | WatermarkAnchor::TopRight => region.y as f32 + margin + hh,
+                    WatermarkAnchor::MiddleLeft
+                    | WatermarkAnchor::Center
+                    | WatermarkAnchor::MiddleRight => region.y as f32 + region.height as f32 * 0.5,
+                    WatermarkAnchor::BottomLeft
+                    | WatermarkAnchor::BottomCenter
+                    | WatermarkAnchor::BottomRight => {
+                        region.bottom() as f32 - margin - hh
+                    }
+                }
+            };
+
+            blit_stamp_rotated(
+                target,
+                &stamp,
+                cx,
+                cy,
+                settings.angle_deg,
+                1.0,
+                op,
+                clip,
+                None,
+            );
+        }
+        ImageWatermarkLayout::Tiled => {
+            let spacing_mul = settings.tile_spacing.clamp(0.55, 2.2);
+            let step_x = ((stamp.width as f32 * 1.48) * spacing_mul).max(48.0 * scale);
+            let step_y = ((stamp.height as f32 * 1.78) * spacing_mul).max(48.0 * scale);
+            let region = clip.unwrap_or_else(|| PhysicalRect::new(0, 0, target.width, target.height));
+            let mut rng = ChaCha8Rng::from_seed(seed_from_trace(&ctx.trace_id));
+
+            let cols = ((region.width as f32 / step_x).ceil() as i32) + 2;
+            let rows = ((region.height as f32 / step_y).ceil() as i32) + 2;
+
+            for row in -1..=rows {
+                let row_stagger = if row % 2 != 0 { step_x * 0.5 } else { 0.0 };
+                for col in -1..=cols {
+                    let mut cx = region.x as f32 + col as f32 * step_x + row_stagger;
+                    let mut cy = region.y as f32 + row as f32 * step_y;
+                    let mut angle = settings.angle_deg;
+                    let mut s_scale = 1.0f32;
+                    let mut tile_op = op;
+                    let mut chroma_seed = None;
+
+                    if settings.anti_ai_jitter {
+                        cx += rng.random_range(-step_x * 0.12..=step_x * 0.12);
+                        cy += rng.random_range(-step_y * 0.12..=step_y * 0.12);
+                        angle += rng.random_range(-4.5..=4.5);
+                        s_scale = rng.random_range(0.92..=1.08);
+                        tile_op = (op * rng.random_range(0.84..=1.16)).clamp(0.05, 1.0);
+                        chroma_seed = Some(rng.random::<u64>());
+                    }
+
+                    blit_stamp_rotated(
+                        target,
+                        &stamp,
+                        cx,
+                        cy,
+                        angle,
+                        s_scale,
+                        tile_op,
+                        clip,
+                        chroma_seed,
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Applies visible watermark(s) onto `img`, returning the watermarked output image.
 /// Note: `FooterFrame` extends the canvas height cleanly below the image; all other modes preserve dimensions.
 pub fn apply_visible_watermark(
@@ -753,6 +881,9 @@ pub fn apply_visible_watermark(
         match settings.style {
             WatermarkStyle::AntiAiTiled => {
                 render_tiled_into(&mut out, Some(img), settings, ctx, None);
+            }
+            WatermarkStyle::ImageWatermark => {
+                render_image_watermark_into(&mut out, settings, ctx, None);
             }
             WatermarkStyle::CornerStamp => {
                 render_corner_into(&mut out, Some(img), settings, ctx);
@@ -775,7 +906,7 @@ pub fn apply_visible_watermark(
         }
     }
 
-    // Per-region manual stamp boxes (e.g. drawn directly over ID cards / contracts)
+    // Per-region manual stamp boxes (e.g. drawn directly over ID cards / contracts; supports both text & PNG seal!)
     for reg in regions {
         let mut reg_settings = settings.clone();
         if !reg.text_override.trim().is_empty() {
@@ -783,7 +914,11 @@ pub fn apply_visible_watermark(
         }
         reg_settings.opacity = reg.opacity;
         reg_settings.angle_deg = reg.angle_deg;
-        render_tiled_into(&mut out, Some(img), &reg_settings, ctx, Some(reg.rect));
+        if settings.style == WatermarkStyle::ImageWatermark && settings.logo_path.is_some() {
+            render_image_watermark_into(&mut out, &reg_settings, ctx, Some(reg.rect));
+        } else {
+            render_tiled_into(&mut out, Some(img), &reg_settings, ctx, Some(reg.rect));
+        }
     }
 
     out
@@ -803,6 +938,9 @@ pub fn render_recording_watermark_overlay(
     match settings.style {
         WatermarkStyle::AntiAiTiled | WatermarkStyle::RegionStamp => {
             render_tiled_into(&mut overlay, None, settings, ctx, None);
+        }
+        WatermarkStyle::ImageWatermark => {
+            render_image_watermark_into(&mut overlay, settings, ctx, None);
         }
         WatermarkStyle::CornerStamp | WatermarkStyle::FooterFrame => {
             // In live video recordings (fixed frame dimensions), FooterFrame degrades gracefully to a BottomRight corner pill

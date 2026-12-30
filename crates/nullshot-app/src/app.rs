@@ -15,8 +15,8 @@ use crate::theme::{
 use crate::tray_hotkeys::{AppCommand, TrayAndHotkeys};
 use core_redact::{RedactionMode, RedactionOptions, RedactionRegion, render_redaction_patch};
 use core_watermark::{
-    BlindWatermarkResult, FooterTheme, MAX_BLIND_PAYLOAD_BYTES, WatermarkAnchor,
-    WatermarkBadgeStyle, WatermarkContext, WatermarkSettings, WatermarkStyle,
+    BlindWatermarkResult, FooterTheme, ImageWatermarkLayout, MAX_BLIND_PAYLOAD_BYTES,
+    WatermarkAnchor, WatermarkBadgeStyle, WatermarkContext, WatermarkSettings, WatermarkStyle,
     apply_visible_watermark, builtin_presets, expand_template, extract_blind_watermark_from_file,
     render_recording_watermark_overlay,
 };
@@ -1119,7 +1119,7 @@ impl NullShotApp {
 
                 ui.add_space(10.0);
 
-                // 3. Visible Watermark Styling & Custom PNG Logo
+                // 3. Visible Watermark Styling & Custom PNG Logo / Image Watermark
                 inset_group(ui, p, |ui| {
                     ui.add_space(8.0);
                     if segmented_control(
@@ -1127,7 +1127,8 @@ impl NullShotApp {
                         &mut self.watermark.style,
                         &[
                             ("抗 AI 平铺", WatermarkStyle::AntiAiTiled),
-                            ("角标 / Logo", WatermarkStyle::CornerStamp),
+                            ("PNG 图片", WatermarkStyle::ImageWatermark),
+                            ("角标", WatermarkStyle::CornerStamp),
                             ("底部 EXIF 栏", WatermarkStyle::FooterFrame),
                             ("区域盖印", WatermarkStyle::RegionStamp),
                         ],
@@ -1139,25 +1140,150 @@ impl NullShotApp {
                     ui.add_space(8.0);
                     inset_divider(ui, p);
 
-                    setting_row(
-                        ui,
-                        "明水印文案模板",
-                        Some("支持 {{user}} {{date}} {{time}} {{window}} {{id}} {{size}}"),
-                        p,
-                        |ui| {
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut self.watermark.text_template)
-                                        .desired_width(210.0),
-                                )
-                                .changed()
-                            {
-                                changed = true;
-                            }
-                        },
-                    );
+                    if self.watermark.style != WatermarkStyle::ImageWatermark {
+                        setting_row(
+                            ui,
+                            "明水印文案模板",
+                            Some("支持 {{user}} {{date}} {{time}} {{window}} {{id}} {{size}}"),
+                            p,
+                            |ui| {
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut self.watermark.text_template)
+                                            .desired_width(210.0),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            },
+                        );
+                    }
 
                     match self.watermark.style {
+                        WatermarkStyle::ImageWatermark => {
+                            let img_desc = self
+                                .watermark
+                                .logo_path
+                                .as_deref()
+                                .map(display_short_path)
+                                .unwrap_or_else(|| "未选择（请上传透明底 PNG Logo / 签名 / 印章）".into());
+                            setting_row(ui, "水印 PNG 图片", Some(&img_desc), p, |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if ui.button("上传 PNG…").clicked() {
+                                    if let Some(path) = rfd::FileDialog::new()
+                                        .set_title("选择 PNG 水印图片（推荐透明背景）")
+                                        .add_filter("PNG / 图片", &["png", "jpg", "jpeg"])
+                                        .pick_file()
+                                    {
+                                        self.watermark.logo_path = Some(path);
+                                        self.watermark.visible_enabled = true;
+                                        changed = true;
+                                    }
+                                }
+                                if self.watermark.logo_path.is_some() && ui.button("清除").clicked() {
+                                    self.watermark.logo_path = None;
+                                    changed = true;
+                                }
+                            });
+                            inset_divider(ui, p);
+                            setting_row(
+                                ui,
+                                "图片排布方式",
+                                Some("满屏平铺防盗图；单图模式适合品牌 Logo 或电子印章"),
+                                p,
+                                |ui| {
+                                    if segmented_control(
+                                        ui,
+                                        &mut self.watermark.image_layout,
+                                        &[
+                                            ("满屏斜向平铺", ImageWatermarkLayout::Tiled),
+                                            ("单图印章", ImageWatermarkLayout::Single),
+                                        ],
+                                        p,
+                                        false,
+                                    ) {
+                                        changed = true;
+                                    }
+                                },
+                            );
+                            inset_divider(ui, p);
+                            setting_row(ui, "图片大小", None, p, |ui| {
+                                let mut sc = (self.watermark.logo_scale * 100.0).round() as i32;
+                                let old = sc;
+                                mac_slider(ui, &mut sc, 25, 250, "%", p);
+                                if sc != old {
+                                    self.watermark.logo_scale = sc as f32 / 100.0;
+                                    changed = true;
+                                }
+                            });
+                            inset_divider(ui, p);
+                            setting_row(ui, "透明度", None, p, |ui| {
+                                let mut pct = (self.watermark.opacity * 100.0).round() as i32;
+                                let old = pct;
+                                mac_slider(ui, &mut pct, 6, 100, "%", p);
+                                if pct != old {
+                                    self.watermark.opacity = pct as f32 / 100.0;
+                                    changed = true;
+                                }
+                            });
+                            inset_divider(ui, p);
+                            setting_row(ui, "旋转角度", None, p, |ui| {
+                                let mut ang = self.watermark.angle_deg.round() as i32;
+                                let old = ang;
+                                mac_slider(ui, &mut ang, -60, 60, "°", p);
+                                if ang != old {
+                                    self.watermark.angle_deg = ang as f32;
+                                    changed = true;
+                                }
+                            });
+                            match self.watermark.image_layout {
+                                ImageWatermarkLayout::Tiled => {
+                                    inset_divider(ui, p);
+                                    setting_row(ui, "平铺间距", Some("数值越小越密集"), p, |ui| {
+                                        let mut sp = (self.watermark.tile_spacing * 100.0).round() as i32;
+                                        let old = sp;
+                                        mac_slider(ui, &mut sp, 60, 200, "%", p);
+                                        if sp != old {
+                                            self.watermark.tile_spacing = sp as f32 / 100.0;
+                                            changed = true;
+                                        }
+                                    });
+                                    inset_divider(ui, p);
+                                    setting_row(
+                                        ui,
+                                        "抗 AI 微随机扰动",
+                                        Some("每个 PNG 单元轻微抖动角度/缩放/色偏，防 AI 批量去水印"),
+                                        p,
+                                        |ui| {
+                                            if mac_toggle(ui, &mut self.watermark.anti_ai_jitter, p).changed() {
+                                                changed = true;
+                                            }
+                                        },
+                                    );
+                                }
+                                ImageWatermarkLayout::Single => {
+                                    inset_divider(ui, p);
+                                    setting_row(ui, "锚点位置", None, p, |ui| {
+                                        if segmented_control(
+                                            ui,
+                                            &mut self.watermark.anchor,
+                                            &[
+                                                ("左上", WatermarkAnchor::TopLeft),
+                                                ("右上", WatermarkAnchor::TopRight),
+                                                ("左下", WatermarkAnchor::BottomLeft),
+                                                ("右下", WatermarkAnchor::BottomRight),
+                                                ("居中", WatermarkAnchor::Center),
+                                            ],
+                                            p,
+                                            false,
+                                        ) {
+                                            changed = true;
+                                        }
+                                    });
+                                }
+                            }
+                        }
                         WatermarkStyle::AntiAiTiled | WatermarkStyle::RegionStamp => {
                             inset_divider(ui, p);
                             setting_row(ui, "透明度", None, p, |ui| {

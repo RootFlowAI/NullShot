@@ -1,0 +1,77 @@
+#ifndef NULLSHOT_MACOS_BRIDGE_H
+#define NULLSHOT_MACOS_BRIDGE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct {
+    uint8_t *data;
+    size_t len;
+    uint32_t width;
+    uint32_t height;
+    float scale_factor;
+    char *error;
+} NsImageBuffer;
+
+typedef struct {
+    int32_t x;
+    int32_t y;
+    uint32_t width;
+    uint32_t height;
+    uint8_t r;
+    uint8_t g;
+    uint8_t b;
+    uint8_t a;
+    bool fake_mosaic;
+} NsLiveRedaction;
+
+typedef struct {
+    bool is_recording;
+    bool is_paused;
+    uint64_t elapsed_ms;
+    uint64_t frames_written;
+} NsRecordingStatus;
+
+void ns_free_string(char *ptr);
+void ns_free_image_buffer(NsImageBuffer buf);
+
+bool ns_check_screen_permission(void);
+bool ns_request_screen_permission(void);
+
+char *ns_list_displays_json(void);
+char *ns_list_windows_json(void);
+
+NsImageBuffer ns_capture_display(uint32_t display_id);
+NsImageBuffer ns_capture_region(uint32_t display_id, float x, float y, float w, float h);
+
+bool ns_element_rect_at(float x, float y, float *out_x, float *out_y, float *out_w, float *out_h);
+
+char *ns_recognize_text_json(const uint8_t *rgba, uint32_t width, uint32_t height);
+char *ns_detect_barcodes_json(const uint8_t *rgba, uint32_t width, uint32_t height);
+
+bool ns_copy_png_to_clipboard(const uint8_t *png_bytes, size_t len);
+bool ns_copy_text_to_clipboard(const char *utf8_text);
+
+bool ns_inject_scroll(float logical_x, float logical_y, int32_t delta_lines);
+
+char *ns_start_mp4_recording(
+    uint32_t display_id,
+    float x,
+    float y,
+    float w,
+    float h,
+    uint32_t fps,
+    bool capture_audio,
+    const char *output_path,
+    const NsLiveRedaction *redactions,
+    size_t redaction_count
+);
+bool ns_pause_mp4_recording(void);
+bool ns_resume_mp4_recording(void);
+char *ns_stop_mp4_recording(void);
+NsRecordingStatus ns_mp4_recording_status(void);
+
+void ns_enhance_overlay_windows(void);
+
+#endif

@@ -1,0 +1,30 @@
+[package]
+name = "nullshot-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "nullshot"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+core-engine = { path = "../core-engine" }
+core-redact = { path = "../core-redact" }
+core-stitch = { path = "../core-stitch" }
+directories.workspace = true
+eframe = "0.38"
+egui = "0.38"
+global-hotkey = "0.11"
+platform-api = { path = "../platform-api" }
+rfd.workspace = true
+serde.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tray-icon = "0.29"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+platform-macos = { path = "../platform-macos" }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+platform-windows = { path = "../platform-windows" }

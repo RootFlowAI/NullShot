@@ -1,0 +1,15 @@
+[package]
+name = "platform-macos"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+core-engine = { path = "../core-engine" }
+core-redact = { path = "../core-redact" }
+platform-api = { path = "../platform-api" }
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[build-dependencies]
+cc = "1"

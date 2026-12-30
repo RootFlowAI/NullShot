@@ -1,0 +1,538 @@
+use core_engine::export_gif_animation;
+use core_redact::{RedactionMode, RedactionOptions, RedactionRegion, apply_redaction};
+use platform_api::{
+    BarcodeResult, DisplayInfo, OcrTextBlock, PlatformBackend, PlatformError, PlatformResult,
+    RecordingConfig, RecordingFormat, RecordingStatus, RgbaImage, WindowInfo,
+};
+use std::ffi::{CStr, CString};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[cfg(target_os = "macos")]
+mod ffi {
+    use std::ffi::c_char;
+
+    #[repr(C)]
+    pub struct NsImageBuffer {
+        pub data: *mut u8,
+        pub len: usize,
+        pub width: u32,
+        pub height: u32,
+        pub scale_factor: f32,
+        pub error: *mut c_char,
+    }
+
+    #[repr(C)]
+    pub struct NsLiveRedaction {
+        pub x: i32,
+        pub y: i32,
+        pub width: u32,
+        pub height: u32,
+        pub r: u8,
+        pub g: u8,
+        pub b: u8,
+        pub a: u8,
+        pub fake_mosaic: bool,
+    }
+
+    #[repr(C)]
+    pub struct NsRecordingStatus {
+        pub is_recording: bool,
+        pub is_paused: bool,
+        pub elapsed_ms: u64,
+        pub frames_written: u64,
+    }
+
+    unsafe extern "C" {
+        pub fn ns_free_string(ptr: *mut c_char);
+        pub fn ns_free_image_buffer(buf: NsImageBuffer);
+
+        pub fn ns_check_screen_permission() -> bool;
+        pub fn ns_request_screen_permission() -> bool;
+
+        pub fn ns_list_displays_json() -> *mut c_char;
+        pub fn ns_list_windows_json() -> *mut c_char;
+
+        pub fn ns_capture_display(display_id: u32) -> NsImageBuffer;
+        pub fn ns_capture_region(
+            display_id: u32,
+            x: f32,
+            y: f32,
+            w: f32,
+            h: f32,
+        ) -> NsImageBuffer;
+
+        pub fn ns_element_rect_at(
+            x: f32,
+            y: f32,
+            out_x: *mut f32,
+            out_y: *mut f32,
+            out_w: *mut f32,
+            out_h: *mut f32,
+        ) -> bool;
+
+        pub fn ns_recognize_text_json(rgba: *const u8, width: u32, height: u32) -> *mut c_char;
+        pub fn ns_detect_barcodes_json(rgba: *const u8, width: u32, height: u32) -> *mut c_char;
+
+        pub fn ns_copy_png_to_clipboard(png_bytes: *const u8, len: usize) -> bool;
+        pub fn ns_copy_text_to_clipboard(utf8_text: *const c_char) -> bool;
+
+        pub fn ns_inject_scroll(logical_x: f32, logical_y: f32, delta_lines: i32) -> bool;
+
+        pub fn ns_start_mp4_recording(
+            display_id: u32,
+            x: f32,
+            y: f32,
+            w: f32,
+            h: f32,
+            fps: u32,
+            capture_audio: bool,
+            output_path: *const c_char,
+            redactions: *const NsLiveRedaction,
+            redaction_count: usize,
+        ) -> *mut c_char;
+        pub fn ns_pause_mp4_recording() -> bool;
+        pub fn ns_resume_mp4_recording() -> bool;
+        pub fn ns_stop_mp4_recording() -> *mut c_char;
+        pub fn ns_mp4_recording_status() -> NsRecordingStatus;
+
+        pub fn ns_enhance_overlay_windows();
+    }
+}
+
+struct GifSession {
+    stop_flag: Arc<AtomicBool>,
+    pause_flag: Arc<AtomicBool>,
+    frames_written: Arc<AtomicU64>,
+    started_at: Instant,
+    output_path: PathBuf,
+    handle: Option<thread::JoinHandle<PlatformResult<PathBuf>>>,
+}
+
+pub struct MacOsPlatform {
+    active_mp4_path: Mutex<Option<PathBuf>>,
+    gif_session: Mutex<Option<GifSession>>,
+}
+
+impl Default for MacOsPlatform {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MacOsPlatform {
+    pub fn new() -> Self {
+        Self {
+            active_mp4_path: Mutex::new(None),
+            gif_session: Mutex::new(None),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn take_c_string(ptr: *mut std::ffi::c_char) -> Option<String> {
+        if ptr.is_null() {
+            return None;
+        }
+        let s = unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() };
+        unsafe { ffi::ns_free_string(ptr) };
+        Some(s)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn take_image_buffer(buf: ffi::NsImageBuffer) -> PlatformResult<RgbaImage> {
+        if !buf.error.is_null() {
+            let msg = unsafe { CStr::from_ptr(buf.error).to_string_lossy().into_owned() };
+            unsafe { ffi::ns_free_image_buffer(buf) };
+            return Err(PlatformError::CaptureFailed(msg));
+        }
+        if buf.data.is_null() || buf.len == 0 {
+            unsafe { ffi::ns_free_image_buffer(buf) };
+            return Err(PlatformError::CaptureFailed("empty capture buffer".into()));
+        }
+        let pixels = unsafe { std::slice::from_raw_parts(buf.data, buf.len).to_vec() };
+        let w = buf.width;
+        let h = buf.height;
+        let scale = buf.scale_factor;
+        unsafe { ffi::ns_free_image_buffer(buf) };
+        Ok(RgbaImage::new(w, h, pixels).with_scale(scale))
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl PlatformBackend for MacOsPlatform {
+    fn platform_name(&self) -> &'static str {
+        "macOS (ScreenCaptureKit + Apple Vision + VideoToolbox)"
+    }
+
+    fn check_screen_permission(&self) -> bool {
+        unsafe { ffi::ns_check_screen_permission() }
+    }
+
+    fn request_screen_permission(&self) -> bool {
+        unsafe { ffi::ns_request_screen_permission() }
+    }
+
+    fn displays(&self) -> PlatformResult<Vec<DisplayInfo>> {
+        let json = Self::take_c_string(unsafe { ffi::ns_list_displays_json() }).unwrap_or_default();
+        serde_json::from_str(&json).map_err(|e| PlatformError::CaptureFailed(e.to_string()))
+    }
+
+    fn windows(&self) -> PlatformResult<Vec<WindowInfo>> {
+        let json = Self::take_c_string(unsafe { ffi::ns_list_windows_json() }).unwrap_or_default();
+        serde_json::from_str(&json).map_err(|e| PlatformError::CaptureFailed(e.to_string()))
+    }
+
+    fn capture_display(&self, display_id: u32) -> PlatformResult<RgbaImage> {
+        let buf = unsafe { ffi::ns_capture_display(display_id) };
+        Self::take_image_buffer(buf)
+    }
+
+    fn capture_region(
+        &self,
+        display_id: u32,
+        logical_x: f32,
+        logical_y: f32,
+        logical_width: f32,
+        logical_height: f32,
+    ) -> PlatformResult<RgbaImage> {
+        let buf = unsafe {
+            ffi::ns_capture_region(
+                display_id,
+                logical_x,
+                logical_y,
+                logical_width,
+                logical_height,
+            )
+        };
+        Self::take_image_buffer(buf)
+    }
+
+    fn element_rect_at(&self, logical_x: f32, logical_y: f32) -> Option<(f32, f32, f32, f32)> {
+        let mut x = 0.0;
+        let mut y = 0.0;
+        let mut w = 0.0;
+        let mut h = 0.0;
+        let ok = unsafe { ffi::ns_element_rect_at(logical_x, logical_y, &mut x, &mut y, &mut w, &mut h) };
+        if ok {
+            Some((x, y, w, h))
+        } else {
+            None
+        }
+    }
+
+    fn recognize_text(&self, image: &RgbaImage) -> PlatformResult<Vec<OcrTextBlock>> {
+        let json = Self::take_c_string(unsafe {
+            ffi::ns_recognize_text_json(image.pixels.as_ptr(), image.width, image.height)
+        })
+        .unwrap_or_else(|| "[]".into());
+        serde_json::from_str(&json).map_err(|e| PlatformError::OcrFailed(e.to_string()))
+    }
+
+    fn detect_barcodes(&self, image: &RgbaImage) -> PlatformResult<Vec<BarcodeResult>> {
+        let json = Self::take_c_string(unsafe {
+            ffi::ns_detect_barcodes_json(image.pixels.as_ptr(), image.width, image.height)
+        })
+        .unwrap_or_else(|| "[]".into());
+        serde_json::from_str(&json).map_err(|e| PlatformError::OcrFailed(e.to_string()))
+    }
+
+    fn copy_image_to_clipboard(&self, png_bytes: &[u8]) -> PlatformResult<()> {
+        let ok = unsafe { ffi::ns_copy_png_to_clipboard(png_bytes.as_ptr(), png_bytes.len()) };
+        if ok {
+            Ok(())
+        } else {
+            Err(PlatformError::ClipboardFailed(
+                "failed to write PNG to NSPasteboard".into(),
+            ))
+        }
+    }
+
+    fn copy_text_to_clipboard(&self, text: &str) -> PlatformResult<()> {
+        let cstr = CString::new(text)
+            .map_err(|e| PlatformError::ClipboardFailed(e.to_string()))?;
+        let ok = unsafe { ffi::ns_copy_text_to_clipboard(cstr.as_ptr()) };
+        if ok {
+            Ok(())
+        } else {
+            Err(PlatformError::ClipboardFailed(
+                "failed to write text to NSPasteboard".into(),
+            ))
+        }
+    }
+
+    fn inject_scroll(&self, logical_x: f32, logical_y: f32, delta_lines: i32) -> PlatformResult<()> {
+        let ok = unsafe { ffi::ns_inject_scroll(logical_x, logical_y, delta_lines) };
+        if ok {
+            Ok(())
+        } else {
+            Err(PlatformError::CaptureFailed(
+                "failed to inject CGEvent scroll".into(),
+            ))
+        }
+    }
+
+    fn start_recording(&self, config: RecordingConfig) -> PlatformResult<()> {
+        match config.format {
+            RecordingFormat::Mp4 => {
+                let c_path = CString::new(config.output_path.to_string_lossy().as_ref())
+                    .map_err(|e| PlatformError::RecordingFailed(e.to_string()))?;
+                let c_redactions: Vec<ffi::NsLiveRedaction> = config
+                    .live_redactions
+                    .iter()
+                    .map(|z| ffi::NsLiveRedaction {
+                        x: z.rect.x,
+                        y: z.rect.y,
+                        width: z.rect.width,
+                        height: z.rect.height,
+                        r: z.rgba[0],
+                        g: z.rgba[1],
+                        b: z.rgba[2],
+                        a: z.rgba[3],
+                        fake_mosaic: z.fake_mosaic,
+                    })
+                    .collect();
+
+                let err_ptr = unsafe {
+                    ffi::ns_start_mp4_recording(
+                        config.display_id,
+                        config.logical_x,
+                        config.logical_y,
+                        config.logical_width,
+                        config.logical_height,
+                        config.fps,
+                        config.capture_system_audio,
+                        c_path.as_ptr(),
+                        if c_redactions.is_empty() {
+                            std::ptr::null()
+                        } else {
+                            c_redactions.as_ptr()
+                        },
+                        c_redactions.len(),
+                    )
+                };
+                if let Some(err_msg) = Self::take_c_string(err_ptr) {
+                    return Err(PlatformError::RecordingFailed(err_msg));
+                }
+                *self.active_mp4_path.lock().unwrap() = Some(config.output_path);
+                Ok(())
+            }
+            RecordingFormat::Gif => {
+                let mut guard = self.gif_session.lock().unwrap();
+                if guard.is_some() {
+                    return Err(PlatformError::RecordingFailed(
+                        "GIF recording already active".into(),
+                    ));
+                }
+                let stop_flag = Arc::new(AtomicBool::new(false));
+                let pause_flag = Arc::new(AtomicBool::new(false));
+                let frames_written = Arc::new(AtomicU64::new(0));
+                let stop_c = stop_flag.clone();
+                let pause_c = pause_flag.clone();
+                let count_c = frames_written.clone();
+                let out_path = config.output_path.clone();
+
+                let handle = thread::spawn(move || {
+                    let fps = config.fps.clamp(4, 15);
+                    let interval = Duration::from_millis((1000 / fps) as u64);
+                    let mut frames: Vec<RgbaImage> = Vec::new();
+                    let max_frames = 300usize; // ~25s @ 12fps cap for low memory
+
+                    while !stop_c.load(Ordering::Relaxed) && frames.len() < max_frames {
+                        let tick = Instant::now();
+                        if !pause_c.load(Ordering::Relaxed) {
+                            let buf = unsafe {
+                                ffi::ns_capture_region(
+                                    config.display_id,
+                                    config.logical_x,
+                                    config.logical_y,
+                                    config.logical_width,
+                                    config.logical_height,
+                                )
+                            };
+                            if let Ok(mut img) = Self::take_image_buffer(buf) {
+                                // Burn zero-info live redactions before GIF encoding
+                                for z in &config.live_redactions {
+                                    let reg = RedactionRegion::new(
+                                        z.rect,
+                                        RedactionOptions {
+                                            mode: if z.fake_mosaic {
+                                                RedactionMode::FakeMosaic
+                                            } else {
+                                                RedactionMode::SolidBlock
+                                            },
+                                            fill_color: z.rgba,
+                                            safe_padding_px: 0,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    apply_redaction(&mut img, &reg, true);
+                                }
+                                frames.push(img);
+                                count_c.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        let spent = tick.elapsed();
+                        if spent < interval {
+                            thread::sleep(interval - spent);
+                        }
+                    }
+
+                    let delay_cs = (100 / fps).max(4) as u16;
+                    let gif_bytes = export_gif_animation(&frames, delay_cs, 960)
+                        .map_err(|e| PlatformError::RecordingFailed(e.to_string()))?;
+                    std::fs::write(&out_path, gif_bytes)?;
+                    Ok(out_path)
+                });
+
+                *guard = Some(GifSession {
+                    stop_flag,
+                    pause_flag,
+                    frames_written,
+                    started_at: Instant::now(),
+                    output_path: config.output_path,
+                    handle: Some(handle),
+                });
+                Ok(())
+            }
+        }
+    }
+
+    fn pause_recording(&self) -> PlatformResult<()> {
+        if let Some(gif) = self.gif_session.lock().unwrap().as_ref() {
+            gif.pause_flag.store(true, Ordering::Relaxed);
+            return Ok(());
+        }
+        unsafe { ffi::ns_pause_mp4_recording() };
+        Ok(())
+    }
+
+    fn resume_recording(&self) -> PlatformResult<()> {
+        if let Some(gif) = self.gif_session.lock().unwrap().as_ref() {
+            gif.pause_flag.store(false, Ordering::Relaxed);
+            return Ok(());
+        }
+        unsafe { ffi::ns_resume_mp4_recording() };
+        Ok(())
+    }
+
+    fn stop_recording(&self) -> PlatformResult<PathBuf> {
+        if let Some(mut gif) = self.gif_session.lock().unwrap().take() {
+            gif.stop_flag.store(true, Ordering::Relaxed);
+            if let Some(handle) = gif.handle.take() {
+                return handle
+                    .join()
+                    .map_err(|_| PlatformError::RecordingFailed("gif thread panicked".into()))?;
+            }
+            return Ok(gif.output_path);
+        }
+
+        let path_opt = Self::take_c_string(unsafe { ffi::ns_stop_mp4_recording() });
+        let fallback = self.active_mp4_path.lock().unwrap().take();
+        path_opt
+            .map(PathBuf::from)
+            .or(fallback)
+            .ok_or_else(|| PlatformError::RecordingFailed("no active recording".into()))
+    }
+
+    fn recording_status(&self) -> RecordingStatus {
+        if let Some(gif) = self.gif_session.lock().unwrap().as_ref() {
+            return RecordingStatus {
+                is_recording: true,
+                is_paused: gif.pause_flag.load(Ordering::Relaxed),
+                elapsed_ms: gif.started_at.elapsed().as_millis() as u64,
+                frames_written: gif.frames_written.load(Ordering::Relaxed),
+                output_path: Some(gif.output_path.clone()),
+            };
+        }
+
+        let st = unsafe { ffi::ns_mp4_recording_status() };
+        RecordingStatus {
+            is_recording: st.is_recording,
+            is_paused: st.is_paused,
+            elapsed_ms: st.elapsed_ms,
+            frames_written: st.frames_written,
+            output_path: self.active_mp4_path.lock().unwrap().clone(),
+        }
+    }
+
+    fn enhance_overlay_windows(&self) {
+        unsafe { ffi::ns_enhance_overlay_windows() };
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use core_engine::{Annotation, CaptureSession};
+    use core_redact::{RedactionMode, RedactionOptions, RedactionRegion, detect_sensitive_blocks};
+
+    #[test]
+    fn end_to_end_apple_vision_ocr_and_auto_redaction_on_macos() {
+        let platform = MacOsPlatform::new();
+
+        // 1. Native display discovery via NSScreen / CoreGraphics
+        let displays = platform.displays().expect("should enumerate macOS displays");
+        assert!(!displays.is_empty(), "expected at least one display");
+
+        // 2. Render synthetic screenshot containing a leaked API key
+        let base = RgbaImage::from_solid(720, 140, [250, 250, 252, 255]);
+        let mut prep = CaptureSession::new(base);
+        prep.push_annotation(Annotation::Text {
+            x: 24.0,
+            y: 42.0,
+            content: "NullShot KEY sk-proj-9876543210abcdef123456".into(),
+            color: [18, 22, 30, 255],
+            font_size: 28.0,
+        });
+        let synthetic_screenshot = prep.render_flattened(false);
+
+        // 3. Run real Apple Vision offline OCR on Neural Engine
+        let blocks = platform
+            .recognize_text(&synthetic_screenshot)
+            .expect("Apple Vision OCR should succeed");
+        assert!(!blocks.is_empty(), "Apple Vision should detect rendered text");
+        let combined: String = blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>().join(" ");
+        assert!(
+            combined.contains("NullShot") || combined.contains("sk-proj"),
+            "Unexpected Vision OCR output: {combined}"
+        );
+
+        // 4. Auto-detect sensitive API key & apply zero-info FakeMosaic redaction
+        let matches = detect_sensitive_blocks(&blocks, 4);
+        assert!(
+            !matches.is_empty(),
+            "Sensitive detector should catch API key from Vision OCR output: {combined}"
+        );
+
+        let mut edit = CaptureSession::new(synthetic_screenshot);
+        for m in matches {
+            edit.push_annotation(Annotation::Redaction(RedactionRegion::new(
+                m.rect,
+                RedactionOptions {
+                    mode: RedactionMode::FakeMosaic,
+                    safe_padding_px: 4,
+                    max_length_jitter_px: 12,
+                    ..Default::default()
+                },
+            )));
+        }
+
+        // 5. After irreversible redaction, re-running Apple Vision OCR MUST NOT recover the API key!
+        let redacted_img = edit.render_flattened(true);
+        let after_blocks = platform
+            .recognize_text(&redacted_img)
+            .expect("post-redaction OCR should run");
+        let after_text: String = after_blocks
+            .iter()
+            .map(|b| b.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            !after_text.contains("9876543210"),
+            "Redacted API key must not be recoverable by OCR! Got: {after_text}"
+        );
+    }
+}

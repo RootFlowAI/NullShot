@@ -1,0 +1,9 @@
+[package]
+name = "core-stitch"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+platform-api = { path = "../platform-api" }
+rayon.workspace = true
+serde.workspace = true

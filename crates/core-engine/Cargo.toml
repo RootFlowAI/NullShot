@@ -1,0 +1,14 @@
+[package]
+name = "core-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ab_glyph.workspace = true
+core-redact = { path = "../core-redact" }
+gif.workspace = true
+image.workspace = true
+platform-api = { path = "../platform-api" }
+png.workspace = true
+serde.workspace = true
+thiserror.workspace = true

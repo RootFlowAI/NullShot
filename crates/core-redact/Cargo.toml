@@ -1,0 +1,11 @@
+[package]
+name = "core-redact"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+platform-api = { path = "../platform-api" }
+rand.workspace = true
+rand_chacha.workspace = true
+regex.workspace = true
+serde.workspace = true

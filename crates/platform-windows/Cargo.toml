@@ -1,0 +1,7 @@
+[package]
+name = "platform-windows"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+platform-api = { path = "../platform-api" }

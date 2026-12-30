@@ -1,0 +1,9 @@
+target/
+dist/
+*.app/
+.DS_Store
+*.log
+*.mp4
+*.gif
+*.png
+!assets/*.png

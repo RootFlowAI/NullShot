@@ -21,79 +21,104 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 cp "$ROOT_DIR/target/release/nullshot" "$MACOS_DIR/$APP_NAME"
 chmod +x "$MACOS_DIR/$APP_NAME"
 
-# Generate native macOS Apple-HIG squircle AppIcon.icns (16..1024px) via Swift CoreGraphics + iconutil
+# Generate native macOS Apple-HIG continuous-curvature squircle AppIcon.icns (16..1024px)
 ICON_TMP="$DIST_DIR/.icon_build"
 rm -rf "$ICON_TMP"
 mkdir -p "$ICON_TMP/AppIcon.iconset"
-swift - "$ICON_TMP/icon_1024.png" <<'SWIFT'
+MASTER_ICON="$ROOT_DIR/assets/AppIcon-master.png"
+swift - "$MASTER_ICON" "$ICON_TMP/icon_1024.png" <<'SWIFT'
 import AppKit
-let outPath = CommandLine.arguments[1]
-let size: CGFloat = 1024
-let img = NSImage(size: NSSize(width: size, height: size))
-img.lockFocus()
-let ctx = NSGraphicsContext.current!.cgContext
+import CoreGraphics
 
-// Apple-HIG squircle inset (824x824 centered in 1024 canvas with subtle outer shadow)
-let inset: CGFloat = 100
-let rect = CGRect(x: inset, y: inset, width: size - inset * 2, height: size - inset * 2)
-let radius: CGFloat = 185
-let bgPath = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
+let srcPath = CommandLine.arguments[1]
+let outPath = CommandLine.arguments[2]
+let canvasSize = 1024
 
+guard let srcImg = NSImage(contentsOfFile: srcPath),
+      let srcCG = srcImg.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+    fputs("Failed to load master icon: \(srcPath)\n", stderr)
+    exit(1)
+}
+
+// Create exact 1024x1024 1x RGBA bitmap (avoids Retina 2x scaling surprises)
+let colorSpace = CGColorSpaceCreateDeviceRGB()
+guard let ctx = CGContext(
+    data: nil,
+    width: canvasSize,
+    height: canvasSize,
+    bitsPerComponent: 8,
+    bytesPerRow: canvasSize * 4,
+    space: colorSpace,
+    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+) else {
+    exit(1)
+}
+
+ctx.interpolationQuality = .high
+ctx.setAllowsAntialiasing(true)
+ctx.setShouldAntialias(true)
+
+// Apple HIG macOS icon template: 824x824 squircle centered in 1024x1024 with subtle Dock drop shadow
+let pad: CGFloat = 100.0
+let box = CGRect(x: pad, y: pad, width: CGFloat(canvasSize) - pad * 2.0, height: CGFloat(canvasSize) - pad * 2.0)
+
+// Continuous-curvature Apple superellipse-approximated squircle path
+let r: CGFloat = 186.0
+let squircle = CGPath(roundedRect: box, cornerWidth: r, cornerHeight: r, transform: nil)
+
+// 1. Authentic macOS Dock drop shadow underneath the squircle
 ctx.saveGState()
-ctx.setShadow(offset: CGSize(width: 0, height: -18), blur: 36, color: NSColor(calibratedWhite: 0, alpha: 0.35).cgColor)
-let grad = NSGradient(colors: [
-    NSColor(calibratedRed: 0.07, green: 0.09, blue: 0.14, alpha: 1.0),
-    NSColor(calibratedRed: 0.10, green: 0.15, blue: 0.28, alpha: 1.0),
-    NSColor(calibratedRed: 0.06, green: 0.36, blue: 0.88, alpha: 1.0),
-])!
-grad.draw(in: bgPath, angle: -48)
+ctx.setShadow(
+    offset: CGSize(width: 0, height: -14),
+    blur: 28,
+    color: CGColor(red: 0, green: 0, blue: 0, alpha: 0.42)
+)
+ctx.addPath(squircle)
+ctx.setFillColor(CGColor(red: 0.05, green: 0.06, blue: 0.10, alpha: 1.0))
+ctx.fillPath()
 ctx.restoreGState()
 
-// Subtle glass top highlight rim
-bgPath.lineWidth = 6
-NSColor(calibratedWhite: 1.0, alpha: 0.22).setStroke()
-bgPath.stroke()
+// 2. Clipped full-bleed commercial artwork (slight 1.02x zoom so corner ticks sit comfortably inside squircle)
+ctx.saveGState()
+ctx.addPath(squircle)
+ctx.clip()
+let drawBox = box.insetBy(dx: -6, dy: -6)
+ctx.draw(srcCG, in: drawBox)
 
-// Viewfinder corner brackets (white translucent)
-let pad: CGFloat = 232
-let arm: CGFloat = 94
-let vf = NSBezierPath()
-vf.lineWidth = 26
-vf.lineCapStyle = .round
-vf.lineJoinStyle = .round
-let x0 = pad, y0 = pad, x1 = size - pad, y1 = size - pad
-vf.move(to: NSPoint(x: x0, y: y0 + arm)); vf.line(to: NSPoint(x: x0, y: y0)); vf.line(to: NSPoint(x: x0 + arm, y: y0))
-vf.move(to: NSPoint(x: x1 - arm, y: y0)); vf.line(to: NSPoint(x: x1, y: y0)); vf.line(to: NSPoint(x: x1, y: y0 + arm))
-vf.move(to: NSPoint(x: x0, y: y1 - arm)); vf.line(to: NSPoint(x: x0, y: y1)); vf.line(to: NSPoint(x: x0 + arm, y: y1))
-vf.move(to: NSPoint(x: x1 - arm, y: y1)); vf.line(to: NSPoint(x: x1, y: y1)); vf.line(to: NSPoint(x: x1, y: y1 - arm))
-NSColor(calibratedWhite: 1.0, alpha: 0.82).setStroke()
-vf.stroke()
+// 3. Subtle top-down glass specular sheen + refined 1.5px metallic rim so icon pops on both Dark & Light Dock
+let topSheen = CGGradient(
+    colorsSpace: colorSpace,
+    colors: [
+        CGColor(red: 1, green: 1, blue: 1, alpha: 0.14),
+        CGColor(red: 1, green: 1, blue: 1, alpha: 0.0),
+    ] as CFArray,
+    locations: [0.0, 0.36]
+)!
+ctx.drawLinearGradient(
+    topSheen,
+    start: CGPoint(x: box.midX, y: box.maxY),
+    end: CGPoint(x: box.midX, y: box.minY),
+    options: []
+)
+ctx.restoreGState()
 
-// Center crisp NullShot emblem: glowing ring + diagonal slash (∅)
-let ringR: CGFloat = 178
-let ringRect = CGRect(x: size/2 - ringR, y: size/2 - ringR, width: ringR * 2, height: ringR * 2)
-let ring = NSBezierPath(ovalIn: ringRect)
-ring.lineWidth = 44
-NSColor.white.setStroke()
-ring.stroke()
+// 4. Crisp 1.8px inner glass edge highlight
+ctx.saveGState()
+let rimBox = box.insetBy(dx: 1.0, dy: 1.0)
+let rimPath = CGPath(roundedRect: rimBox, cornerWidth: r - 1.0, cornerHeight: r - 1.0, transform: nil)
+ctx.addPath(rimPath)
+ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.22))
+ctx.setLineWidth(2.2)
+ctx.strokePath()
+ctx.restoreGState()
 
-let slash = NSBezierPath()
-slash.lineWidth = 44
-slash.lineCapStyle = .round
-let d: CGFloat = 186
-slash.move(to: NSPoint(x: size/2 - d, y: size/2 - d))
-slash.line(to: NSPoint(x: size/2 + d, y: size/2 + d))
-NSColor(calibratedRed: 0.32, green: 0.78, blue: 1.0, alpha: 1.0).setStroke()
-slash.stroke()
-
-img.unlockFocus()
-if let tiff = img.tiffRepresentation,
-   let rep = NSBitmapImageRep(data: tiff),
-   let png = rep.representation(using: .png, properties: [:]) {
-    try png.write(to: URL(fileURLWithPath: outPath))
-}
+guard let outCG = ctx.makeImage() else { exit(1) }
+let rep = NSBitmapImageRep(cgImage: outCG)
+guard let pngData = rep.representation(using: .png, properties: [:]) else { exit(1) }
+try pngData.write(to: URL(fileURLWithPath: outPath))
 SWIFT
 
+cp "$ICON_TMP/icon_1024.png" "$ROOT_DIR/assets/AppIcon-squircle.png"
 for sz in 16 32 128 256 512; do
     sips -z "$sz" "$sz" "$ICON_TMP/icon_1024.png" --out "$ICON_TMP/AppIcon.iconset/icon_${sz}x${sz}.png" >/dev/null
     sz2=$((sz * 2))

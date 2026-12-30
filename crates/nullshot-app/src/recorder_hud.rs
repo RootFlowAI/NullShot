@@ -1,5 +1,5 @@
 use crate::icons::{IconKind, draw_icon};
-use crate::theme::{palette, pill_button};
+use crate::theme::overlay_palette;
 use egui::{Color32, CornerRadius, Sense, Stroke, StrokeKind, Vec2, ViewportBuilder, ViewportCommand, ViewportId};
 use platform_api::{PlatformBackend, RecordingFormat};
 use std::sync::Arc;
@@ -44,21 +44,21 @@ pub fn show_recording_hud(
         ui.painter().rect_filled(
             rect,
             CornerRadius::same(14),
-            Color32::from_rgba_unmultiplied(16, 19, 27, 244),
+            overlay_palette::HUD_GLASS_BG,
         );
         ui.painter().rect_stroke(
             rect.shrink(0.5),
             CornerRadius::same(14),
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(239, 68, 68, 120)),
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(235, 64, 52, 110)),
             StrokeKind::Inside,
         );
 
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(14.0, 6.0))), |ui| {
             ui.horizontal_centered(|ui| {
                 let dot_color = if st.is_paused {
-                    palette::ACCENT_AMBER
+                    Color32::from_rgb(245, 158, 11)
                 } else {
-                    palette::ACCENT_RED
+                    overlay_palette::APPLE_RED
                 };
                 let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                 ui.painter().circle_filled(dot_rect.center(), 4.2, dot_color);
@@ -79,13 +79,13 @@ pub fn show_recording_hud(
                 );
                 ui.label(
                     egui::RichText::new(format!("{fmt} · {}f", st.frames_written))
-                        .color(palette::TEXT_SECONDARY)
+                        .color(overlay_palette::TEXT_LIGHT_SECONDARY)
                         .size(11.5),
                 );
 
                 if hud.live_redaction_count > 0 {
                     let (ic, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
-                    draw_icon(ui.painter(), ic, IconKind::AutoShield, palette::ACCENT_EMERALD);
+                    draw_icon(ui.painter(), ic, IconKind::AutoShield, overlay_palette::APPLE_GREEN);
                     ui.label(
                         egui::RichText::new(format!("{}", hud.live_redaction_count))
                             .color(Color32::from_rgb(110, 231, 183))
@@ -94,24 +94,24 @@ pub fn show_recording_hud(
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if pill_button(
-                        ui,
-                        egui::RichText::new("停止").size(11.5).strong(),
-                        palette::ACCENT_RED,
-                        Color32::WHITE,
-                    )
-                    .clicked()
+                    if ui
+                        .add(
+                            egui::Button::new(egui::RichText::new("停止").size(11.5).strong().color(Color32::WHITE))
+                                .fill(overlay_palette::APPLE_RED)
+                                .corner_radius(CornerRadius::same(7)),
+                        )
+                        .clicked()
                     {
                         action = RecordHudAction::Stop;
                     }
                     let pause_txt = if st.is_paused { "继续" } else { "暂停" };
-                    if pill_button(
-                        ui,
-                        egui::RichText::new(pause_txt).size(11.5),
-                        palette::BG_SURFACE_HOVER,
-                        Color32::WHITE,
-                    )
-                    .clicked()
+                    if ui
+                        .add(
+                            egui::Button::new(egui::RichText::new(pause_txt).size(11.5).color(Color32::WHITE))
+                                .fill(Color32::from_rgb(46, 46, 52))
+                                .corner_radius(CornerRadius::same(7)),
+                        )
+                        .clicked()
                     {
                         action = RecordHudAction::TogglePause;
                     }

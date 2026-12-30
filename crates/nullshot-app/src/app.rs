@@ -6,20 +6,32 @@ use crate::pin_window::{PinWindow, show_pin_window};
 use crate::recorder_hud::{ActiveRecordingHud, RecordHudAction, show_recording_hud};
 use crate::scroll_capture::{ActiveScrollSession, ScrollHudAction, show_scroll_hud};
 use crate::theme::{
-    apply_global_style, draw_brand_emblem, draw_kbd_pill, mac_toggle, palette, pill_button,
-    segmented_control, slim_int_slider,
+    Appearance, Palette, apply_global_style, inset_divider, inset_group, mac_slider, mac_toggle,
+    segmented_control, setting_row,
 };
 use crate::tray_hotkeys::{AppCommand, TrayAndHotkeys};
-use core_redact::RedactionMode;
-use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2, ViewportCommand};
-use platform_api::{PlatformBackend, RecordingConfig, RecordingFormat};
+use core_redact::{RedactionMode, RedactionOptions, RedactionRegion, render_redaction_patch};
+use egui::{
+    Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, TextureHandle,
+    TextureOptions, Vec2, ViewportCommand,
+};
+use platform_api::{PhysicalRect, PlatformBackend, RecordingConfig, RecordingFormat, RgbaImage};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tracing::{error, info};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NavTab {
+    Redaction,
+    Recording,
+    General,
+}
+
 pub struct NullShotApp {
     platform: Arc<dyn PlatformBackend>,
     tray_hotkeys: TrayAndHotkeys,
+    appearance: Appearance,
+    active_tab: NavTab,
     hub_visible: bool,
     overlay: Option<CaptureOverlayState>,
     pins: Vec<PinWindow>,
@@ -32,16 +44,22 @@ pub struct NullShotApp {
     record_format: RecordingFormat,
     last_message: String,
     recent_outputs: Vec<String>,
+    /// Live miniature visual preview of the currently selected Anti-AI redaction mode.
+    preview_cache_key: Option<(RedactionMode, u32)>,
+    preview_tex: Option<TextureHandle>,
 }
 
 impl NullShotApp {
     pub fn new(cc: &eframe::CreationContext<'_>, platform: Arc<dyn PlatformBackend>) -> Self {
-        apply_global_style(&cc.egui_ctx);
+        let appearance = Appearance::Light;
+        apply_global_style(&cc.egui_ctx, appearance);
         let tray_hotkeys = TrayAndHotkeys::init(cc.egui_ctx.clone());
 
         Self {
             platform,
             tray_hotkeys,
+            appearance,
+            active_tab: NavTab::Redaction,
             hub_visible: true,
             overlay: None,
             pins: Vec::new(),
@@ -52,21 +70,23 @@ impl NullShotApp {
             record_fps: 30,
             record_audio: false,
             record_format: RecordingFormat::Mp4,
-            last_message: "就绪 · 快捷键 ⌘⇧A 截图，关闭主窗口后自动常驻菜单栏".into(),
+            last_message: "就绪 · 关闭窗口后自动常驻菜单栏".into(),
             recent_outputs: Vec::new(),
+            preview_cache_key: None,
+            preview_tex: None,
         }
     }
 
     fn push_history(&mut self, msg: String) {
         self.last_message = msg.clone();
         self.recent_outputs.insert(0, msg);
-        self.recent_outputs.truncate(5);
+        self.recent_outputs.truncate(6);
     }
 
     fn launch_capture(&mut self, ctx: &egui::Context, intent: CaptureIntent) {
         if !self.platform.check_screen_permission() {
             self.platform.request_screen_permission();
-            self.last_message = "请在「系统设置 → 隐私与安全性 → 录屏与系统录音」中启用 NullShot".into();
+            self.last_message = "请在系统设置中授予 NullShot 屏幕录制权限".into();
             return;
         }
         let displays = match self.platform.displays() {
@@ -152,26 +172,25 @@ impl NullShotApp {
     }
 
     fn render_active_overlays(&mut self, ctx: &egui::Context) {
-        // 1. Capture Overlay
         if let Some(mut overlay) = self.overlay.take() {
             match show_capture_overlay(ctx, &mut overlay, &self.platform) {
                 OverlayOutcome::Active => {
                     self.overlay = Some(overlay);
                 }
                 OverlayOutcome::Cancelled => {
-                    self.last_message = "已取消截图，GPU 缓存已立即释放".into();
+                    self.last_message = "已取消截图".into();
                 }
                 OverlayOutcome::CopiedToClipboard(msg) => {
                     self.push_history(msg);
                 }
                 OverlayOutcome::SavedToFile(path) => {
-                    self.push_history(format!("已保存无痕净图: {path}"));
+                    self.push_history(format!("已保存: {path}"));
                 }
                 OverlayOutcome::PinImage { image, pos } => {
                     let id = self.next_pin_id;
                     self.next_pin_id += 1;
                     self.pins.push(PinWindow::new(id, image, pos));
-                    self.push_history(format!("已创建置顶贴图 #{id}"));
+                    self.push_history(format!("已贴图 #{id}"));
                     self.platform.enhance_overlay_windows();
                 }
                 OverlayOutcome::StartScroll {
@@ -193,11 +212,11 @@ impl NullShotApp {
                     ) {
                         Ok(s) => {
                             self.scroll_session = Some(s);
-                            self.last_message = "滚动截图采集中：请向下滚动目标窗口".into();
+                            self.last_message = "滚动截图采集中...".into();
                             self.platform.enhance_overlay_windows();
                         }
                         Err(e) => {
-                            self.last_message = format!("启动滚动截图失败: {e}");
+                            self.last_message = format!("滚动截图启动失败: {e}");
                         }
                     }
                 }
@@ -244,11 +263,9 @@ impl NullShotApp {
             }
         }
 
-        // 2. Pin Windows
         let platform = self.platform.clone();
         self.pins.retain_mut(|pin| show_pin_window(ctx, pin, &platform));
 
-        // 3. Scrolling Capture HUD
         if let Some(scroll) = self.scroll_session.take() {
             match show_scroll_hud(ctx, &scroll) {
                 ScrollHudAction::Continue => {
@@ -276,7 +293,7 @@ impl NullShotApp {
                                 is_primary: true,
                             });
                         self.push_history(format!(
-                            "长图拼接完成 ({}×{} px)",
+                            "长图完成 ({}×{} px)",
                             stitched.width, stitched.height
                         ));
                         self.overlay = Some(CaptureOverlayState::new_stitched_editor(
@@ -289,7 +306,6 @@ impl NullShotApp {
             }
         }
 
-        // 4. Hardware Screen Recording HUD
         if let Some(hud) = self.recording_hud.take() {
             match show_recording_hud(ctx, &hud, &self.platform) {
                 RecordHudAction::Continue => {
@@ -315,6 +331,41 @@ impl NullShotApp {
             }
         }
     }
+
+    fn ensure_redaction_preview(&mut self, ctx: &egui::Context) {
+        let key = (self.default_redact.mode, self.default_redact.block_size);
+        if self.preview_cache_key == Some(key) && self.preview_tex.is_some() {
+            return;
+        }
+        let bg = match self.appearance {
+            Appearance::Light => [246, 247, 250, 255],
+            Appearance::Dark => [40, 42, 48, 255],
+        };
+        let base = RgbaImage::from_solid(180, 28, bg);
+        let region = RedactionRegion::with_nonce(
+            PhysicalRect::new(6, 4, 168, 20),
+            RedactionOptions {
+                mode: self.default_redact.mode,
+                block_size: (self.default_redact.block_size / 2).max(5),
+                fill_color: [28, 30, 36, 255],
+                safe_padding_px: 0,
+                max_length_jitter_px: 0,
+            },
+            [7u8; 32],
+        );
+        if let Some((_, patch)) = render_redaction_patch(&base, &region, false) {
+            let color_img = ColorImage::from_rgba_unmultiplied(
+                [patch.width as usize, patch.height as usize],
+                &patch.pixels,
+            );
+            self.preview_tex = Some(ctx.load_texture(
+                "ns_redact_live_sample",
+                color_img,
+                TextureOptions::NEAREST,
+            ));
+            self.preview_cache_key = Some(key);
+        }
+    }
 }
 
 impl eframe::App for NullShotApp {
@@ -336,421 +387,429 @@ impl eframe::App for NullShotApp {
             return;
         }
 
+        let p = Palette::for_appearance(self.appearance);
+
+        // ── Left Native macOS Sidebar ────────────────────────────────────────
+        egui::Panel::left("nullshot_sidebar")
+            .exact_size(184.0)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.sidebar_bg)
+                    .stroke(Stroke::new(0.8, p.border))
+                    .inner_margin(egui::Margin {
+                        left: 12,
+                        right: 12,
+                        top: 10,
+                        bottom: 12,
+                    }),
+            )
+            .show(ui, |ui| {
+                // Draggable traffic-light top strip
+                let drag_r = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), 28.0));
+                if ui.interact(drag_r, ui.scope_id().with("sb_drag"), Sense::drag()).drag_started() {
+                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                }
+                ui.add_space(32.0);
+
+                // Quiet section header: 快速捕获
+                sidebar_section_label(ui, "快速捕获", &p);
+                ui.add_space(4.0);
+
+                if sidebar_action_row(ui, IconKind::Rect, "截图", "⌘⇧A", &p) {
+                    self.launch_capture(&ctx, CaptureIntent::Standard);
+                }
+                if sidebar_action_row(ui, IconKind::ScrollCapture, "滚动截图", "⌘⇧S", &p) {
+                    self.launch_capture(&ctx, CaptureIntent::ScrollCapture);
+                }
+                if sidebar_action_row(ui, IconKind::Record, "录屏", "⌘⇧R", &p) {
+                    self.launch_capture(&ctx, CaptureIntent::Record(self.record_format));
+                }
+                if sidebar_action_row(ui, IconKind::Ocr, "提取文本", "⌘⇧O", &p) {
+                    self.launch_capture(&ctx, CaptureIntent::QuickOcr);
+                }
+
+                ui.add_space(12.0);
+                sidebar_section_label(ui, "偏好设置", &p);
+                ui.add_space(4.0);
+
+                if sidebar_nav_row(ui, IconKind::AutoShield, "防 AI 打码", self.active_tab == NavTab::Redaction, &p) {
+                    self.active_tab = NavTab::Redaction;
+                }
+                if sidebar_nav_row(ui, IconKind::Record, "录屏与长图", self.active_tab == NavTab::Recording, &p) {
+                    self.active_tab = NavTab::Recording;
+                }
+                if sidebar_nav_row(ui, IconKind::Sliders, "通用与权限", self.active_tab == NavTab::General, &p) {
+                    self.active_tab = NavTab::General;
+                }
+
+                // Bottom footer inside sidebar: Appearance switch + Hide to menu bar
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    ui.horizontal(|ui| {
+                        let (theme_r, theme_resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+                        if theme_resp.hovered() {
+                            ui.painter().rect_filled(theme_r, 6.0, p.row_hover);
+                        }
+                        draw_icon(ui.painter(), theme_r, IconKind::SunMoon, p.text_secondary);
+                        if theme_resp.on_hover_text("切换浅色 / 深色外观").clicked() {
+                            self.appearance = match self.appearance {
+                                Appearance::Light => Appearance::Dark,
+                                Appearance::Dark => Appearance::Light,
+                            };
+                            self.preview_cache_key = None;
+                            apply_global_style(&ctx, self.appearance);
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let (hide_r, hide_resp) = ui.allocate_exact_size(Vec2::new(92.0, 24.0), Sense::click());
+                            if hide_resp.hovered() {
+                                ui.painter().rect_filled(hide_r, 6.0, p.row_hover);
+                            }
+                            ui.painter().text(
+                                hide_r.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "收起到菜单栏",
+                                FontId::proportional(11.5),
+                                p.text_secondary,
+                            );
+                            if hide_resp.clicked() {
+                                self.hub_visible = false;
+                                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                            }
+                        });
+                    });
+                });
+            });
+
+        // ── Right Native Content Pane ────────────────────────────────────────
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(palette::BG_CANVAS)
+                    .fill(p.content_bg)
                     .inner_margin(egui::Margin {
-                        left: 22,
-                        right: 22,
+                        left: 24,
+                        right: 24,
                         top: 10,
                         bottom: 16,
                     }),
             )
             .show(ui, |ui| {
-                // ── Seamless macOS Draggable Titlebar Strip (Traffic lights sit cleanly at top-left) ──
-                let title_rect = Rect::from_min_size(
-                    ui.cursor().min,
-                    Vec2::new(ui.available_width(), 28.0),
-                );
-                let title_drag = ui.interact(
-                    title_rect,
-                    ui.scope_id().with("hub_titlebar_drag"),
-                    Sense::drag(),
-                );
-                if title_drag.drag_started() {
+                // Top draggable header bar
+                let drag_r = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), 24.0));
+                if ui.interact(drag_r, ui.scope_id().with("main_drag"), Sense::drag()).drag_started() {
                     ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                 }
-                ui.add_space(28.0);
+                ui.add_space(16.0);
 
-                // ── Top Brand Bar ────────────────────────────────────────────
-                let has_perm = self.platform.check_screen_permission();
-                ui.horizontal(|ui| {
-                    let (logo_rect, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
-                    draw_brand_emblem(ui.painter(), logo_rect);
-
-                    ui.add_space(4.0);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("NullShot")
-                                    .size(18.0)
-                                    .strong()
-                                    .color(palette::TEXT_PRIMARY),
-                            );
-                            egui::Frame::new()
-                                .fill(Color32::from_rgb(28, 33, 45))
-                                .corner_radius(CornerRadius::same(5))
-                                .inner_margin(egui::Margin::symmetric(6, 1))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        egui::RichText::new("v0.2")
-                                            .monospace()
-                                            .size(10.0)
-                                            .color(palette::TEXT_SECONDARY),
-                                    );
-                                });
-                        });
-                        ui.label(
-                            egui::RichText::new("Instant capture. Zero trace.")
-                                .size(11.5)
-                                .color(palette::TEXT_MUTED),
-                        );
-                    });
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if pill_button(
-                            ui,
-                            egui::RichText::new("收起到菜单栏").size(11.5),
-                            palette::BG_SURFACE,
-                            palette::TEXT_SECONDARY,
-                        )
-                        .clicked()
-                        {
-                            self.hub_visible = false;
-                            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-                        }
-
-                        if has_perm {
-                            // Fixed exact-size compact status pill (never stretches across top bar)
-                            let (pill_r, _) = ui.allocate_exact_size(Vec2::new(82.0, 26.0), Sense::hover());
-                            ui.painter().rect_filled(
-                                pill_r,
-                                CornerRadius::same(8),
-                                Color32::from_rgba_unmultiplied(16, 185, 129, 20),
-                            );
-                            ui.painter().rect_stroke(
-                                pill_r,
-                                CornerRadius::same(8),
-                                Stroke::new(1.0, Color32::from_rgba_unmultiplied(16, 185, 129, 60)),
-                                StrokeKind::Inside,
-                            );
-                            ui.painter().circle_filled(
-                                Pos2::new(pill_r.left() + 13.0, pill_r.center().y),
-                                3.2,
-                                palette::ACCENT_EMERALD,
-                            );
-                            ui.painter().text(
-                                Pos2::new(pill_r.left() + 23.0, pill_r.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                "权限就绪",
-                                FontId::proportional(11.5),
-                                Color32::from_rgb(110, 231, 183),
-                            );
-                        } else if pill_button(
-                            ui,
-                            egui::RichText::new("授予录屏权限").size(11.5).strong(),
-                            Color32::from_rgb(180, 110, 18),
-                            Color32::WHITE,
-                        )
-                        .clicked()
-                        {
-                            self.platform.request_screen_permission();
-                        }
-                    });
-                });
-
-                ui.add_space(14.0);
-
-                // ── 4 Primary Action Tiles ───────────────────────────────────
-                ui.columns(4, |cols| {
-                    if action_tile(
-                        &mut cols[0],
-                        IconKind::Rect,
-                        palette::ACCENT_BLUE,
-                        "截图与标注",
-                        "窗口吸附 · 贴图",
-                        "⌘ ⇧ A",
-                    ) {
-                        self.launch_capture(&ctx, CaptureIntent::Standard);
-                    }
-                    if action_tile(
-                        &mut cols[1],
-                        IconKind::ScrollCapture,
-                        palette::ACCENT_EMERALD,
-                        "滚动长截图",
-                        "自动剔除固定栏",
-                        "⌘ ⇧ S",
-                    ) {
-                        self.launch_capture(&ctx, CaptureIntent::ScrollCapture);
-                    }
-                    if action_tile(
-                        &mut cols[2],
-                        IconKind::Record,
-                        palette::ACCENT_RED,
-                        "硬件录屏",
-                        "实时防 AI 遮挡",
-                        "⌘ ⇧ R",
-                    ) {
-                        self.launch_capture(&ctx, CaptureIntent::Record(self.record_format));
-                    }
-                    if action_tile(
-                        &mut cols[3],
-                        IconKind::Ocr,
-                        palette::ACCENT_VIOLET,
-                        "离线 OCR",
-                        "Apple Vision 引擎",
-                        "⌘ ⇧ O",
-                    ) {
-                        self.launch_capture(&ctx, CaptureIntent::QuickOcr);
-                    }
-                });
-
-                ui.add_space(12.0);
-
-                // ── Full-Width Anti-AI Redaction Engine Card ─────────────────
-                surface_card(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let (icon_r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-                        draw_icon(ui.painter(), icon_r, IconKind::AutoShield, palette::ACCENT_EMERALD);
-                        ui.label(
-                            egui::RichText::new("防 AI 不可逆打码引擎")
-                                .strong()
-                                .size(13.0)
-                                .color(palette::TEXT_PRIMARY),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            egui::Frame::new()
-                                .fill(Color32::from_rgba_unmultiplied(16, 185, 129, 18))
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(egui::Margin::symmetric(8, 2))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        egui::RichText::new("零互信息 · 元数据净化")
-                                            .size(10.5)
-                                            .color(Color32::from_rgb(110, 231, 183)),
-                                    );
-                                });
-                        });
-                    });
-
-                    ui.add_space(10.0);
-
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new("默认打码")
-                                .size(12.0)
-                                .color(palette::TEXT_SECONDARY),
-                        );
-                        ui.add_space(10.0);
-                        segmented_control(
-                            ui,
-                            &mut self.default_redact.mode,
-                            &[
-                                ("伪马赛克", RedactionMode::FakeMosaic),
-                                ("无痕擦除", RedactionMode::SmartErase),
-                                ("伪磨砂", RedactionMode::FrostedNoise),
-                                ("语义斜纹", RedactionMode::SemanticMask),
-                                ("纯色黑块", RedactionMode::SolidBlock),
-                            ],
-                            true,
-                        );
-                    });
-
-                    ui.add_space(8.0);
-                    subtle_divider(ui);
-                    ui.add_space(8.0);
-
-                    // Clean 2-column grid with explicit 20px center gutter so left & right never collide
-                    let col_w = ((ui.available_width() - 24.0) * 0.5).max(160.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 24.0;
-                        ui.allocate_ui(Vec2::new(col_w, 24.0), |ui| {
+                // Permission inline notice ONLY when missing (zero clutter when granted!)
+                if !self.platform.check_screen_permission() {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 24))
+                        .corner_radius(CornerRadius::same(9))
+                        .stroke(Stroke::new(0.8, Color32::from_rgba_unmultiplied(217, 119, 6, 90)))
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    egui::RichText::new("OCR 防漏字吸附")
+                                    egui::RichText::new("需要授予 macOS 屏幕录制权限才能截屏与录屏")
                                         .size(12.0)
-                                        .color(palette::TEXT_SECONDARY),
+                                        .color(p.amber),
                                 );
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    mac_toggle(ui, &mut self.default_redact.snap_to_ocr);
+                                    if ui.button("去授权").clicked() {
+                                        self.platform.request_screen_permission();
+                                    }
                                 });
                             });
                         });
-                        ui.allocate_ui(Vec2::new(col_w, 24.0), |ui| {
-                            slim_int_slider(
-                                ui,
-                                "安全边距",
-                                &mut self.default_redact.safe_padding_px,
-                                0,
-                                10,
-                                " px",
-                            );
-                        });
-                    });
+                    ui.add_space(12.0);
+                }
 
-                    ui.add_space(6.0);
+                match self.active_tab {
+                    NavTab::Redaction => self.render_redaction_tab(ui, &ctx, &p),
+                    NavTab::Recording => self.render_recording_tab(ui, &p),
+                    NavTab::General => self.render_general_tab(ui, &p),
+                }
 
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 24.0;
-                        ui.allocate_ui(Vec2::new(col_w, 24.0), |ui| {
-                            let mut jitter = self.default_redact.length_jitter_px as i32;
-                            slim_int_slider(ui, "长度扰动", &mut jitter, 0, 36, " px");
-                            self.default_redact.length_jitter_px = jitter.max(0) as u32;
-                        });
-                        ui.allocate_ui(Vec2::new(col_w, 24.0), |ui| {
-                            let mut block = self.default_redact.block_size as i32;
-                            slim_int_slider(ui, "马赛克颗粒", &mut block, 8, 28, " px");
-                            self.default_redact.block_size = block.max(6) as u32;
-                        });
-                    });
-                });
-
-                ui.add_space(10.0);
-
-                // ── Full-Width Hardware Screen Recording Card ────────────────
-                surface_card(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let (icon_r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-                        draw_icon(ui.painter(), icon_r, IconKind::Record, palette::ACCENT_RED);
-                        ui.label(
-                            egui::RichText::new("录屏输出")
-                                .strong()
-                                .size(13.0)
-                                .color(palette::TEXT_PRIMARY),
-                        );
-                        ui.add_space(10.0);
-                        segmented_control(
-                            ui,
-                            &mut self.record_format,
-                            &[
-                                ("MP4 硬件", RecordingFormat::Mp4),
-                                ("GIF 动图", RecordingFormat::Gif),
-                            ],
-                            false,
-                        );
-                        ui.add_space(10.0);
-                        segmented_control(
-                            ui,
-                            &mut self.record_fps,
-                            &[("15", 15), ("30", 30), ("60", 60)],
-                            false,
-                        );
-                        ui.label(
-                            egui::RichText::new("FPS")
-                                .monospace()
-                                .size(10.5)
-                                .color(palette::TEXT_MUTED),
-                        );
-
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            mac_toggle(ui, &mut self.record_audio);
-                            ui.label(
-                                egui::RichText::new("系统音频")
-                                    .size(12.0)
-                                    .color(palette::TEXT_SECONDARY),
-                            );
-                        });
-                    });
-                });
-
-                ui.add_space(12.0);
-
-                // ── Subtle Footer Status & Recent Log ────────────────────────
-                ui.horizontal(|ui| {
-                    let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                    ui.painter().circle_filled(dot_r.center(), 2.8, palette::ACCENT_BLUE);
+                // Quiet bottom status line
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     ui.label(
                         egui::RichText::new(&self.last_message)
-                            .size(11.5)
-                            .color(palette::TEXT_MUTED),
+                            .size(11.0)
+                            .color(p.text_muted),
                     );
                 });
-
-                if !self.recent_outputs.is_empty() {
-                    ui.add_space(6.0);
-                    egui::ScrollArea::vertical().max_height(64.0).show(ui, |ui| {
-                        for item in &self.recent_outputs {
-                            ui.label(
-                                egui::RichText::new(format!("· {item}"))
-                                    .size(11.0)
-                                    .color(palette::TEXT_SECONDARY),
-                            );
-                        }
-                    });
-                }
             });
     }
 }
 
-fn subtle_divider(ui: &mut egui::Ui) {
-    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-    ui.painter().line_segment(
-        [Pos2::new(r.left(), r.center().y), Pos2::new(r.right(), r.center().y)],
-        Stroke::new(1.0, palette::BORDER_HAIRLINE),
+impl NullShotApp {
+    fn render_redaction_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette) {
+        self.ensure_redaction_preview(ctx);
+
+        ui.label(
+            egui::RichText::new("防 AI 不可逆打码")
+                .size(17.0)
+                .strong()
+                .color(p.text_primary),
+        );
+        ui.add_space(2.0);
+        ui.label(
+            egui::RichText::new("彻底销毁原像素（互信息为 0），导出自动剥离全部图片元数据。")
+                .size(11.5)
+                .color(p.text_secondary),
+        );
+        ui.add_space(14.0);
+
+        // Live visual preview of the selected zero-info redaction style
+        inset_group(ui, p, |ui| {
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("API_KEY = ")
+                        .monospace()
+                        .size(12.5)
+                        .color(p.text_secondary),
+                );
+                if let Some(tex) = &self.preview_tex {
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(168.0, 20.0), Sense::hover());
+                    ui.painter().image(
+                        tex.id(),
+                        r,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new("实时效果预览")
+                            .size(10.5)
+                            .color(p.text_muted),
+                    );
+                });
+            });
+            ui.add_space(10.0);
+            inset_divider(ui, p);
+            ui.add_space(9.0);
+            segmented_control(
+                ui,
+                &mut self.default_redact.mode,
+                &[
+                    ("伪马赛克", RedactionMode::FakeMosaic),
+                    ("无痕擦除", RedactionMode::SmartErase),
+                    ("伪磨砂", RedactionMode::FrostedNoise),
+                    ("语义斜纹", RedactionMode::SemanticMask),
+                    ("纯色", RedactionMode::SolidBlock),
+                ],
+                p,
+                true,
+            );
+            ui.add_space(9.0);
+        });
+
+        ui.add_space(12.0);
+
+        // Clean Apple inset-grouped settings rows (1 setting per row!)
+        inset_group(ui, p, |ui| {
+            setting_row(
+                ui,
+                "OCR 边界防漏字",
+                Some("开启后仅局部对齐单行上下沿，防止露出字母笔画"),
+                p,
+                |ui| {
+                    mac_toggle(ui, &mut self.default_redact.snap_to_ocr, p);
+                },
+            );
+            inset_divider(ui, p);
+            setting_row(ui, "安全外扩边距", Some("自动向外多覆写少量像素"), p, |ui| {
+                mac_slider(ui, &mut self.default_redact.safe_padding_px, 0, 10, " px", p);
+            });
+            inset_divider(ui, p);
+            setting_row(ui, "长度随机扰动", Some("向右随机延伸，防止 AI 通过块长推断字数"), p, |ui| {
+                let mut jitter = self.default_redact.length_jitter_px as i32;
+                mac_slider(ui, &mut jitter, 0, 36, " px", p);
+                self.default_redact.length_jitter_px = jitter.max(0) as u32;
+            });
+            inset_divider(ui, p);
+            setting_row(ui, "伪马赛克颗粒", None, p, |ui| {
+                let mut block = self.default_redact.block_size as i32;
+                mac_slider(ui, &mut block, 8, 28, " px", p);
+                self.default_redact.block_size = block.max(6) as u32;
+            });
+        });
+    }
+
+    fn render_recording_tab(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        ui.label(
+            egui::RichText::new("录屏与滚动截图")
+                .size(17.0)
+                .strong()
+                .color(p.text_primary),
+        );
+        ui.add_space(2.0);
+        ui.label(
+            egui::RichText::new("ScreenCaptureKit + VideoToolbox 硬件直写，支持在录屏前划定防 AI 实时遮挡区。")
+                .size(11.5)
+                .color(p.text_secondary),
+        );
+        ui.add_space(14.0);
+
+        inset_group(ui, p, |ui| {
+            setting_row(ui, "输出格式", Some("MP4 走硬件编码，GIF 适合短动图分享"), p, |ui| {
+                segmented_control(
+                    ui,
+                    &mut self.record_format,
+                    &[("MP4 (H.264)", RecordingFormat::Mp4), ("GIF", RecordingFormat::Gif)],
+                    p,
+                    false,
+                );
+            });
+            inset_divider(ui, p);
+            setting_row(ui, "录制帧率", None, p, |ui| {
+                segmented_control(
+                    ui,
+                    &mut self.record_fps,
+                    &[("15", 15), ("30", 30), ("60 FPS", 60)],
+                    p,
+                    false,
+                );
+            });
+            inset_divider(ui, p);
+            setting_row(ui, "录制系统音频", Some("同步采集桌面应用声音（仅 MP4）"), p, |ui| {
+                mac_toggle(ui, &mut self.record_audio, p);
+            });
+        });
+    }
+
+    fn render_general_tab(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        ui.label(
+            egui::RichText::new("通用与权限")
+                .size(17.0)
+                .strong()
+                .color(p.text_primary),
+        );
+        ui.add_space(2.0);
+        ui.label(
+            egui::RichText::new("NullShot v0.2 · 原生 Rust + Metal GPU · 离线零模型体积")
+                .size(11.5)
+                .color(p.text_secondary),
+        );
+        ui.add_space(14.0);
+
+        let has_perm = self.platform.check_screen_permission();
+        inset_group(ui, p, |ui| {
+            setting_row(ui, "屏幕录制权限", Some("截图、滚动拼接与硬件录屏必需"), p, |ui| {
+                if has_perm {
+                    ui.label(egui::RichText::new("已授权").size(12.0).color(p.green));
+                } else if ui.button("去授权").clicked() {
+                    self.platform.request_screen_permission();
+                }
+            });
+            inset_divider(ui, p);
+            setting_row(ui, "外观主题", None, p, |ui| {
+                let mut mode = self.appearance;
+                if segmented_control(
+                    ui,
+                    &mut mode,
+                    &[("浅色", Appearance::Light), ("深色", Appearance::Dark)],
+                    p,
+                    false,
+                ) {
+                    self.appearance = mode;
+                    self.preview_cache_key = None;
+                    apply_global_style(ui.ctx(), mode);
+                }
+            });
+        });
+
+        if !self.recent_outputs.is_empty() {
+            ui.add_space(14.0);
+            ui.label(egui::RichText::new("最近操作").size(11.5).color(p.text_muted));
+            ui.add_space(4.0);
+            inset_group(ui, p, |ui| {
+                for (i, item) in self.recent_outputs.iter().enumerate() {
+                    if i > 0 {
+                        inset_divider(ui, p);
+                    }
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(item).size(11.5).color(p.text_secondary));
+                    ui.add_space(6.0);
+                }
+            });
+        }
+    }
+}
+
+fn sidebar_section_label(ui: &mut egui::Ui, title: &str, p: &Palette) {
+    ui.label(
+        egui::RichText::new(title)
+            .size(10.5)
+            .strong()
+            .color(p.text_muted),
     );
 }
 
-fn surface_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
-    let full_w = ui.available_width();
-    egui::Frame::new()
-        .fill(palette::BG_SURFACE)
-        .corner_radius(CornerRadius::same(13))
-        .stroke(Stroke::new(1.0, palette::BORDER_HAIRLINE))
-        .inner_margin(egui::Margin::symmetric(16, 13))
-        .show(ui, |ui| {
-            ui.set_min_width((full_w - 32.0).max(100.0));
-            add_contents(ui);
-        });
-}
-
-fn action_tile(
+fn sidebar_action_row(
     ui: &mut egui::Ui,
     icon: IconKind,
-    accent: Color32,
-    title: &str,
-    subtitle: &str,
+    label: &str,
     shortcut: &str,
+    p: &Palette,
 ) -> bool {
-    let width = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 108.0), Sense::click());
-
-    let bg = if resp.hovered() {
-        palette::BG_SURFACE_HOVER
-    } else {
-        palette::BG_SURFACE
-    };
-    let border = if resp.hovered() {
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 42))
-    } else {
-        Stroke::new(1.0, palette::BORDER_HAIRLINE)
-    };
-
-    ui.painter().rect_filled(rect, CornerRadius::same(13), bg);
-    ui.painter()
-        .rect_stroke(rect, CornerRadius::same(13), border, StrokeKind::Inside);
-
-    // Subtle soft-tinted icon badge
-    let badge_center = Pos2::new(rect.center().x, rect.top() + 27.0);
-    let badge_rect = Rect::from_center_size(badge_center, Vec2::splat(30.0));
-    ui.painter().rect_filled(
-        badge_rect,
-        CornerRadius::same(9),
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 32),
-    );
-    draw_icon(ui.painter(), badge_rect, icon, accent);
-
-    // Title
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 29.0), Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(7), p.row_hover);
+    }
+    let icon_rect = Rect::from_min_size(Pos2::new(rect.left() + 6.0, rect.top() + 4.0), Vec2::splat(21.0));
+    draw_icon(ui.painter(), icon_rect, icon, p.text_secondary);
     ui.painter().text(
-        Pos2::new(rect.center().x, rect.top() + 56.0),
-        egui::Align2::CENTER_CENTER,
-        title,
-        FontId::proportional(13.0),
-        palette::TEXT_PRIMARY,
+        Pos2::new(rect.left() + 33.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.5),
+        p.text_primary,
     );
-
-    // Muted subtitle
     ui.painter().text(
-        Pos2::new(rect.center().x, rect.top() + 73.0),
-        egui::Align2::CENTER_CENTER,
-        subtitle,
-        FontId::proportional(10.5),
-        palette::TEXT_MUTED,
+        Pos2::new(rect.right() - 8.0, rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        shortcut,
+        FontId::monospace(10.5),
+        p.text_muted,
     );
+    resp.clicked()
+}
 
-    // Keycap shortcut pill
-    draw_kbd_pill(ui.painter(), Pos2::new(rect.center().x, rect.bottom() - 15.0), shortcut);
-
+fn sidebar_nav_row(
+    ui: &mut egui::Ui,
+    icon: IconKind,
+    label: &str,
+    active: bool,
+    p: &Palette,
+) -> bool {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 29.0), Sense::click());
+    if active {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(7), p.sidebar_active);
+    } else if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(7), p.row_hover);
+    }
+    let icon_rect = Rect::from_min_size(Pos2::new(rect.left() + 6.0, rect.top() + 4.0), Vec2::splat(21.0));
+    draw_icon(
+        ui.painter(),
+        icon_rect,
+        icon,
+        if active { p.accent } else { p.text_secondary },
+    );
+    ui.painter().text(
+        Pos2::new(rect.left() + 33.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.5),
+        if active { p.text_primary } else { p.text_secondary },
+    );
     resp.clicked()
 }

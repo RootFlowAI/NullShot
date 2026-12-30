@@ -1,5 +1,5 @@
 use crate::icons::{IconKind, draw_icon};
-use crate::theme::palette;
+use crate::theme::overlay_palette;
 use core_engine::export_clean_png;
 use egui::{
     Color32, ColorImage, CornerRadius, FontId, Rect, Sense, Stroke, StrokeKind, TextureHandle,
@@ -164,7 +164,7 @@ pub fn show_pin_window(
                         egui::Align2::CENTER_CENTER,
                         op_lbl,
                         FontId::monospace(10.5),
-                        palette::TEXT_PRIMARY,
+                        overlay_palette::TEXT_LIGHT_PRIMARY,
                     );
                     if resp.on_hover_text("切换透明度").clicked() {
                         pin.opacity = if pin.opacity > 0.85 {

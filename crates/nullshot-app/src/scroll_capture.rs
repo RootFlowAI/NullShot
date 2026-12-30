@@ -1,5 +1,5 @@
 use crate::icons::{IconKind, draw_icon};
-use crate::theme::{palette, pill_button};
+use crate::theme::overlay_palette;
 use core_stitch::{ScrollStitcher, StitchConfig, StitchEvent};
 use egui::{Color32, CornerRadius, Sense, Stroke, StrokeKind, Vec2, ViewportBuilder, ViewportCommand, ViewportId};
 use platform_api::{PlatformBackend, RgbaImage};
@@ -193,19 +193,19 @@ pub fn show_scroll_hud(ctx: &egui::Context, session: &ActiveScrollSession) -> Sc
         ui.painter().rect_filled(
             rect,
             CornerRadius::same(14),
-            Color32::from_rgba_unmultiplied(16, 19, 27, 242),
+            overlay_palette::HUD_GLASS_BG,
         );
         ui.painter().rect_stroke(
             rect.shrink(0.5),
             CornerRadius::same(14),
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+            Stroke::new(1.0, overlay_palette::HUD_GLASS_BORDER),
             StrokeKind::Inside,
         );
 
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(14.0, 8.0))), |ui| {
             ui.horizontal_centered(|ui| {
                 let (ic, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-                draw_icon(ui.painter(), ic, IconKind::ScrollCapture, palette::ACCENT_EMERALD);
+                draw_icon(ui.painter(), ic, IconKind::ScrollCapture, overlay_palette::APPLE_GREEN);
 
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
@@ -214,7 +214,7 @@ pub fn show_scroll_hud(ctx: &egui::Context, session: &ActiveScrollSession) -> Sc
                             "{}×{} px · 已拼 {} 段",
                             stats.width, stats.total_height, stats.frames_appended
                         ))
-                        .color(palette::TEXT_PRIMARY)
+                        .color(overlay_palette::TEXT_LIGHT_PRIMARY)
                         .strong()
                         .size(12.5),
                     );
@@ -225,41 +225,25 @@ pub fn show_scroll_hud(ctx: &egui::Context, session: &ActiveScrollSession) -> Sc
                     };
                     ui.label(
                         egui::RichText::new(sticky_txt)
-                            .color(palette::TEXT_SECONDARY)
+                            .color(overlay_palette::TEXT_LIGHT_SECONDARY)
                             .size(10.5),
                     );
                 });
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if pill_button(
-                        ui,
-                        egui::RichText::new("取消").size(11.5),
-                        palette::BG_SURFACE_HOVER,
-                        Color32::from_rgb(248, 113, 113),
-                    )
-                    .clicked()
-                    {
+                    if hud_btn(ui, "取消", Color32::from_rgb(46, 46, 52), overlay_palette::APPLE_RED) {
                         action = ScrollHudAction::Cancel;
                     }
-                    if pill_button(
-                        ui,
-                        egui::RichText::new("完成").size(11.5).strong(),
-                        palette::ACCENT_EMERALD,
-                        Color32::WHITE,
-                    )
-                    .clicked()
-                    {
+                    if hud_btn(ui, "完成", overlay_palette::APPLE_GREEN, Color32::WHITE) {
                         action = ScrollHudAction::Finish;
                     }
                     let auto_lbl = if auto_on { "自动滚:开" } else { "自动滚:关" };
-                    if pill_button(
+                    if hud_btn(
                         ui,
-                        egui::RichText::new(auto_lbl).size(11.5),
-                        if auto_on { palette::ACCENT_BLUE } else { palette::BG_SURFACE_HOVER },
+                        auto_lbl,
+                        if auto_on { overlay_palette::APPLE_BLUE } else { Color32::from_rgb(46, 46, 52) },
                         Color32::WHITE,
-                    )
-                    .clicked()
-                    {
+                    ) {
                         auto_on = !auto_on;
                         session.auto_scroll_flag.store(auto_on, Ordering::Relaxed);
                     }
@@ -269,4 +253,13 @@ pub fn show_scroll_hud(ctx: &egui::Context, session: &ActiveScrollSession) -> Sc
     });
 
     action
+}
+
+fn hud_btn(ui: &mut egui::Ui, text: &str, fill: Color32, fg: Color32) -> bool {
+    ui.add(
+        egui::Button::new(egui::RichText::new(text).size(11.5).color(fg))
+            .fill(fill)
+            .corner_radius(CornerRadius::same(7)),
+    )
+    .clicked()
 }

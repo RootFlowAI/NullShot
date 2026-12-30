@@ -34,8 +34,8 @@ fn main() -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("NullShot")
-            .with_inner_size([680.0, 544.0])
-            .with_min_inner_size([640.0, 520.0])
+            .with_inner_size([640.0, 448.0])
+            .with_min_inner_size([600.0, 420.0])
             .with_resizable(true)
             .with_fullsize_content_view(true)
             .with_title_shown(false)

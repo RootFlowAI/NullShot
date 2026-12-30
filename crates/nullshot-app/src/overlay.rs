@@ -1,5 +1,5 @@
 use crate::icons::{IconKind, draw_icon, tool_icon_button};
-use crate::theme::{mac_toggle, palette};
+use crate::theme::{Appearance, Palette, mac_toggle, overlay_palette};
 use core_engine::{Annotation, CaptureSession, ToolKind};
 use core_redact::{
     RedactionMode, RedactionOptions, RedactionRegion, detect_sensitive_blocks,
@@ -884,7 +884,7 @@ pub fn show_capture_overlay(
                     ui.painter().rect_stroke(
                         live_r,
                         2.0,
-                        Stroke::new(1.4, palette::ACCENT_EMERALD),
+                        Stroke::new(1.4, overlay_palette::APPLE_GREEN),
                         StrokeKind::Outside,
                     );
                 } else {
@@ -934,9 +934,9 @@ pub fn show_capture_overlay(
                 .order(egui::Order::Foreground)
                 .show(&vp_ctx, |ui| {
                     egui::Frame::new()
-                        .fill(Color32::from_rgba_unmultiplied(20, 24, 34, 244))
+                        .fill(overlay_palette::PILL_BG)
                         .corner_radius(CornerRadius::same(10))
-                        .stroke(Stroke::new(1.2, palette::ACCENT_BLUE))
+                        .stroke(Stroke::new(1.2, overlay_palette::APPLE_BLUE))
                         .shadow(Shadow {
                             offset: [0, 6],
                             blur: 18,
@@ -1001,16 +1001,16 @@ pub fn show_capture_overlay(
                 .order(egui::Order::Foreground)
                 .show(&vp_ctx, |ui| {
                     egui::Frame::new()
-                        .fill(palette::PILL_LIGHT_BG)
-                        .corner_radius(CornerRadius::same(13))
-                        .stroke(Stroke::new(1.0, palette::PILL_LIGHT_BORDER))
+                        .fill(overlay_palette::PILL_BG)
+                        .corner_radius(CornerRadius::same(11))
+                        .stroke(Stroke::new(0.8, overlay_palette::PILL_BORDER))
                         .shadow(Shadow {
-                            offset: [0, 6],
-                            blur: 22,
+                            offset: [0, 5],
+                            blur: 20,
                             spread: 0,
-                            color: Color32::from_rgba_unmultiplied(0, 0, 0, 52),
+                            color: Color32::from_rgba_unmultiplied(0, 0, 0, 36),
                         })
-                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .inner_margin(egui::Margin::symmetric(8, 4))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -1214,32 +1214,30 @@ pub fn show_capture_overlay(
                             });
                         });
 
-                    // Contextual Floating Sub-Pill (Anti-AI Redaction or Drawing Style)
+                    // Matching Frosted White Sub-Pill (consistent visual language with main toolbar!)
+                    let light_p = Palette::for_appearance(Appearance::Light);
                     if CaptureOverlayState::is_redaction_tool(state.active_tool) {
-                        ui.add_space(6.0);
+                        ui.add_space(5.0);
                         egui::Frame::new()
-                            .fill(Color32::from_rgba_unmultiplied(18, 21, 30, 240))
-                            .corner_radius(CornerRadius::same(11))
-                            .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 26)))
+                            .fill(overlay_palette::PILL_BG)
+                            .corner_radius(CornerRadius::same(10))
+                            .stroke(Stroke::new(0.8, overlay_palette::PILL_BORDER))
                             .shadow(Shadow {
                                 offset: [0, 4],
                                 blur: 16,
                                 spread: 0,
-                                color: Color32::from_rgba_unmultiplied(0, 0, 0, 65),
+                                color: Color32::from_rgba_unmultiplied(0, 0, 0, 28),
                             })
-                            .inner_margin(egui::Margin::symmetric(12, 6))
+                            .inner_margin(egui::Margin::symmetric(10, 5))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    let (ic, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                                    draw_icon(ui.painter(), ic, IconKind::AutoShield, palette::ACCENT_EMERALD);
-
+                                    ui.spacing_mut().item_spacing.x = 5.0;
                                     for (lbl, tool, mode) in [
                                         ("伪马赛克", ToolKind::FakeMosaic, RedactionMode::FakeMosaic),
                                         ("无痕擦除", ToolKind::SmartErase, RedactionMode::SmartErase),
                                         ("伪磨砂", ToolKind::FrostedNoise, RedactionMode::FrostedNoise),
                                         ("语义斜纹", ToolKind::SemanticMask, RedactionMode::SemanticMask),
-                                        ("纯色黑块", ToolKind::SolidRedact, RedactionMode::SolidBlock),
+                                        ("纯色", ToolKind::SolidRedact, RedactionMode::SolidBlock),
                                     ] {
                                         let active = state.active_tool == tool;
                                         if sub_pill_chip(ui, lbl, active) {
@@ -1248,50 +1246,51 @@ pub fn show_capture_overlay(
                                         }
                                     }
 
-                                    ui.add_space(6.0);
-                                    ui.label(egui::RichText::new("防漏字").size(11.5).color(palette::TEXT_SECONDARY));
-                                    mac_toggle(ui, &mut state.redact_settings.snap_to_ocr);
+                                    toolbar_divider(ui);
+
+                                    ui.label(egui::RichText::new("防漏字").size(11.5).color(light_p.text_secondary));
+                                    mac_toggle(ui, &mut state.redact_settings.snap_to_ocr, &light_p);
 
                                     ui.add_space(4.0);
-                                    ui.label(egui::RichText::new("长度扰动").size(11.5).color(palette::TEXT_SECONDARY));
+                                    ui.label(egui::RichText::new("长度扰动").size(11.5).color(light_p.text_secondary));
                                     let mut jitter_on = state.redact_settings.length_jitter_px > 0;
-                                    if mac_toggle(ui, &mut jitter_on).changed() {
+                                    if mac_toggle(ui, &mut jitter_on, &light_p).changed() {
                                         state.redact_settings.length_jitter_px = if jitter_on { 16 } else { 0 };
                                     }
                                 });
                             });
                     } else if state.active_tool != ToolKind::Select {
-                        ui.add_space(6.0);
+                        ui.add_space(5.0);
                         egui::Frame::new()
-                            .fill(palette::PILL_LIGHT_BG)
-                            .corner_radius(CornerRadius::same(11))
-                            .stroke(Stroke::new(1.0, palette::PILL_LIGHT_BORDER))
+                            .fill(overlay_palette::PILL_BG)
+                            .corner_radius(CornerRadius::same(10))
+                            .stroke(Stroke::new(0.8, overlay_palette::PILL_BORDER))
                             .shadow(Shadow {
                                 offset: [0, 4],
                                 blur: 14,
                                 spread: 0,
-                                color: Color32::from_rgba_unmultiplied(0, 0, 0, 38),
+                                color: Color32::from_rgba_unmultiplied(0, 0, 0, 28),
                             })
-                            .inner_margin(egui::Margin::symmetric(12, 6))
+                            .inner_margin(egui::Margin::symmetric(10, 5))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     for swatch in [
                                         [239, 68, 68, 255],
                                         [245, 158, 11, 255],
-                                        [16, 185, 129, 255],
-                                        [59, 130, 246, 255],
+                                        [40, 184, 88, 255],
+                                        [0, 122, 255, 255],
                                         [139, 92, 246, 255],
-                                        [24, 28, 36, 255],
+                                        [28, 28, 30, 255],
                                     ] {
                                         let (r, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
                                         let c = Color32::from_rgb(swatch[0], swatch[1], swatch[2]);
-                                        ui.painter().circle_filled(r.center(), 6.8, c);
+                                        ui.painter().circle_filled(r.center(), 6.5, c);
                                         if state.stroke_color == swatch {
                                             ui.painter().circle_stroke(
                                                 r.center(),
-                                                8.6,
-                                                Stroke::new(1.6, palette::ACCENT_BLUE),
+                                                8.3,
+                                                Stroke::new(1.5, overlay_palette::APPLE_BLUE),
                                             );
                                         }
                                         if resp.clicked() {
@@ -1301,20 +1300,20 @@ pub fn show_capture_overlay(
 
                                     toolbar_divider(ui);
 
-                                    for (radius, w) in [(2.5, 2.0), (4.2, 3.5), (6.2, 6.5)] {
+                                    for (radius, w) in [(2.4, 2.0), (4.0, 3.5), (5.8, 6.5)] {
                                         let (r, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
                                         let active = (state.stroke_width - w).abs() < 0.2;
                                         if active {
                                             ui.painter().rect_filled(
                                                 r,
                                                 CornerRadius::same(6),
-                                                Color32::from_rgba_unmultiplied(59, 130, 246, 28),
+                                                Color32::from_rgba_unmultiplied(0, 122, 255, 24),
                                             );
                                         }
                                         ui.painter().circle_filled(
                                             r.center(),
                                             radius,
-                                            if active { palette::ACCENT_BLUE } else { palette::PILL_ICON_DEFAULT },
+                                            if active { overlay_palette::APPLE_BLUE } else { overlay_palette::ICON_INK },
                                         );
                                         if resp.clicked() {
                                             state.stroke_width = w;
@@ -1337,7 +1336,7 @@ pub fn show_capture_overlay(
                         ui.label(
                             egui::RichText::new(format!("Apple Vision · 共 {} 行", state.session.ocr_blocks.len()))
                                 .size(12.0)
-                                .color(palette::TEXT_SECONDARY),
+                                .color(overlay_palette::TEXT_LIGHT_SECONDARY),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.button("关闭").clicked() {
@@ -1391,22 +1390,30 @@ pub fn show_capture_overlay(
 }
 
 fn sub_pill_chip(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
-    let fg = if active { Color32::WHITE } else { palette::TEXT_SECONDARY };
+    let fg = if active {
+        overlay_palette::APPLE_BLUE
+    } else {
+        overlay_palette::ICON_INK
+    };
     let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(11.5), fg);
     let (rect, resp) = ui.allocate_exact_size(galley.size() + Vec2::new(14.0, 8.0), Sense::click());
     if active {
-        ui.painter().rect_filled(rect, CornerRadius::same(6), palette::BG_SEGMENT_ACTIVE);
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(6),
+            Color32::from_rgba_unmultiplied(0, 122, 255, 22),
+        );
         ui.painter().rect_stroke(
             rect,
             CornerRadius::same(6),
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 32)),
+            Stroke::new(0.8, Color32::from_rgba_unmultiplied(0, 122, 255, 80)),
             StrokeKind::Inside,
         );
     } else if resp.hovered() {
         ui.painter().rect_filled(
             rect,
             CornerRadius::same(6),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+            Color32::from_rgba_unmultiplied(0, 0, 0, 10),
         );
     }
     ui.painter().galley(rect.center() - galley.size() * 0.5, galley, fg);
@@ -1414,10 +1421,10 @@ fn sub_pill_chip(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
 }
 
 fn toolbar_divider(ui: &mut egui::Ui) {
-    let (r, _) = ui.allocate_exact_size(Vec2::new(8.0, 24.0), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(Vec2::new(8.0, 22.0), Sense::hover());
     ui.painter().line_segment(
-        [Pos2::new(r.center().x, r.top() + 4.0), Pos2::new(r.center().x, r.bottom() - 4.0)],
-        Stroke::new(1.0, palette::PILL_DIVIDER),
+        [Pos2::new(r.center().x, r.top() + 3.0), Pos2::new(r.center().x, r.bottom() - 3.0)],
+        Stroke::new(1.0, overlay_palette::PILL_DIVIDER),
     );
 }
 
@@ -1577,7 +1584,7 @@ fn draw_magnifier(
         }
     }
     let center_cell = Rect::from_min_size(grid_top + Vec2::new(4.0 * cell, 4.0 * cell), Vec2::splat(cell));
-    painter.rect_stroke(center_cell, 0.0, Stroke::new(1.5, palette::ACCENT_BLUE), StrokeKind::Middle);
+    painter.rect_stroke(center_cell, 0.0, Stroke::new(1.5, overlay_palette::APPLE_BLUE), StrokeKind::Middle);
 
     // Color swatch dot + HEX + coordinates
     let row_y = panel.bottom() - 25.0;
@@ -1595,6 +1602,6 @@ fn draw_magnifier(
         egui::Align2::CENTER_CENTER,
         format!("{px}, {py}"),
         FontId::monospace(9.5),
-        palette::TEXT_MUTED,
+        overlay_palette::TEXT_LIGHT_SECONDARY,
     );
 }

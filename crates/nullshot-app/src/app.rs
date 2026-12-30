@@ -348,10 +348,10 @@ impl eframe::App for NullShotApp {
                     }),
             )
             .show(ui, |ui| {
-                // ── Seamless macOS Draggable Titlebar Strip (Traffic lights sit cleanly on left) ──
+                // ── Seamless macOS Draggable Titlebar Strip (Traffic lights sit cleanly at top-left) ──
                 let title_rect = Rect::from_min_size(
                     ui.cursor().min,
-                    Vec2::new(ui.available_width(), 24.0),
+                    Vec2::new(ui.available_width(), 28.0),
                 );
                 let title_drag = ui.interact(
                     title_rect,
@@ -361,7 +361,7 @@ impl eframe::App for NullShotApp {
                 if title_drag.drag_started() {
                     ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                 }
-                ui.add_space(22.0);
+                ui.add_space(28.0);
 
                 // ── Top Brand Bar ────────────────────────────────────────────
                 let has_perm = self.platform.check_screen_permission();
@@ -413,26 +413,31 @@ impl eframe::App for NullShotApp {
                         }
 
                         if has_perm {
-                            egui::Frame::new()
-                                .fill(Color32::from_rgba_unmultiplied(16, 185, 129, 18))
-                                .corner_radius(CornerRadius::same(8))
-                                .stroke(Stroke::new(
-                                    1.0,
-                                    Color32::from_rgba_unmultiplied(16, 185, 129, 55),
-                                ))
-                                .inner_margin(egui::Margin::symmetric(9, 4))
-                                .show(ui, |ui| {
-                                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        let (d, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-                                        ui.painter().circle_filled(d.center(), 3.2, palette::ACCENT_EMERALD);
-                                        ui.label(
-                                            egui::RichText::new("权限就绪")
-                                                .size(11.5)
-                                                .color(Color32::from_rgb(110, 231, 183)),
-                                        );
-                                    });
-                                });
+                            // Fixed exact-size compact status pill (never stretches across top bar)
+                            let (pill_r, _) = ui.allocate_exact_size(Vec2::new(82.0, 26.0), Sense::hover());
+                            ui.painter().rect_filled(
+                                pill_r,
+                                CornerRadius::same(8),
+                                Color32::from_rgba_unmultiplied(16, 185, 129, 20),
+                            );
+                            ui.painter().rect_stroke(
+                                pill_r,
+                                CornerRadius::same(8),
+                                Stroke::new(1.0, Color32::from_rgba_unmultiplied(16, 185, 129, 60)),
+                                StrokeKind::Inside,
+                            );
+                            ui.painter().circle_filled(
+                                Pos2::new(pill_r.left() + 13.0, pill_r.center().y),
+                                3.2,
+                                palette::ACCENT_EMERALD,
+                            );
+                            ui.painter().text(
+                                Pos2::new(pill_r.left() + 23.0, pill_r.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                "权限就绪",
+                                FontId::proportional(11.5),
+                                Color32::from_rgb(110, 231, 183),
+                            );
                         } else if pill_button(
                             ui,
                             egui::RichText::new("授予录屏权限").size(11.5).strong(),
@@ -528,62 +533,67 @@ impl eframe::App for NullShotApp {
                                 .size(12.0)
                                 .color(palette::TEXT_SECONDARY),
                         );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            segmented_control(
-                                ui,
-                                &mut self.default_redact.mode,
-                                &[
-                                    ("伪马赛克", RedactionMode::FakeMosaic),
-                                    ("无痕擦除", RedactionMode::SmartErase),
-                                    ("伪磨砂", RedactionMode::FrostedNoise),
-                                    ("语义斜纹", RedactionMode::SemanticMask),
-                                    ("纯色黑块", RedactionMode::SolidBlock),
-                                ],
-                            );
-                        });
+                        ui.add_space(10.0);
+                        segmented_control(
+                            ui,
+                            &mut self.default_redact.mode,
+                            &[
+                                ("伪马赛克", RedactionMode::FakeMosaic),
+                                ("无痕擦除", RedactionMode::SmartErase),
+                                ("伪磨砂", RedactionMode::FrostedNoise),
+                                ("语义斜纹", RedactionMode::SemanticMask),
+                                ("纯色黑块", RedactionMode::SolidBlock),
+                            ],
+                            true,
+                        );
                     });
 
                     ui.add_space(8.0);
                     subtle_divider(ui);
                     ui.add_space(8.0);
 
-                    // Perfectly aligned 2-column grid (50% / 50%)
-                    ui.columns(2, |cols| {
-                        cols[0].horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("OCR 防漏字吸附")
-                                    .size(12.0)
-                                    .color(palette::TEXT_SECONDARY),
-                            );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.add_space(8.0);
-                                mac_toggle(ui, &mut self.default_redact.snap_to_ocr);
+                    // Clean 2-column grid with explicit 20px center gutter so left & right never collide
+                    let col_w = ((ui.available_width() - 24.0) * 0.5).max(160.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 24.0;
+                        ui.allocate_ui(Vec2::new(col_w, 24.0), |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("OCR 防漏字吸附")
+                                        .size(12.0)
+                                        .color(palette::TEXT_SECONDARY),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    mac_toggle(ui, &mut self.default_redact.snap_to_ocr);
+                                });
                             });
                         });
-                        slim_int_slider(
-                            &mut cols[1],
-                            "安全边距",
-                            &mut self.default_redact.safe_padding_px,
-                            0,
-                            10,
-                            " px",
-                        );
+                        ui.allocate_ui(Vec2::new(col_w, 24.0), |ui| {
+                            slim_int_slider(
+                                ui,
+                                "安全边距",
+                                &mut self.default_redact.safe_padding_px,
+                                0,
+                                10,
+                                " px",
+                            );
+                        });
                     });
 
                     ui.add_space(6.0);
 
-                    ui.columns(2, |cols| {
-                        cols[0].horizontal(|ui| {
-                            ui.scope(|ui| {
-                                ui.set_width((ui.available_width() - 8.0).max(120.0));
-                                let mut jitter = self.default_redact.length_jitter_px as i32;
-                                slim_int_slider(ui, "长度扰动", &mut jitter, 0, 36, " px");
-                                self.default_redact.length_jitter_px = jitter.max(0) as u32;
-                            });
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 24.0;
+                        ui.allocate_ui(Vec2::new(col_w, 24.0), |ui| {
+                            let mut jitter = self.default_redact.length_jitter_px as i32;
+                            slim_int_slider(ui, "长度扰动", &mut jitter, 0, 36, " px");
+                            self.default_redact.length_jitter_px = jitter.max(0) as u32;
                         });
-                        let mut block = self.default_redact.block_size as i32;
-                        slim_int_slider(&mut cols[1], "马赛克颗粒", &mut block, 8, 28, " px");
-                        self.default_redact.block_size = block.max(6) as u32;
+                        ui.allocate_ui(Vec2::new(col_w, 24.0), |ui| {
+                            let mut block = self.default_redact.block_size as i32;
+                            slim_int_slider(ui, "马赛克颗粒", &mut block, 8, 28, " px");
+                            self.default_redact.block_size = block.max(6) as u32;
+                        });
                     });
                 });
 
@@ -600,7 +610,7 @@ impl eframe::App for NullShotApp {
                                 .size(13.0)
                                 .color(palette::TEXT_PRIMARY),
                         );
-                        ui.add_space(8.0);
+                        ui.add_space(10.0);
                         segmented_control(
                             ui,
                             &mut self.record_format,
@@ -608,12 +618,14 @@ impl eframe::App for NullShotApp {
                                 ("MP4 硬件", RecordingFormat::Mp4),
                                 ("GIF 动图", RecordingFormat::Gif),
                             ],
+                            false,
                         );
                         ui.add_space(10.0);
                         segmented_control(
                             ui,
                             &mut self.record_fps,
                             &[("15", 15), ("30", 30), ("60", 60)],
+                            false,
                         );
                         ui.label(
                             egui::RichText::new("FPS")

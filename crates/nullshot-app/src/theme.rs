@@ -154,65 +154,93 @@ pub fn mac_toggle(ui: &mut Ui, on: &mut bool) -> Response {
 }
 
 /// Native macOS-style segmented control bar.
+/// If `fill_width` is true, divides the track into crisp equal-width segments (zero empty right void).
 pub fn segmented_control<T: PartialEq + Copy>(
     ui: &mut Ui,
     current: &mut T,
     options: &[(&str, T)],
+    fill_width: bool,
 ) -> bool {
     let mut changed = false;
-    egui::Frame::new()
-        .fill(palette::BG_TRACK)
-        .corner_radius(CornerRadius::same(9))
-        .stroke(Stroke::new(1.0, palette::BORDER_HAIRLINE))
-        .inner_margin(egui::Margin::same(3))
-        .show(ui, |ui| {
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                for &(label, value) in options {
-                    let selected = *current == value;
-                    let text_color = if selected {
-                        Color32::WHITE
-                    } else {
-                        palette::TEXT_SECONDARY
-                    };
-                    let galley = ui.painter().layout_no_wrap(
-                        label.to_string(),
-                        FontId::proportional(12.0),
-                        text_color,
-                    );
-                    let size = Vec2::new(galley.size().x + 18.0, 24.0);
-                    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-                    if selected {
-                        ui.painter()
-                            .rect_filled(rect, CornerRadius::same(6), palette::BG_SEGMENT_ACTIVE);
-                        ui.painter().rect_stroke(
-                            rect,
-                            CornerRadius::same(6),
-                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
-                            StrokeKind::Inside,
-                        );
-                    } else if resp.hovered() {
-                        ui.painter().rect_filled(
-                            rect,
-                            CornerRadius::same(6),
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 10),
-                        );
-                    }
-                    ui.painter().galley(
-                        Pos2::new(
-                            rect.center().x - galley.size().x * 0.5,
-                            rect.center().y - galley.size().y * 0.5,
-                        ),
-                        galley,
-                        text_color,
-                    );
-                    if resp.clicked() && !selected {
-                        *current = value;
-                        changed = true;
-                    }
-                }
-            });
-        });
+    let count = options.len().max(1);
+    let pad = 3.0;
+    let gap = 2.0;
+
+    let layouts: Vec<_> = options
+        .iter()
+        .map(|&(label, value)| {
+            let selected = *current == value;
+            let color = if selected {
+                Color32::WHITE
+            } else {
+                palette::TEXT_SECONDARY
+            };
+            let galley = ui.painter().layout_no_wrap(
+                label.to_string(),
+                FontId::proportional(12.0),
+                color,
+            );
+            (value, selected, color, galley)
+        })
+        .collect();
+
+    let total_w = if fill_width {
+        ui.available_width().max(160.0)
+    } else {
+        let sum: f32 = layouts.iter().map(|(_, _, _, g)| g.size().x + 20.0).sum();
+        sum + pad * 2.0 + gap * (count.saturating_sub(1) as f32)
+    };
+    let track_h = 30.0;
+    let (track_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, track_h), Sense::hover());
+
+    ui.painter()
+        .rect_filled(track_rect, CornerRadius::same(9), palette::BG_TRACK);
+    ui.painter().rect_stroke(
+        track_rect,
+        CornerRadius::same(9),
+        Stroke::new(1.0, palette::BORDER_HAIRLINE),
+        StrokeKind::Inside,
+    );
+
+    let inner_w = (total_w - pad * 2.0 - gap * (count.saturating_sub(1) as f32)).max(40.0);
+    let seg_h = track_h - pad * 2.0;
+    let mut cur_x = track_rect.left() + pad;
+
+    for (idx, (value, selected, color, galley)) in layouts.into_iter().enumerate() {
+        let seg_w = if fill_width {
+            inner_w / count as f32
+        } else {
+            galley.size().x + 20.0
+        };
+        let seg_rect = Rect::from_min_size(Pos2::new(cur_x, track_rect.top() + pad), Vec2::new(seg_w, seg_h));
+        let resp = ui.interact(seg_rect, ui.scope_id().with(("seg", idx)), Sense::click());
+
+        if selected {
+            ui.painter()
+                .rect_filled(seg_rect, CornerRadius::same(6), palette::BG_SEGMENT_ACTIVE);
+            ui.painter().rect_stroke(
+                seg_rect,
+                CornerRadius::same(6),
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+                StrokeKind::Inside,
+            );
+        } else if resp.hovered() {
+            ui.painter().rect_filled(
+                seg_rect,
+                CornerRadius::same(6),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 12),
+            );
+        }
+        ui.painter()
+            .galley(seg_rect.center() - galley.size() * 0.5, galley, color);
+
+        if resp.clicked() && !selected {
+            *current = value;
+            changed = true;
+        }
+        cur_x += seg_w + gap;
+    }
+
     changed
 }
 

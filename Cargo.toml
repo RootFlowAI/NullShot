@@ -14,8 +14,10 @@ members = [
 [workspace.package]
 version = "0.2.0"
 edition = "2024"
-authors = ["NullShot Contributors"]
-license = "MIT"
+authors = ["RootFlowAI", "NullShot Contributors"]
+license = "GPL-3.0-only"
+repository = "https://github.com/RootFlowAI/NullShot"
+homepage = "https://github.com/RootFlowAI/NullShot"
 
 [workspace.dependencies]
 thiserror = "2"

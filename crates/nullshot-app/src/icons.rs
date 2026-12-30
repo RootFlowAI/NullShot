@@ -228,31 +228,31 @@ pub fn tool_icon_button(
     enabled: bool,
     tooltip: &str,
 ) -> egui::Response {
-    let size = Vec2::new(28.0, 28.0);
+    let size = Vec2::new(30.0, 30.0);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     if ui.is_rect_visible(rect) {
         let bg = if active {
-            Color32::from_rgba_unmultiplied(37, 99, 235, 32)
+            Color32::from_rgba_unmultiplied(59, 130, 246, 28)
         } else if resp.hovered() && enabled {
-            Color32::from_rgba_unmultiplied(15, 23, 42, 16)
+            Color32::from_rgba_unmultiplied(15, 23, 42, 14)
         } else {
             Color32::TRANSPARENT
         };
-        ui.painter().rect_filled(rect, 7.0, bg);
+        ui.painter().rect_filled(rect, 8.0, bg);
         if active {
             ui.painter().rect_stroke(
                 rect,
-                7.0,
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(37, 99, 235, 130)),
-                egui::StrokeKind::Middle,
+                8.0,
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(59, 130, 246, 115)),
+                egui::StrokeKind::Inside,
             );
         }
         let icon_color = if !enabled {
-            Color32::from_rgb(185, 190, 200)
+            Color32::from_rgb(186, 192, 202)
         } else if active {
             Color32::from_rgb(37, 99, 235)
         } else {
-            Color32::from_rgb(56, 62, 74)
+            Color32::from_rgb(46, 52, 64)
         };
         draw_icon(ui.painter(), rect, kind, icon_color);
     }

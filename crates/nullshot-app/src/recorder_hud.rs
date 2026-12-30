@@ -1,4 +1,6 @@
-use egui::{Color32, CornerRadius, Stroke, Vec2, ViewportBuilder, ViewportId};
+use crate::icons::{IconKind, draw_icon};
+use crate::theme::{palette, pill_button};
+use egui::{Color32, CornerRadius, Sense, Stroke, StrokeKind, Vec2, ViewportBuilder, ViewportCommand, ViewportId};
 use platform_api::{PlatformBackend, RecordingFormat};
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,33 +32,36 @@ pub fn show_recording_hud(
         .with_always_on_top()
         .with_transparent(true)
         .with_position(hud.hud_pos)
-        .with_inner_size(Vec2::new(390.0, 48.0));
+        .with_inner_size(Vec2::new(400.0, 48.0));
 
     ctx.show_viewport_immediate(hud.viewport_id, builder, |ui, _class| {
         ui.ctx().request_repaint_after(Duration::from_millis(200));
         let rect = ui.max_rect();
+        if ui.interact(rect, ui.scope_id().with("rec_hud_drag"), Sense::drag()).drag_started() {
+            ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+
         ui.painter().rect_filled(
             rect,
             CornerRadius::same(14),
-            Color32::from_rgba_unmultiplied(18, 22, 30, 244),
+            Color32::from_rgba_unmultiplied(16, 19, 27, 244),
         );
         ui.painter().rect_stroke(
             rect.shrink(0.5),
             CornerRadius::same(14),
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(239, 68, 68, 170)),
-            egui::StrokeKind::Inside,
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(239, 68, 68, 120)),
+            StrokeKind::Inside,
         );
 
-        ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(12.0, 6.0))), |ui| {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(14.0, 6.0))), |ui| {
             ui.horizontal_centered(|ui| {
-                // Pulsing red dot
                 let dot_color = if st.is_paused {
-                    Color32::from_rgb(250, 204, 21)
+                    palette::ACCENT_AMBER
                 } else {
-                    Color32::from_rgb(239, 68, 68)
+                    palette::ACCENT_RED
                 };
-                let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
-                ui.painter().circle_filled(dot_rect.center(), 4.5, dot_color);
+                let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                ui.painter().circle_filled(dot_rect.center(), 4.2, dot_color);
 
                 let secs = st.elapsed_ms / 1000;
                 let mins = secs / 60;
@@ -73,35 +78,40 @@ pub fn show_recording_hud(
                         .size(14.0),
                 );
                 ui.label(
-                    egui::RichText::new(format!("{} · {}f", fmt, st.frames_written))
-                        .color(Color32::from_rgb(148, 163, 184))
+                    egui::RichText::new(format!("{fmt} · {}f", st.frames_written))
+                        .color(palette::TEXT_SECONDARY)
                         .size(11.5),
                 );
+
                 if hud.live_redaction_count > 0 {
+                    let (ic, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+                    draw_icon(ui.painter(), ic, IconKind::AutoShield, palette::ACCENT_EMERALD);
                     ui.label(
-                        egui::RichText::new(format!("🛡 {} 遮挡", hud.live_redaction_count))
-                            .color(Color32::from_rgb(52, 211, 153))
+                        egui::RichText::new(format!("{}", hud.live_redaction_count))
+                            .color(Color32::from_rgb(110, 231, 183))
                             .size(11.5),
                     );
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(egui::RichText::new("停止").color(Color32::WHITE))
-                                .fill(Color32::from_rgb(220, 38, 38)),
-                        )
-                        .clicked()
+                    if pill_button(
+                        ui,
+                        egui::RichText::new("停止").size(11.5).strong(),
+                        palette::ACCENT_RED,
+                        Color32::WHITE,
+                    )
+                    .clicked()
                     {
                         action = RecordHudAction::Stop;
                     }
                     let pause_txt = if st.is_paused { "继续" } else { "暂停" };
-                    if ui
-                        .add(
-                            egui::Button::new(egui::RichText::new(pause_txt).color(Color32::WHITE))
-                                .fill(Color32::from_rgb(51, 65, 85)),
-                        )
-                        .clicked()
+                    if pill_button(
+                        ui,
+                        egui::RichText::new(pause_txt).size(11.5),
+                        palette::BG_SURFACE_HOVER,
+                        Color32::WHITE,
+                    )
+                    .clicked()
                     {
                         action = RecordHudAction::TogglePause;
                     }

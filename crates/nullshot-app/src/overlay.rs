@@ -1,18 +1,19 @@
 use crate::icons::{IconKind, draw_icon, tool_icon_button};
+use crate::theme::{mac_toggle, palette};
 use core_engine::{Annotation, CaptureSession, ToolKind};
 use core_redact::{
     RedactionMode, RedactionOptions, RedactionRegion, detect_sensitive_blocks,
     expand_with_ocr_guard, render_redaction_patch,
 };
-use std::collections::HashMap;
 use egui::{
-    Color32, ColorImage, CornerRadius, Pos2, Rect, Shadow, Stroke, TextureHandle, TextureOptions,
-    Vec2, ViewportBuilder, ViewportId,
+    Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, Sense, Shadow, Stroke, StrokeKind,
+    TextureHandle, TextureOptions, Vec2, ViewportBuilder, ViewportId,
 };
 use platform_api::{
     DisplayInfo, LiveRedactionZone, PhysicalRect, PlatformBackend, RecordingFormat, RgbaImage,
     WindowInfo,
 };
+use std::collections::HashMap;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,7 +103,6 @@ pub struct CaptureOverlayState {
     pub session: CaptureSession,
     pub is_standalone_image: bool,
     pub intent: CaptureIntent,
-    /// Selection rectangle in UI logical coordinates (within canvas rect).
     pub selection: Option<Rect>,
     pub hovered_window: Option<Rect>,
     pub active_tool: ToolKind,
@@ -116,8 +116,10 @@ pub struct CaptureOverlayState {
     drag_mode: DragMode,
     /// Immutable base screenshot GPU texture uploaded ONCE (never cloned or re-uploaded on redaction).
     texture: Option<TextureHandle>,
-    /// Per-redaction tiny GPU patch textures keyed by CSPRNG nonce (O(patch_area), < 0.1ms, instant Undo/Redo).
+    /// Per-redaction tiny GPU patch textures keyed by CSPRNG nonce (O(patch_area), < 0.1ms).
     redaction_patches: HashMap<[u8; 32], (PhysicalRect, TextureHandle)>,
+    /// Manual drag offset applied to the floating pill toolbar via its grip dots.
+    toolbar_drag_offset: Vec2,
     pub show_ocr_panel: bool,
     pub ocr_text_joined: String,
     pub barcode_summary: Option<String>,
@@ -157,6 +159,7 @@ impl CaptureOverlayState {
             drag_mode: DragMode::None,
             texture: None,
             redaction_patches: HashMap::new(),
+            toolbar_drag_offset: Vec2::ZERO,
             show_ocr_panel: false,
             ocr_text_joined: String::new(),
             barcode_summary: None,
@@ -188,14 +191,14 @@ impl CaptureOverlayState {
         }
         let margin = 48.0;
         let avail_w = (viewport_rect.width() - margin * 2.0).max(100.0);
-        let avail_h = (viewport_rect.height() - margin * 2.0 - 72.0).max(100.0);
+        let avail_h = (viewport_rect.height() - margin * 2.0 - 78.0).max(100.0);
         let img_w = self.session.base_image.width as f32;
         let img_h = self.session.base_image.height as f32;
         let fit = (avail_w / img_w).min(avail_h / img_h).min(1.0);
         let w = img_w * fit;
         let h = img_h * fit;
         Rect::from_center_size(
-            Pos2::new(viewport_rect.center().x, viewport_rect.center().y - 24.0),
+            Pos2::new(viewport_rect.center().x, viewport_rect.center().y - 26.0),
             Vec2::new(w, h),
         )
     }
@@ -295,7 +298,7 @@ impl CaptureOverlayState {
             self.redact_settings.safe_padding_px,
         );
         if hits.is_empty() {
-            self.toast = Some("未在选区内检测到常见敏感信息 (Key/手机号/邮箱/IP)".into());
+            self.toast = Some("未在选区内检测到敏感信息 (API Key / 手机号 / 邮箱 / IP)".into());
             return;
         }
         let count = hits.len();
@@ -303,7 +306,7 @@ impl CaptureOverlayState {
             mode: self.redact_settings.mode,
             block_size: self.redact_settings.block_size,
             fill_color: self.redact_settings.solid_color,
-            safe_padding_px: 0, // already expanded by detector
+            safe_padding_px: 0,
             max_length_jitter_px: self.redact_settings.length_jitter_px,
         };
         for hit in hits {
@@ -313,11 +316,9 @@ impl CaptureOverlayState {
                     opts.clone(),
                 )));
         }
-        self.toast = Some(format!("🛡 已自动销毁 {} 处敏感信息（零互信息不可逆）", count));
+        self.toast = Some(format!("已自动销毁 {} 处敏感信息（零互信息不可逆）", count));
     }
 
-    /// Runs Apple Vision OCR ONLY on a small local neighborhood around `rect` when `snap_to_ocr`
-    /// is explicitly enabled, avoiding full-display 5K OCR stalls.
     fn local_ocr_guard(
         &self,
         platform: &Arc<dyn PlatformBackend>,
@@ -437,7 +438,10 @@ pub fn show_capture_overlay(
                             &patch_img.pixels,
                         );
                         let tex = vp_ctx.load_texture(
-                            format!("nullshot_redact_{:02x}{:02x}", region.nonce[0], region.nonce[1]),
+                            format!(
+                                "nullshot_redact_{:02x}{:02x}",
+                                region.nonce[0], region.nonce[1]
+                            ),
                             color_img,
                             TextureOptions::NEAREST,
                         );
@@ -447,7 +451,7 @@ pub fn show_capture_overlay(
             }
         }
 
-        // Global shortcuts inside overlay
+        // Keyboard shortcuts inside overlay
         let typing_text = state.pending_text_pos.is_some();
         if !typing_text {
             if vp_ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.viewport().close_requested()) {
@@ -482,10 +486,10 @@ pub fn show_capture_overlay(
             }
         }
 
-        // Paint backdrop
+        // Backdrop
         if state.is_standalone_image {
             ui.painter()
-                .rect_filled(viewport_rect, 0.0, Color32::from_rgba_unmultiplied(15, 18, 26, 232));
+                .rect_filled(viewport_rect, 0.0, Color32::from_rgba_unmultiplied(14, 16, 22, 236));
         }
         if let Some(tex) = &state.texture {
             ui.painter().image(
@@ -512,15 +516,14 @@ pub fn show_capture_overlay(
             }
         }
 
-        // Interaction layer over canvas
+        // Canvas pointer interaction
         let interact_resp = ui.interact(
             viewport_rect,
             ui.scope_id().with("nullshot_canvas_interact"),
-            egui::Sense::click_and_drag(),
+            Sense::click_and_drag(),
         );
         let pointer_pos = vp_ctx.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
 
-        // Window / element snapping before selection exists
         if state.selection.is_none() && !state.is_standalone_image {
             if let Some(pos) = pointer_pos {
                 let global_x = state.display.logical_x + pos.x;
@@ -547,7 +550,6 @@ pub fn show_capture_overlay(
             }
         }
 
-        // Handle pointer press/drag/release on canvas (foreground Areas/Windows automatically take priority)
         let canvas_has_pointer = interact_resp.hovered()
             || interact_resp.dragged()
             || interact_resp.drag_stopped()
@@ -556,7 +558,6 @@ pub fn show_capture_overlay(
             if interact_resp.drag_started() {
                 if let Some(pos) = interact_resp.interact_pointer_pos() {
                     if let Some(sel) = state.selection {
-                        // 1. Check resize handles first
                         let mut hit_handle = None;
                         for (h, hpos) in handle_positions(sel) {
                             if pos.distance(hpos) <= 9.0 {
@@ -580,10 +581,12 @@ pub fn show_capture_overlay(
                         } else if !state.is_standalone_image {
                             state.drag_mode = DragMode::Selecting { anchor: pos };
                             state.selection = Some(Rect::from_two_pos(pos, pos));
+                            state.toolbar_drag_offset = Vec2::ZERO;
                         }
                     } else {
                         state.drag_mode = DragMode::Selecting { anchor: pos };
                         state.selection = Some(Rect::from_two_pos(pos, pos));
+                        state.toolbar_drag_offset = Vec2::ZERO;
                     }
                 }
             } else if interact_resp.dragged() {
@@ -644,7 +647,6 @@ pub fn show_capture_overlay(
                             if sel.width() < 8.0 || sel.height() < 8.0 {
                                 state.selection = state.hovered_window;
                             }
-                            // Auto-trigger special intent right after selection!
                             if let Some(sel) = state.selection {
                                 match state.intent {
                                     CaptureIntent::QuickOcr => {
@@ -790,9 +792,9 @@ pub fn show_capture_overlay(
             }
         }
 
-        // Paint dark scrim outside selection (or hovered window)
+        // Dark scrim outside selection
         let active_box = state.selection.or(state.hovered_window);
-        let scrim = Color32::from_rgba_unmultiplied(0, 0, 0, 108);
+        let scrim = Color32::from_rgba_unmultiplied(8, 10, 15, 112);
         if let Some(sel) = active_box {
             if !state.is_standalone_image {
                 ui.painter().rect_filled(
@@ -821,45 +823,47 @@ pub fn show_capture_overlay(
             ui.painter().rect_stroke(
                 sel,
                 0.0,
-                Stroke::new(1.75, Color32::from_rgb(59, 130, 246)),
-                egui::StrokeKind::Outside,
+                Stroke::new(1.6, Color32::from_rgb(59, 130, 246)),
+                StrokeKind::Outside,
             );
 
-            // Paint 8 blue-bordered white circular handles once locked (just like reference!)
+            // Clean white-centered blue-ring selection handles (matching reference)
             if state.selection.is_some() {
                 for (_, hpos) in handle_positions(sel) {
-                    ui.painter().circle_filled(hpos, 4.5, Color32::from_rgb(37, 99, 235));
-                    ui.painter().circle_stroke(hpos, 4.5, Stroke::new(1.5, Color32::WHITE));
+                    ui.painter().circle_filled(hpos, 4.3, Color32::WHITE);
+                    ui.painter().circle_stroke(hpos, 4.3, Stroke::new(1.8, Color32::from_rgb(59, 130, 246)));
                 }
             }
 
-            // Dimension badge above top-left of selection
+            // Sleek frosted dimension pill above selection
             let phys = state.ui_rect_to_physical(sel, canvas);
             let dim_label = format!("{} × {}", phys.width, phys.height);
-            let badge_pos = Pos2::new(sel.left(), (sel.top() - 26.0).max(6.0));
-            let badge_rect = Rect::from_min_size(badge_pos, Vec2::new(96.0, 21.0));
+            let galley = ui.painter().layout_no_wrap(dim_label, FontId::monospace(11.0), Color32::WHITE);
+            let badge_size = galley.size() + Vec2::new(14.0, 7.0);
+            let badge_pos = Pos2::new(sel.left(), (sel.top() - badge_size.y - 8.0).max(8.0));
+            let badge_rect = Rect::from_min_size(badge_pos, badge_size);
             ui.painter().rect_filled(
                 badge_rect,
-                CornerRadius::same(5),
-                Color32::from_rgba_unmultiplied(15, 23, 42, 215),
+                CornerRadius::same(6),
+                Color32::from_rgba_unmultiplied(15, 18, 26, 218),
             );
-            ui.painter().text(
-                badge_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                dim_label,
-                egui::FontId::monospace(11.5),
-                Color32::WHITE,
+            ui.painter().rect_stroke(
+                badge_rect,
+                CornerRadius::same(6),
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+                StrokeKind::Inside,
             );
+            ui.painter().galley(badge_rect.center() - galley.size() * 0.5, galley, Color32::WHITE);
         } else {
             ui.painter().rect_filled(viewport_rect, 0.0, scrim);
         }
 
-        // Paint committed vector annotations directly on GPU
+        // Committed vector annotations
         for ann in &state.session.annotations {
             paint_vector_annotation(ui.painter(), ann, state, canvas);
         }
 
-        // Paint live in-progress drawing preview
+        // Live in-progress drawing / redaction drag preview
         if let DragMode::Drawing { start_img } = state.drag_mode {
             if let Some(end_img) = state.live_drag_end {
                 let p0 = state.img_to_ui(start_img.0, start_img.1, canvas);
@@ -875,21 +879,25 @@ pub fn show_capture_overlay(
                     ui.painter().rect_filled(
                         live_r,
                         2.0,
-                        Color32::from_rgba_unmultiplied(15, 23, 42, 165),
+                        Color32::from_rgba_unmultiplied(16, 22, 32, 130),
                     );
                     ui.painter().rect_stroke(
                         live_r,
                         2.0,
-                        Stroke::new(1.5, Color32::from_rgb(52, 211, 153)),
-                        egui::StrokeKind::Middle,
+                        Stroke::new(1.4, palette::ACCENT_EMERALD),
+                        StrokeKind::Outside,
                     );
                 } else {
                     match state.active_tool {
                         ToolKind::Rect => {
-                            ui.painter().rect_stroke(live_r, 0.0, Stroke::new(state.stroke_width, c), egui::StrokeKind::Middle);
+                            ui.painter().rect_stroke(live_r, 0.0, Stroke::new(state.stroke_width, c), StrokeKind::Middle);
                         }
                         ToolKind::Ellipse => {
-                            let shape = egui::Shape::ellipse_stroke(live_r.center(), live_r.size() * 0.5, Stroke::new(state.stroke_width, c));
+                            let shape = egui::Shape::ellipse_stroke(
+                                live_r.center(),
+                                live_r.size() * 0.5,
+                                Stroke::new(state.stroke_width, c),
+                            );
                             ui.painter().add(shape);
                         }
                         ToolKind::Line | ToolKind::Arrow => {
@@ -911,14 +919,14 @@ pub fn show_capture_overlay(
             }
         }
 
-        // Magnifier + HEX color picker when choosing initial region
+        // Sleek Glass Magnifier before selection
         if state.selection.is_none() {
             if let Some(pos) = pointer_pos {
                 draw_magnifier(ui.painter(), &vp_ctx, pos, state, canvas, platform);
             }
         }
 
-        // Inline Text Annotation Popover
+        // Inline Text Popover
         if let Some(text_pt) = state.pending_text_pos {
             let ui_pt = state.img_to_ui(text_pt.0, text_pt.1, canvas);
             egui::Area::new(egui::Id::unique("nullshot_inline_text"))
@@ -926,19 +934,25 @@ pub fn show_capture_overlay(
                 .order(egui::Order::Foreground)
                 .show(&vp_ctx, |ui| {
                     egui::Frame::new()
-                        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 245))
-                        .corner_radius(CornerRadius::same(8))
-                        .stroke(Stroke::new(1.5, Color32::from_rgb(59, 130, 246)))
-                        .inner_margin(6.0)
+                        .fill(Color32::from_rgba_unmultiplied(20, 24, 34, 244))
+                        .corner_radius(CornerRadius::same(10))
+                        .stroke(Stroke::new(1.2, palette::ACCENT_BLUE))
+                        .shadow(Shadow {
+                            offset: [0, 6],
+                            blur: 18,
+                            spread: 0,
+                            color: Color32::from_rgba_unmultiplied(0, 0, 0, 90),
+                        })
+                        .inner_margin(8.0)
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 let resp = ui.add(
                                     egui::TextEdit::singleline(&mut state.pending_text)
                                         .hint_text("输入标注文字，回车确认")
-                                        .desired_width(180.0),
+                                        .desired_width(190.0),
                                 );
                                 resp.request_focus();
-                                if ui.button("✓").clicked()
+                                if ui.button("确认").clicked()
                                     || ui.input(|i| i.key_pressed(egui::Key::Enter))
                                 {
                                     let txt = state.pending_text.trim().to_string();
@@ -964,47 +978,64 @@ pub fn show_capture_overlay(
                 });
         }
 
-        // 3-Segment Minimalist Floating Pill Toolbar (shown once selection exists)
+        // ── 3-Segment Minimalist White Frosted Pill Toolbar (Draggable!) ─────
         if let Some(sel) = state.selection {
-            let toolbar_w = 696.0;
-            let bar_x = (sel.right() - toolbar_w)
-                .clamp(12.0, (viewport_rect.width() - toolbar_w - 12.0).max(12.0));
-            let below_y = sel.bottom() + 10.0;
-            let bar_y = if below_y + 92.0 < viewport_rect.bottom() {
+            let toolbar_w = 740.0;
+            let base_x = (sel.right() - toolbar_w)
+                .clamp(14.0, (viewport_rect.width() - toolbar_w - 14.0).max(14.0));
+            let below_y = sel.bottom() + 12.0;
+            let base_y = if below_y + 96.0 < viewport_rect.bottom() {
                 below_y
-            } else if sel.top() - 56.0 > 12.0 {
+            } else if sel.top() - 58.0 > 14.0 {
                 sel.top() - 54.0
             } else {
-                (viewport_rect.bottom() - 96.0).max(12.0)
+                (viewport_rect.bottom() - 98.0).max(14.0)
             };
+            let bar_pos = Pos2::new(
+                (base_x + state.toolbar_drag_offset.x).clamp(8.0, (viewport_rect.width() - 260.0).max(8.0)),
+                (base_y + state.toolbar_drag_offset.y).clamp(8.0, (viewport_rect.height() - 60.0).max(8.0)),
+            );
 
             egui::Area::new(egui::Id::unique("nullshot_pill_toolbar"))
-                .fixed_pos(Pos2::new(bar_x, bar_y))
+                .fixed_pos(bar_pos)
                 .order(egui::Order::Foreground)
                 .show(&vp_ctx, |ui| {
                     egui::Frame::new()
-                        .fill(Color32::from_rgba_unmultiplied(252, 252, 254, 246))
-                        .corner_radius(CornerRadius::same(12))
-                        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(15, 23, 42, 32)))
+                        .fill(palette::PILL_LIGHT_BG)
+                        .corner_radius(CornerRadius::same(13))
+                        .stroke(Stroke::new(1.0, palette::PILL_LIGHT_BORDER))
                         .shadow(Shadow {
-                            offset: [0, 4],
-                            blur: 16,
+                            offset: [0, 6],
+                            blur: 22,
                             spread: 0,
-                            color: Color32::from_rgba_unmultiplied(0, 0, 0, 45),
+                            color: Color32::from_rgba_unmultiplied(0, 0, 0, 52),
                         })
-                        .inner_margin(egui::Margin::symmetric(8, 5))
+                        .inner_margin(egui::Margin::symmetric(10, 6))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 3.0;
+                                ui.spacing_mut().item_spacing.x = 4.0;
 
-                                // Grip dots
-                                let (grip_r, _) = ui.allocate_exact_size(Vec2::new(14.0, 28.0), egui::Sense::hover());
-                                draw_icon(ui.painter(), grip_r, IconKind::DragGrip, Color32::from_rgb(160, 166, 178));
+                                // Draggable 6-dot grip handle
+                                let (grip_r, grip_resp) = ui.allocate_exact_size(Vec2::new(16.0, 30.0), Sense::drag());
+                                if grip_resp.dragged() {
+                                    state.toolbar_drag_offset += grip_resp.drag_delta();
+                                }
+                                draw_icon(
+                                    ui.painter(),
+                                    grip_r,
+                                    IconKind::DragGrip,
+                                    if grip_resp.hovered() || grip_resp.dragged() {
+                                        Color32::from_rgb(90, 98, 112)
+                                    } else {
+                                        Color32::from_rgb(168, 174, 186)
+                                    },
+                                );
+                                let _ = grip_resp.on_hover_text("拖拽移动工具栏");
 
                                 // Group 1: Annotations
                                 for (icon, tool, tip) in [
                                     (IconKind::Rect, ToolKind::Rect, "矩形框"),
-                                    (IconKind::Ellipse, ToolKind::Ellipse, "圆形/椭圆"),
+                                    (IconKind::Ellipse, ToolKind::Ellipse, "圆形 / 椭圆"),
                                     (IconKind::Line, ToolKind::Line, "直线"),
                                     (IconKind::Arrow, ToolKind::Arrow, "箭头"),
                                     (IconKind::Brush, ToolKind::Freehand, "画笔"),
@@ -1022,7 +1053,7 @@ pub fn show_capture_overlay(
 
                                 toolbar_divider(ui);
 
-                                // Group 2: Anti-AI Redaction + Power Utilities
+                                // Group 2: Anti-AI Redaction + Utilities
                                 if tool_icon_button(
                                     ui,
                                     IconKind::FakeMosaic,
@@ -1055,7 +1086,7 @@ pub fn show_capture_overlay(
                                         ToolKind::SolidRedact | ToolKind::SemanticMask | ToolKind::FrostedNoise
                                     ),
                                     true,
-                                    "防 AI 硬遮盖 / 语义斜纹（支持长度扰动）",
+                                    "防 AI 硬遮盖 / 语义斜纹",
                                 )
                                 .clicked()
                                 {
@@ -1067,7 +1098,7 @@ pub fn show_capture_overlay(
                                     IconKind::AutoShield,
                                     false,
                                     true,
-                                    "一键扫描敏感信息并自动防 AI 打码 (API Key/手机号/邮箱/IP)",
+                                    "一键扫描敏感信息并自动防 AI 打码 (Key/手机/邮箱/IP)",
                                 )
                                 .clicked()
                                 {
@@ -1084,7 +1115,7 @@ pub fn show_capture_overlay(
                                         ),
                                     };
                                 }
-                                if tool_icon_button(ui, IconKind::Ocr, state.show_ocr_panel, true, "离线 OCR 文本提取 (Apple Vision)").clicked() {
+                                if tool_icon_button(ui, IconKind::Ocr, state.show_ocr_panel, true, "离线 OCR 文本提取").clicked() {
                                     state.ensure_ocr_for_selection(platform, canvas);
                                     state.show_ocr_panel = !state.show_ocr_panel;
                                 }
@@ -1107,7 +1138,7 @@ pub fn show_capture_overlay(
                                     }
                                 }
                                 if !state.is_standalone_image {
-                                    if tool_icon_button(ui, IconKind::ScrollCapture, false, true, "从当前选区开始滚动长截图").clicked() {
+                                    if tool_icon_button(ui, IconKind::ScrollCapture, false, true, "滚动长截图").clicked() {
                                         outcome = OverlayOutcome::StartScroll {
                                             display_id: state.display.id,
                                             logical_x: state.display.logical_x + sel.left(),
@@ -1122,7 +1153,7 @@ pub fn show_capture_overlay(
                                         IconKind::Record,
                                         false,
                                         true,
-                                        "录制当前选区（已画打码框将作为实时防 AI 视频遮挡烧录）",
+                                        "录制当前选区（已画打码框将实时烧录为视频防 AI 遮挡）",
                                     )
                                     .clicked()
                                     {
@@ -1141,7 +1172,7 @@ pub fn show_capture_overlay(
 
                                 toolbar_divider(ui);
 
-                                // Group 3: Undo, Redo, Save, Cancel, Confirm/Copy
+                                // Group 3: Undo, Redo, Save, Cancel, Confirm
                                 if tool_icon_button(ui, IconKind::Undo, false, state.session.can_undo(), "撤销 (⌘Z)").clicked() {
                                     state.session.undo();
                                 }
@@ -1168,7 +1199,7 @@ pub fn show_capture_overlay(
                                 if tool_icon_button(ui, IconKind::Cancel, false, true, "取消 (Esc)").clicked() {
                                     outcome = OverlayOutcome::Cancelled;
                                 }
-                                if tool_icon_button(ui, IconKind::Confirm, false, true, "完成并复制无痕净图 (Enter)").clicked() {
+                                if tool_icon_button(ui, IconKind::Confirm, false, true, "复制无痕净图 (Enter)").clicked() {
                                     state.session.set_crop(state.ui_rect_to_physical(sel, canvas));
                                     if let Ok(png) = state.session.export_clean_png() {
                                         if platform.copy_image_to_clipboard(&png).is_ok() {
@@ -1183,21 +1214,26 @@ pub fn show_capture_overlay(
                             });
                         });
 
-                    // Contextual Sub-Toolbar for Anti-AI Redaction or Drawing Color/Width
+                    // Contextual Floating Sub-Pill (Anti-AI Redaction or Drawing Style)
                     if CaptureOverlayState::is_redaction_tool(state.active_tool) {
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                         egui::Frame::new()
-                            .fill(Color32::from_rgba_unmultiplied(18, 22, 30, 238))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(egui::Margin::symmetric(10, 5))
+                            .fill(Color32::from_rgba_unmultiplied(18, 21, 30, 240))
+                            .corner_radius(CornerRadius::same(11))
+                            .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 26)))
+                            .shadow(Shadow {
+                                offset: [0, 4],
+                                blur: 16,
+                                spread: 0,
+                                color: Color32::from_rgba_unmultiplied(0, 0, 0, 65),
+                            })
+                            .inner_margin(egui::Margin::symmetric(12, 6))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("🛡 防 AI 模式:")
-                                            .color(Color32::from_rgb(52, 211, 153))
-                                            .size(11.5)
-                                            .strong(),
-                                    );
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let (ic, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                                    draw_icon(ui.painter(), ic, IconKind::AutoShield, palette::ACCENT_EMERALD);
+
                                     for (lbl, tool, mode) in [
                                         ("伪马赛克", ToolKind::FakeMosaic, RedactionMode::FakeMosaic),
                                         ("无痕擦除", ToolKind::SmartErase, RedactionMode::SmartErase),
@@ -1205,49 +1241,82 @@ pub fn show_capture_overlay(
                                         ("语义斜纹", ToolKind::SemanticMask, RedactionMode::SemanticMask),
                                         ("纯色黑块", ToolKind::SolidRedact, RedactionMode::SolidBlock),
                                     ] {
-                                        let selected = state.active_tool == tool;
-                                        if ui.selectable_label(selected, egui::RichText::new(lbl).color(Color32::WHITE).size(11.5)).clicked() {
+                                        let active = state.active_tool == tool;
+                                        if sub_pill_chip(ui, lbl, active) {
                                             state.active_tool = tool;
                                             state.redact_settings.mode = mode;
                                         }
                                     }
-                                    ui.separator();
-                                    ui.checkbox(&mut state.redact_settings.snap_to_ocr, egui::RichText::new("OCR防漏字").color(Color32::WHITE).size(11.5));
+
+                                    ui.add_space(6.0);
+                                    ui.label(egui::RichText::new("防漏字").size(11.5).color(palette::TEXT_SECONDARY));
+                                    mac_toggle(ui, &mut state.redact_settings.snap_to_ocr);
+
+                                    ui.add_space(4.0);
+                                    ui.label(egui::RichText::new("长度扰动").size(11.5).color(palette::TEXT_SECONDARY));
                                     let mut jitter_on = state.redact_settings.length_jitter_px > 0;
-                                    if ui.checkbox(&mut jitter_on, egui::RichText::new("长度扰动").color(Color32::WHITE).size(11.5)).changed() {
+                                    if mac_toggle(ui, &mut jitter_on).changed() {
                                         state.redact_settings.length_jitter_px = if jitter_on { 16 } else { 0 };
                                     }
                                 });
                             });
                     } else if state.active_tool != ToolKind::Select {
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                         egui::Frame::new()
-                            .fill(Color32::from_rgba_unmultiplied(252, 252, 254, 240))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(egui::Margin::symmetric(10, 4))
+                            .fill(palette::PILL_LIGHT_BG)
+                            .corner_radius(CornerRadius::same(11))
+                            .stroke(Stroke::new(1.0, palette::PILL_LIGHT_BORDER))
+                            .shadow(Shadow {
+                                offset: [0, 4],
+                                blur: 14,
+                                spread: 0,
+                                color: Color32::from_rgba_unmultiplied(0, 0, 0, 38),
+                            })
+                            .inner_margin(egui::Margin::symmetric(12, 6))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
                                     for swatch in [
                                         [239, 68, 68, 255],
                                         [245, 158, 11, 255],
-                                        [34, 197, 94, 255],
+                                        [16, 185, 129, 255],
                                         [59, 130, 246, 255],
-                                        [168, 85, 247, 255],
-                                        [17, 24, 39, 255],
+                                        [139, 92, 246, 255],
+                                        [24, 28, 36, 255],
                                     ] {
-                                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::click());
+                                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
                                         let c = Color32::from_rgb(swatch[0], swatch[1], swatch[2]);
-                                        ui.painter().circle_filled(r.center(), 6.5, c);
+                                        ui.painter().circle_filled(r.center(), 6.8, c);
                                         if state.stroke_color == swatch {
-                                            ui.painter().circle_stroke(r.center(), 7.8, Stroke::new(1.5, Color32::from_rgb(37, 99, 235)));
+                                            ui.painter().circle_stroke(
+                                                r.center(),
+                                                8.6,
+                                                Stroke::new(1.6, palette::ACCENT_BLUE),
+                                            );
                                         }
                                         if resp.clicked() {
                                             state.stroke_color = swatch;
                                         }
                                     }
-                                    ui.separator();
-                                    for (lbl, w) in [("细", 2.0), ("中", 3.5), ("粗", 6.5)] {
-                                        if ui.selectable_label((state.stroke_width - w).abs() < 0.2, lbl).clicked() {
+
+                                    toolbar_divider(ui);
+
+                                    for (radius, w) in [(2.5, 2.0), (4.2, 3.5), (6.2, 6.5)] {
+                                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+                                        let active = (state.stroke_width - w).abs() < 0.2;
+                                        if active {
+                                            ui.painter().rect_filled(
+                                                r,
+                                                CornerRadius::same(6),
+                                                Color32::from_rgba_unmultiplied(59, 130, 246, 28),
+                                            );
+                                        }
+                                        ui.painter().circle_filled(
+                                            r.center(),
+                                            radius,
+                                            if active { palette::ACCENT_BLUE } else { palette::PILL_ICON_DEFAULT },
+                                        );
+                                        if resp.clicked() {
                                             state.stroke_width = w;
                                         }
                                     }
@@ -1259,13 +1328,17 @@ pub fn show_capture_overlay(
 
         // OCR Floating Result Drawer
         if state.show_ocr_panel {
-            egui::Window::new("离线 OCR 文本提取 (Apple Vision)")
+            egui::Window::new("离线 OCR 文本提取")
                 .default_pos(Pos2::new(28.0, 48.0))
                 .default_size(Vec2::new(360.0, 280.0))
                 .collapsible(false)
                 .show(&vp_ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(format!("共识别 {} 行", state.session.ocr_blocks.len()));
+                        ui.label(
+                            egui::RichText::new(format!("Apple Vision · 共 {} 行", state.session.ocr_blocks.len()))
+                                .size(12.0)
+                                .color(palette::TEXT_SECONDARY),
+                        );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.button("关闭").clicked() {
                                 state.show_ocr_panel = false;
@@ -1287,35 +1360,64 @@ pub fn show_capture_overlay(
                 });
         }
 
-        // Toast notification banner at top-center
+        // Sleek floating Toast pill at top-center
         if let Some(msg) = &state.toast {
+            let galley = ui.painter().layout_no_wrap(
+                msg.clone(),
+                FontId::proportional(12.0),
+                Color32::from_rgb(236, 240, 248),
+            );
             let banner = Rect::from_center_size(
                 Pos2::new(viewport_rect.center().x, 34.0),
-                Vec2::new(420.0, 30.0),
+                galley.size() + Vec2::new(28.0, 14.0),
             );
             ui.painter().rect_filled(
                 banner,
-                CornerRadius::same(15),
-                Color32::from_rgba_unmultiplied(15, 23, 42, 230),
+                CornerRadius::same(16),
+                Color32::from_rgba_unmultiplied(16, 20, 28, 232),
             );
-            ui.painter().text(
-                banner.center(),
-                egui::Align2::CENTER_CENTER,
-                msg,
-                egui::FontId::proportional(12.5),
-                Color32::from_rgb(226, 232, 240),
+            ui.painter().rect_stroke(
+                banner,
+                CornerRadius::same(16),
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+                StrokeKind::Inside,
             );
+            ui.painter()
+                .galley(banner.center() - galley.size() * 0.5, galley, Color32::WHITE);
         }
     });
 
     outcome
 }
 
+fn sub_pill_chip(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
+    let fg = if active { Color32::WHITE } else { palette::TEXT_SECONDARY };
+    let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(11.5), fg);
+    let (rect, resp) = ui.allocate_exact_size(galley.size() + Vec2::new(14.0, 8.0), Sense::click());
+    if active {
+        ui.painter().rect_filled(rect, CornerRadius::same(6), palette::BG_SEGMENT_ACTIVE);
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 32)),
+            StrokeKind::Inside,
+        );
+    } else if resp.hovered() {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(6),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+        );
+    }
+    ui.painter().galley(rect.center() - galley.size() * 0.5, galley, fg);
+    resp.clicked()
+}
+
 fn toolbar_divider(ui: &mut egui::Ui) {
-    let (r, _) = ui.allocate_exact_size(Vec2::new(7.0, 22.0), egui::Sense::hover());
+    let (r, _) = ui.allocate_exact_size(Vec2::new(8.0, 24.0), Sense::hover());
     ui.painter().line_segment(
-        [Pos2::new(r.center().x, r.top() + 3.0), Pos2::new(r.center().x, r.bottom() - 3.0)],
-        Stroke::new(1.0, Color32::from_rgb(222, 226, 234)),
+        [Pos2::new(r.center().x, r.top() + 4.0), Pos2::new(r.center().x, r.bottom() - 4.0)],
+        Stroke::new(1.0, palette::PILL_DIVIDER),
     );
 }
 
@@ -1335,7 +1437,7 @@ fn paint_vector_annotation(
             if *filled {
                 painter.rect_filled(r, 0.0, c);
             } else {
-                painter.rect_stroke(r, 0.0, Stroke::new((stroke_width * scale_x).max(1.2), c), egui::StrokeKind::Middle);
+                painter.rect_stroke(r, 0.0, Stroke::new((stroke_width * scale_x).max(1.2), c), StrokeKind::Middle);
             }
         }
         Annotation::Ellipse { rect, color, stroke_width, filled } => {
@@ -1396,7 +1498,7 @@ fn paint_vector_annotation(
                 p,
                 egui::Align2::LEFT_TOP,
                 content,
-                egui::FontId::proportional((font_size * scale_x).max(10.0)),
+                FontId::proportional((font_size * scale_x).max(10.0)),
                 c,
             );
         }
@@ -1411,11 +1513,11 @@ fn paint_vector_annotation(
                 center,
                 egui::Align2::CENTER_CENTER,
                 number.to_string(),
-                egui::FontId::proportional(r * 1.2),
+                FontId::proportional(r * 1.2),
                 fg,
             );
         }
-        Annotation::Redaction(_) => {} // Rendered directly into GPU texture
+        Annotation::Redaction(_) => {}
     }
 }
 
@@ -1431,31 +1533,36 @@ fn draw_magnifier(
     let px = (ix.round() as i32).clamp(0, state.session.base_image.width as i32 - 1);
     let py = (iy.round() as i32).clamp(0, state.session.base_image.height as i32 - 1);
     let center_rgba = state.session.base_image.get_pixel(px as u32, py as u32);
+    let swatch = Color32::from_rgb(center_rgba[0], center_rgba[1], center_rgba[2]);
     let hex = format!("#{:02X}{:02X}{:02X}", center_rgba[0], center_rgba[1], center_rgba[2]);
 
     if ctx.input(|i| i.key_pressed(egui::Key::C)) {
         let _ = platform.copy_text_to_clipboard(&hex);
     }
 
-    let box_size = Vec2::new(112.0, 134.0);
+    let box_size = Vec2::new(118.0, 146.0);
     let origin = Pos2::new(
-        if pointer.x + 130.0 < canvas.right() {
+        if pointer.x + 136.0 < canvas.right() {
             pointer.x + 18.0
         } else {
-            pointer.x - 130.0
+            pointer.x - 136.0
         },
-        if pointer.y + 150.0 < canvas.bottom() {
+        if pointer.y + 162.0 < canvas.bottom() {
             pointer.y + 18.0
         } else {
-            pointer.y - 150.0
+            pointer.y - 162.0
         },
     );
     let panel = Rect::from_min_size(origin, box_size);
-    painter.rect_filled(panel, CornerRadius::same(8), Color32::from_rgba_unmultiplied(15, 20, 28, 235));
-    painter.rect_stroke(panel, CornerRadius::same(8), Stroke::new(1.0, Color32::from_rgb(71, 85, 105)), egui::StrokeKind::Inside);
+    painter.rect_filled(panel, CornerRadius::same(10), Color32::from_rgba_unmultiplied(15, 18, 26, 238));
+    painter.rect_stroke(
+        panel,
+        CornerRadius::same(10),
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 32)),
+        StrokeKind::Inside,
+    );
 
-    // 9x9 zoomed pixel grid
-    let grid_top = panel.min + Vec2::new(6.0, 6.0);
+    let grid_top = panel.min + Vec2::new(9.0, 9.0);
     let cell = 11.0;
     for dy in -4..=4 {
         for dx in -4..=4 {
@@ -1470,13 +1577,24 @@ fn draw_magnifier(
         }
     }
     let center_cell = Rect::from_min_size(grid_top + Vec2::new(4.0 * cell, 4.0 * cell), Vec2::splat(cell));
-    painter.rect_stroke(center_cell, 0.0, Stroke::new(1.5, Color32::from_rgb(59, 130, 246)), egui::StrokeKind::Middle);
+    painter.rect_stroke(center_cell, 0.0, Stroke::new(1.5, palette::ACCENT_BLUE), StrokeKind::Middle);
 
+    // Color swatch dot + HEX + coordinates
+    let row_y = panel.bottom() - 25.0;
+    painter.circle_filled(Pos2::new(panel.left() + 18.0, row_y), 4.5, swatch);
+    painter.circle_stroke(Pos2::new(panel.left() + 18.0, row_y), 4.5, Stroke::new(1.0, Color32::WHITE));
     painter.text(
-        Pos2::new(panel.center().x, panel.bottom() - 14.0),
+        Pos2::new(panel.left() + 28.0, row_y),
+        egui::Align2::LEFT_CENTER,
+        format!("{hex} · C"),
+        FontId::monospace(10.5),
+        Color32::from_rgb(236, 240, 248),
+    );
+    painter.text(
+        Pos2::new(panel.center().x, panel.bottom() - 10.0),
         egui::Align2::CENTER_CENTER,
-        format!("{} · C复制", hex),
-        egui::FontId::monospace(10.5),
-        Color32::from_rgb(226, 232, 240),
+        format!("{px}, {py}"),
+        FontId::monospace(9.5),
+        palette::TEXT_MUTED,
     );
 }

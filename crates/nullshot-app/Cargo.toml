@@ -12,6 +12,7 @@ chrono.workspace = true
 core-engine = { path = "../core-engine" }
 core-redact = { path = "../core-redact" }
 core-stitch = { path = "../core-stitch" }
+core-watermark = { path = "../core-watermark" }
 directories.workspace = true
 eframe = "0.38"
 egui = "0.38"

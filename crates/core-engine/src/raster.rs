@@ -88,7 +88,7 @@ pub fn draw_annotation(img: &mut RgbaImage, ann: &Annotation) {
                 font_size,
             );
         }
-        Annotation::Redaction(_) => {}
+        Annotation::Redaction(_) | Annotation::WatermarkRegion(_) => {}
     }
 }
 

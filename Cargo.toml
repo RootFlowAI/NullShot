@@ -4,6 +4,7 @@ members = [
     "crates/platform-api",
     "crates/core-redact",
     "crates/core-stitch",
+    "crates/core-watermark",
     "crates/core-engine",
     "crates/platform-macos",
     "crates/platform-windows",

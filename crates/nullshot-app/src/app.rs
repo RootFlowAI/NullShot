@@ -14,20 +14,36 @@ use crate::theme::{
 };
 use crate::tray_hotkeys::{AppCommand, TrayAndHotkeys};
 use core_redact::{RedactionMode, RedactionOptions, RedactionRegion, render_redaction_patch};
+use core_watermark::{
+    BlindWatermarkResult, FooterTheme, MAX_BLIND_PAYLOAD_BYTES, WatermarkAnchor,
+    WatermarkBadgeStyle, WatermarkContext, WatermarkSettings, WatermarkStyle,
+    apply_visible_watermark, builtin_presets, expand_template, extract_blind_watermark_from_file,
+    render_recording_watermark_overlay,
+};
 use egui::{
     Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, TextureHandle,
     TextureOptions, Vec2, ViewportCommand,
 };
 use platform_api::{PhysicalRect, PlatformBackend, RecordingConfig, RecordingFormat, RgbaImage};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 use tracing::info;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NavTab {
     Redaction,
+    Watermark,
     Recording,
     General,
+}
+
+struct ForensicDecodeMsg {
+    file_name: String,
+    result: Result<Option<BlindWatermarkResult>, String>,
+    elapsed_ms: u128,
 }
 
 pub struct NullShotApp {
@@ -46,6 +62,7 @@ pub struct NullShotApp {
     scroll_session: Option<ActiveScrollSession>,
     recording_hud: Option<ActiveRecordingHud>,
     default_redact: RedactionUiSettings,
+    watermark: WatermarkSettings,
     record_fps: u32,
     record_audio: bool,
     record_format: RecordingFormat,
@@ -55,6 +72,15 @@ pub struct NullShotApp {
     /// Live miniature visual preview of the currently selected Anti-AI redaction mode.
     preview_cache_key: Option<(RedactionMode, u32)>,
     preview_tex: Option<TextureHandle>,
+    /// Live miniature preview of the watermark settings in the Watermark tab.
+    wm_preview_hash: u64,
+    wm_preview_tex: Option<(TextureHandle, u32, u32)>,
+    /// Non-blocking background blind-watermark forensic decoder state.
+    forensic_rx: Option<mpsc::Receiver<ForensicDecodeMsg>>,
+    forensic_busy: bool,
+    forensic_last_file: Option<String>,
+    forensic_last_ms: u128,
+    forensic_result: Option<Result<Option<BlindWatermarkResult>, String>>,
 }
 
 impl NullShotApp {
@@ -109,6 +135,7 @@ impl NullShotApp {
             scroll_session: None,
             recording_hud: None,
             default_redact: cfg.to_redact_settings(),
+            watermark: cfg.watermark,
             record_fps: cfg.record_fps,
             record_audio: cfg.record_audio,
             record_format: cfg.record_format,
@@ -117,6 +144,13 @@ impl NullShotApp {
             recent_outputs: Vec::new(),
             preview_cache_key: None,
             preview_tex: None,
+            wm_preview_hash: 0,
+            wm_preview_tex: None,
+            forensic_rx: None,
+            forensic_busy: false,
+            forensic_last_file: None,
+            forensic_last_ms: 0,
+            forensic_result: None,
         }
     }
 
@@ -132,6 +166,7 @@ impl NullShotApp {
             record_format: self.record_format,
             record_fps: self.record_fps,
             record_audio: self.record_audio,
+            watermark: self.watermark.clone(),
         };
         cfg.set_appearance_enum(self.appearance_pref);
         cfg.save();
@@ -199,6 +234,7 @@ impl NullShotApp {
             windows,
             intent,
             self.default_redact.clone(),
+            self.watermark.clone(),
             self.save_dir.clone(),
         ));
         self.platform.enhance_overlay_windows();
@@ -335,10 +371,43 @@ impl NullShotApp {
                     logical_h,
                     format,
                     live_redactions,
+                    watermark_override,
                 } => {
                     self.close_child_viewport(ctx, vp_id);
                     let out_path = self.default_recording_path(format);
                     let redaction_count = live_redactions.len();
+
+                    // Build pre-rendered transparent RGBA watermark overlay for 60fps MP4 & GIF recording
+                    let rec_wm_settings = watermark_override.or_else(|| {
+                        if self.watermark.record_watermark_enabled {
+                            Some(self.watermark.clone())
+                        } else {
+                            None
+                        }
+                    });
+                    let watermark_overlay = rec_wm_settings.map(|wm| {
+                        let scale = self
+                            .platform
+                            .displays()
+                            .ok()
+                            .and_then(|ds| ds.into_iter().find(|d| d.id == display_id))
+                            .map(|d| d.scale_factor.max(1.0))
+                            .unwrap_or(2.0);
+                        let (out_w, out_h) = match format {
+                            RecordingFormat::Mp4 => (
+                                ((logical_w * scale).round().max(16.0) as u32) & !1,
+                                ((logical_h * scale).round().max(16.0) as u32) & !1,
+                            ),
+                            RecordingFormat::Gif => (
+                                (logical_w * scale).round().max(16.0) as u32,
+                                (logical_h * scale).round().max(16.0) as u32,
+                            ),
+                        };
+                        let wm_ctx = WatermarkContext::new("Recording", out_w, out_h, scale);
+                        render_recording_watermark_overlay(out_w, out_h, scale, &wm, &wm_ctx)
+                    });
+                    let has_wm = watermark_overlay.is_some();
+
                     let cfg = RecordingConfig {
                         display_id,
                         logical_x,
@@ -350,6 +419,7 @@ impl NullShotApp {
                         format,
                         output_path: out_path.clone(),
                         live_redactions,
+                        watermark_overlay,
                     };
                     match self.platform.start_recording(cfg) {
                         Ok(()) => {
@@ -364,7 +434,11 @@ impl NullShotApp {
                                 live_redaction_count: redaction_count,
                             });
                             self.platform.enhance_overlay_windows();
-                            self.last_message = format!("正在录制 {:?}...", format);
+                            self.last_message = if has_wm {
+                                format!("正在录制 {:?}（已实时叠加防泄密水印）...", format)
+                            } else {
+                                format!("正在录制 {:?}...", format)
+                            };
                         }
                         Err(e) => {
                             self.last_message = format!("启动录屏失败: {e}");
@@ -426,6 +500,7 @@ impl NullShotApp {
                             display,
                             stitched,
                             self.default_redact.clone(),
+                            self.watermark.clone(),
                             self.save_dir.clone(),
                         ));
                         self.platform.enhance_overlay_windows();
@@ -570,6 +645,9 @@ impl eframe::App for NullShotApp {
                 if sidebar_nav_row(ui, IconKind::AutoShield, "防 AI 打码", self.active_tab == NavTab::Redaction, &p) {
                     self.active_tab = NavTab::Redaction;
                 }
+                if sidebar_nav_row(ui, IconKind::Watermark, "水印与溯源", self.active_tab == NavTab::Watermark, &p) {
+                    self.active_tab = NavTab::Watermark;
+                }
                 if sidebar_nav_row(ui, IconKind::Record, "录屏与长图", self.active_tab == NavTab::Recording, &p) {
                     self.active_tab = NavTab::Recording;
                 }
@@ -665,8 +743,23 @@ impl eframe::App for NullShotApp {
                     ui.add_space(12.0);
                 }
 
+                self.poll_forensic_decoder(&ctx);
+
+                // Drag-and-drop image anywhere onto the Hub window -> instant blind watermark forensic decode!
+                let dropped_path: Option<PathBuf> = ctx.input(|i| {
+                    i.raw
+                        .dropped_files
+                        .first()
+                        .map(|f| f.path().to_path_buf())
+                });
+                if let Some(path) = dropped_path {
+                    self.active_tab = NavTab::Watermark;
+                    self.start_forensic_decode(&ctx, path);
+                }
+
                 match self.active_tab {
                     NavTab::Redaction => self.render_redaction_tab(ui, &ctx, &p),
+                    NavTab::Watermark => self.render_watermark_tab(ui, &ctx, &p),
                     NavTab::Recording => self.render_recording_tab(ui, &p),
                     NavTab::General => self.render_general_tab(ui, &p),
                 }
@@ -781,6 +874,616 @@ impl NullShotApp {
         });
     }
 
+    fn ensure_watermark_preview(&mut self, ctx: &egui::Context) {
+        let mut h = DefaultHasher::new();
+        if let Ok(js) = serde_json::to_string(&self.watermark) {
+            js.hash(&mut h);
+        }
+        (self.appearance == Appearance::Dark).hash(&mut h);
+        let key = h.finish();
+        if self.wm_preview_hash == key && self.wm_preview_tex.is_some() {
+            return;
+        }
+
+        // Render a crisp miniature dual-tone sample canvas (left light document, right dark code)
+        // so Adaptive Contrast, Anti-AI Jitter, Corner+Logo, and Footer EXIF bar are immediately visible!
+        let w = 440u32;
+        let h_px = 136u32;
+        let mut sample = RgbaImage::from_solid(w, h_px, [247, 249, 252, 255]);
+        sample.scale_factor = 100;
+        for y in 0..h_px {
+            for x in (w / 2)..w {
+                sample.set_pixel(x, y, [26, 30, 40, 255]);
+            }
+        }
+        let mut prep = core_engine::CaptureSession::new(sample);
+        prep.push_annotation(core_engine::Annotation::Text {
+            x: 16.0,
+            y: 22.0,
+            content: "Confidential Spec\n合同编号 #2026-NS".into(),
+            color: [42, 48, 62, 255],
+            font_size: 16.0,
+        });
+        prep.push_annotation(core_engine::Annotation::Text {
+            x: (w / 2 + 16) as f32,
+            y: 22.0,
+            content: "fn redact_zero_info()\n// Rust + Metal GPU".into(),
+            color: [216, 224, 240, 255],
+            font_size: 15.0,
+        });
+        let base = prep.render_flattened(false);
+
+        let mut preview_cfg = self.watermark.clone();
+        // Always preview visible effect in the miniature canvas unless user chose pure stealth preset
+        if preview_cfg.active_preset_id != "stealth_blind" {
+            preview_cfg.visible_enabled = true;
+        }
+        preview_cfg.font_size = (preview_cfg.font_size * 0.72).clamp(11.0, 22.0);
+        let mut wm_ctx = WatermarkContext::new("Safari", base.width, base.height, 1.0);
+        wm_ctx.trace_id = "A9F2C1".into();
+        let rendered = apply_visible_watermark(&base, &preview_cfg, &wm_ctx, &[]);
+
+        let color_img = ColorImage::from_rgba_unmultiplied(
+            [rendered.width as usize, rendered.height as usize],
+            &rendered.pixels,
+        );
+        let tex = ctx.load_texture(
+            "ns_watermark_live_preview",
+            color_img,
+            TextureOptions::LINEAR,
+        );
+        self.wm_preview_tex = Some((tex, rendered.width, rendered.height));
+        self.wm_preview_hash = key;
+    }
+
+    fn start_forensic_decode(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if self.forensic_busy {
+            return;
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("image")
+            .to_string();
+        let key = self.watermark.blind_secret_key.clone();
+        let ctx_c = ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        self.forensic_rx = Some(rx);
+        self.forensic_busy = true;
+        self.forensic_last_file = Some(file_name.clone());
+        self.forensic_result = None;
+        self.last_message = format!("正在解码暗水印：{file_name}…");
+
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let result = extract_blind_watermark_from_file(&path, &key);
+            let elapsed_ms = t0.elapsed().as_millis();
+            let _ = tx.send(ForensicDecodeMsg {
+                file_name,
+                result,
+                elapsed_ms,
+            });
+            ctx_c.request_repaint();
+        });
+    }
+
+    fn poll_forensic_decoder(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.forensic_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(msg) => {
+                self.forensic_rx = None;
+                self.forensic_busy = false;
+                self.forensic_last_file = Some(msg.file_name.clone());
+                self.forensic_last_ms = msg.elapsed_ms;
+                match &msg.result {
+                    Ok(Some(res)) => {
+                        self.last_message = format!(
+                            "暗水印验真成功：{}（置信度 {:.0}% · {} ms）",
+                            res.text,
+                            res.confidence * 100.0,
+                            msg.elapsed_ms
+                        );
+                    }
+                    Ok(None) => {
+                        self.last_message = format!(
+                            "未在 {} 中检测到匹配当前密钥的暗水印（{} ms）",
+                            msg.file_name, msg.elapsed_ms
+                        );
+                    }
+                    Err(e) => {
+                        self.last_message = format!("暗水印解码失败：{e}");
+                    }
+                }
+                self.forensic_result = Some(msg.result);
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.forensic_rx = None;
+                self.forensic_busy = false;
+            }
+        }
+    }
+
+    fn render_watermark_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette) {
+        self.ensure_watermark_preview(ctx);
+        let mut changed = false;
+
+        ui.label(
+            egui::RichText::new("抗 AI 水印与隐形溯源")
+                .size(17.0)
+                .strong()
+                .color(p.text_primary),
+        );
+        ui.add_space(2.0);
+        ui.label(
+            egui::RichText::new("明水印抗 AI 去除（自适应反色 + 微扰动）· 暗水印 2D-DCT 抗微信压缩/裁剪溯源。")
+                .size(11.5)
+                .color(p.text_secondary),
+        );
+        ui.add_space(10.0);
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .max_height((ui.available_height() - 24.0).max(160.0))
+            .show(ui, |ui| {
+                // 1. Live dual-tone preview + 5 one-click scenario presets
+                inset_group(ui, p, |ui| {
+                    ui.add_space(8.0);
+                    if let Some((tex, pw, ph)) = &self.wm_preview_tex {
+                        let avail_w = ui.available_width().min(440.0).max(200.0);
+                        let aspect = (*ph as f32) / (*pw as f32).max(1.0);
+                        let disp_h = (avail_w * aspect).clamp(96.0, 168.0);
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(avail_w, disp_h), Sense::hover());
+                        ui.painter().image(
+                            tex.id(),
+                            r,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                        ui.painter().rect_stroke(
+                            r,
+                            CornerRadius::same(6),
+                            Stroke::new(0.8, p.border),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    ui.add_space(8.0);
+                    inset_divider(ui, p);
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                        for preset in builtin_presets() {
+                            let active = self.watermark.active_preset_id == preset.id;
+                            let btn = egui::Button::new(
+                                egui::RichText::new(&preset.name)
+                                    .size(11.5)
+                                    .color(if active { Color32::WHITE } else { p.text_primary }),
+                            )
+                            .fill(if active { p.accent } else { p.track_bg })
+                            .corner_radius(CornerRadius::same(6));
+                            if ui.add(btn).on_hover_text(&preset.description).clicked() {
+                                self.watermark.apply_preset(&preset);
+                                self.watermark.auto_visible_on_capture = preset.visible_enabled;
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+                });
+
+                ui.add_space(10.0);
+
+                // 2. Configurable default behaviors (Screenshot Visible / Silent Blind / Recording)
+                inset_group(ui, p, |ui| {
+                    setting_row(
+                        ui,
+                        "截图默认开启明水印",
+                        Some("关闭时仅在截图工具栏按需开启；开启后每次截图自动叠加"),
+                        p,
+                        |ui| {
+                            if mac_toggle(ui, &mut self.watermark.auto_visible_on_capture, p).changed() {
+                                self.watermark.visible_enabled = self.watermark.auto_visible_on_capture;
+                                changed = true;
+                            }
+                        },
+                    );
+                    inset_divider(ui, p);
+                    setting_row(
+                        ui,
+                        "所有截图静默嵌入暗水印",
+                        Some("肉眼 0 痕（PSNR > 42 dB），抗微信压缩与任意裁剪，随时可溯源"),
+                        p,
+                        |ui| {
+                            if mac_toggle(ui, &mut self.watermark.blind_enabled, p).changed() {
+                                changed = true;
+                            }
+                        },
+                    );
+                    inset_divider(ui, p);
+                    setting_row(
+                        ui,
+                        "录屏实时叠加水印",
+                        Some("硬件 MP4 / GIF 录屏时 60fps 同步烧录可见防泄密水印"),
+                        p,
+                        |ui| {
+                            if mac_toggle(ui, &mut self.watermark.record_watermark_enabled, p).changed() {
+                                changed = true;
+                            }
+                        },
+                    );
+                });
+
+                ui.add_space(10.0);
+
+                // 3. Visible Watermark Styling & Custom PNG Logo
+                inset_group(ui, p, |ui| {
+                    ui.add_space(8.0);
+                    if segmented_control(
+                        ui,
+                        &mut self.watermark.style,
+                        &[
+                            ("抗 AI 平铺", WatermarkStyle::AntiAiTiled),
+                            ("角标 / Logo", WatermarkStyle::CornerStamp),
+                            ("底部 EXIF 栏", WatermarkStyle::FooterFrame),
+                            ("区域盖印", WatermarkStyle::RegionStamp),
+                        ],
+                        p,
+                        true,
+                    ) {
+                        changed = true;
+                    }
+                    ui.add_space(8.0);
+                    inset_divider(ui, p);
+
+                    setting_row(
+                        ui,
+                        "明水印文案模板",
+                        Some("支持 {{user}} {{date}} {{time}} {{window}} {{id}} {{size}}"),
+                        p,
+                        |ui| {
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.watermark.text_template)
+                                        .desired_width(210.0),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        },
+                    );
+
+                    match self.watermark.style {
+                        WatermarkStyle::AntiAiTiled | WatermarkStyle::RegionStamp => {
+                            inset_divider(ui, p);
+                            setting_row(ui, "透明度", None, p, |ui| {
+                                let mut pct = (self.watermark.opacity * 100.0).round() as i32;
+                                let old = pct;
+                                mac_slider(ui, &mut pct, 6, 85, "%", p);
+                                if pct != old {
+                                    self.watermark.opacity = pct as f32 / 100.0;
+                                    changed = true;
+                                }
+                            });
+                            inset_divider(ui, p);
+                            setting_row(ui, "字号与倾斜角", None, p, |ui| {
+                                let mut fs = self.watermark.font_size.round() as i32;
+                                let old_fs = fs;
+                                mac_slider(ui, &mut fs, 12, 42, " px", p);
+                                if fs != old_fs {
+                                    self.watermark.font_size = fs as f32;
+                                    changed = true;
+                                }
+                            });
+                            inset_divider(ui, p);
+                            setting_row(ui, "倾斜角度", None, p, |ui| {
+                                let mut ang = self.watermark.angle_deg.round() as i32;
+                                let old_ang = ang;
+                                mac_slider(ui, &mut ang, -55, 55, "°", p);
+                                if ang != old_ang {
+                                    self.watermark.angle_deg = ang as f32;
+                                    changed = true;
+                                }
+                            });
+                            inset_divider(ui, p);
+                            setting_row(ui, "平铺间距", Some("数值越小越密集"), p, |ui| {
+                                let mut sp = (self.watermark.tile_spacing * 100.0).round() as i32;
+                                let old_sp = sp;
+                                mac_slider(ui, &mut sp, 60, 180, "%", p);
+                                if sp != old_sp {
+                                    self.watermark.tile_spacing = sp as f32 / 100.0;
+                                    changed = true;
+                                }
+                            });
+                            inset_divider(ui, p);
+                            setting_row(
+                                ui,
+                                "自适应局部反色",
+                                Some("自动按底图明暗切换深/浅色字，防阈值一刀切"),
+                                p,
+                                |ui| {
+                                    if mac_toggle(ui, &mut self.watermark.adaptive_contrast, p).changed() {
+                                        changed = true;
+                                    }
+                                },
+                            );
+                            inset_divider(ui, p);
+                            setting_row(
+                                ui,
+                                "抗 AI 微随机扰动",
+                                Some("随机微抖角度、字号与像素色偏，打破 AI 周期去水印先验"),
+                                p,
+                                |ui| {
+                                    if mac_toggle(ui, &mut self.watermark.anti_ai_jitter, p).changed() {
+                                        changed = true;
+                                    }
+                                },
+                            );
+                        }
+                        WatermarkStyle::CornerStamp => {
+                            inset_divider(ui, p);
+                            setting_row(ui, "角标样式", None, p, |ui| {
+                                if segmented_control(
+                                    ui,
+                                    &mut self.watermark.badge_style,
+                                    &[
+                                        ("毛玻璃胶囊", WatermarkBadgeStyle::FrostedPill),
+                                        ("极简纯字", WatermarkBadgeStyle::Minimal),
+                                    ],
+                                    p,
+                                    false,
+                                ) {
+                                    changed = true;
+                                }
+                            });
+                            inset_divider(ui, p);
+                            setting_row(ui, "锚点位置", None, p, |ui| {
+                                if segmented_control(
+                                    ui,
+                                    &mut self.watermark.anchor,
+                                    &[
+                                        ("左上", WatermarkAnchor::TopLeft),
+                                        ("右上", WatermarkAnchor::TopRight),
+                                        ("左下", WatermarkAnchor::BottomLeft),
+                                        ("右下", WatermarkAnchor::BottomRight),
+                                        ("居中", WatermarkAnchor::Center),
+                                    ],
+                                    p,
+                                    false,
+                                ) {
+                                    changed = true;
+                                }
+                            });
+                            inset_divider(ui, p);
+                            setting_row(ui, "不透明度", None, p, |ui| {
+                                let mut pct = (self.watermark.opacity * 100.0).round() as i32;
+                                let old = pct;
+                                mac_slider(ui, &mut pct, 20, 100, "%", p);
+                                if pct != old {
+                                    self.watermark.opacity = pct as f32 / 100.0;
+                                    changed = true;
+                                }
+                            });
+                        }
+                        WatermarkStyle::FooterFrame => {
+                            inset_divider(ui, p);
+                            setting_row(ui, "签名栏配色", Some("在截图外底部延展，零遮挡正文"), p, |ui| {
+                                if segmented_control(
+                                    ui,
+                                    &mut self.watermark.footer_theme,
+                                    &[("浅色纸感", FooterTheme::Light), ("深色暗黑", FooterTheme::Dark)],
+                                    p,
+                                    false,
+                                ) {
+                                    changed = true;
+                                }
+                            });
+                            inset_divider(ui, p);
+                            setting_row(ui, "右侧 EXIF 信息", None, p, |ui| {
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(
+                                            &mut self.watermark.footer_meta_template,
+                                        )
+                                        .desired_width(210.0),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            });
+                        }
+                    }
+
+                    // Custom PNG Logo picker (for CornerStamp & FooterFrame)
+                    if matches!(
+                        self.watermark.style,
+                        WatermarkStyle::CornerStamp | WatermarkStyle::FooterFrame
+                    ) {
+                        inset_divider(ui, p);
+                        let logo_desc = self
+                            .watermark
+                            .logo_path
+                            .as_deref()
+                            .map(display_short_path)
+                            .unwrap_or_else(|| "未选择（支持透明 PNG / JPG）".into());
+                        setting_row(ui, "自定义 Logo", Some(&logo_desc), p, |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if ui.button("选择图片…").clicked() {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .set_title("选择水印 Logo（推荐透明 PNG）")
+                                    .add_filter("图片", &["png", "jpg", "jpeg"])
+                                    .pick_file()
+                                {
+                                    self.watermark.logo_path = Some(path);
+                                    changed = true;
+                                }
+                            }
+                            if self.watermark.logo_path.is_some() && ui.button("清除").clicked() {
+                                self.watermark.logo_path = None;
+                                changed = true;
+                            }
+                        });
+                    }
+                });
+
+                ui.add_space(10.0);
+
+                // 4. Invisible 2D-DCT Blind Watermark Config + Forensic Decoder
+                inset_group(ui, p, |ui| {
+                    let preview_ctx = WatermarkContext::new("NullShot", 1280, 720, 2.0);
+                    let expanded = expand_template(&self.watermark.blind_text_template, &preview_ctx);
+                    let byte_sub = format!(
+                        "预览: {} ({}/{} 字节，超出自动截断)",
+                        expanded,
+                        expanded.len(),
+                        MAX_BLIND_PAYLOAD_BYTES
+                    );
+                    setting_row(ui, "暗水印溯源信息", Some(&byte_sub), p, |ui| {
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.watermark.blind_text_template)
+                                    .desired_width(210.0),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    });
+                    inset_divider(ui, p);
+                    setting_row(
+                        ui,
+                        "专属溯源密钥",
+                        Some("解码与防伪造必需，未知密钥无法读取或伪造"),
+                        p,
+                        |ui| {
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.watermark.blind_secret_key)
+                                        .desired_width(210.0),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        },
+                    );
+                    inset_divider(ui, p);
+                    setting_row(
+                        ui,
+                        "暗水印抗压缩强度",
+                        Some("推荐 18（肉眼无感 + 抗微信压缩）；越高抗破坏越强"),
+                        p,
+                        |ui| {
+                            let mut st = self.watermark.blind_strength.round() as i32;
+                            let old_st = st;
+                            mac_slider(ui, &mut st, 12, 30, "", p);
+                            if st != old_st {
+                                self.watermark.blind_strength = st as f32;
+                                changed = true;
+                            }
+                        },
+                    );
+                    inset_divider(ui, p);
+
+                    // Forensic Decoder drop/pick action row
+                    setting_row(
+                        ui,
+                        "暗水印验真解码器",
+                        Some("支持直接把 PNG / JPG 图片拖进本窗口，或点击选图一键溯源"),
+                        p,
+                        |ui| {
+                            let btn_label = if self.forensic_busy {
+                                "正在解码…"
+                            } else {
+                                "选择图片验真…"
+                            };
+                            if ui.add_enabled(!self.forensic_busy, egui::Button::new(btn_label)).clicked() {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .set_title("选择要提取暗水印的图片")
+                                    .add_filter("图片", &["png", "jpg", "jpeg"])
+                                    .pick_file()
+                                {
+                                    self.start_forensic_decode(ctx, path);
+                                }
+                            }
+                        },
+                    );
+
+                    // Forensic result banner
+                    if let Some(res) = &self.forensic_result {
+                        ui.add_space(4.0);
+                        match res {
+                            Ok(Some(found)) => {
+                                egui::Frame::new()
+                                    .fill(Color32::from_rgba_unmultiplied(16, 185, 129, 22))
+                                    .corner_radius(CornerRadius::same(7))
+                                    .stroke(Stroke::new(0.8, Color32::from_rgba_unmultiplied(16, 185, 129, 95)))
+                                    .inner_margin(egui::Margin::symmetric(10, 7))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.vertical(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(format!("溯源命中：{}", found.text))
+                                                        .size(12.5)
+                                                        .strong()
+                                                        .color(p.text_primary),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "CRC-16 校验通过 · 置信度 {:.0}% · 裁剪偏移 ({}, {}) · {} ms",
+                                                        found.confidence * 100.0,
+                                                        found.detected_offset.0,
+                                                        found.detected_offset.1,
+                                                        self.forensic_last_ms
+                                                    ))
+                                                    .size(10.5)
+                                                    .color(p.text_secondary),
+                                                );
+                                            });
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                if ui.small_button("复制").clicked() {
+                                                    let _ = self.platform.copy_text_to_clipboard(&found.text);
+                                                    self.last_message = "已复制暗水印溯源信息".into();
+                                                }
+                                            });
+                                        });
+                                    });
+                            }
+                            Ok(None) => {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "未检测到匹配当前密钥的暗水印（{} ms）— 请确认密钥是否一致",
+                                        self.forensic_last_ms
+                                    ))
+                                    .size(11.5)
+                                    .color(p.amber),
+                                );
+                            }
+                            Err(e) => {
+                                ui.label(
+                                    egui::RichText::new(format!("解码出错：{e}"))
+                                        .size(11.5)
+                                        .color(Color32::from_rgb(239, 68, 68)),
+                                );
+                            }
+                        }
+                        ui.add_space(8.0);
+                    }
+                });
+
+                ui.add_space(12.0);
+            });
+
+        if changed {
+            self.persist_config();
+        }
+    }
+
     fn render_recording_tab(&mut self, ui: &mut egui::Ui, p: &Palette) {
         ui.label(
             egui::RichText::new("录屏与滚动截图")
@@ -826,6 +1529,18 @@ impl NullShotApp {
                     self.persist_config();
                 }
             });
+            inset_divider(ui, p);
+            setting_row(
+                ui,
+                "录屏实时叠加水印",
+                Some("将「水印与溯源」中配置的可见水印 60fps 硬件直写进 MP4 / GIF"),
+                p,
+                |ui| {
+                    if mac_toggle(ui, &mut self.watermark.record_watermark_enabled, p).changed() {
+                        self.persist_config();
+                    }
+                },
+            );
         });
     }
 

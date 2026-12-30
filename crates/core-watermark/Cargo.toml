@@ -1,0 +1,18 @@
+[package]
+name = "core-watermark"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+platform-api = { path = "../platform-api" }
+ab_glyph.workspace = true
+chrono.workspace = true
+image.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

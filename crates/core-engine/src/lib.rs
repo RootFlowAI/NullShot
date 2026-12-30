@@ -2,6 +2,9 @@ pub mod export;
 pub mod raster;
 
 use core_redact::{RedactionRegion, apply_redaction};
+use core_watermark::{
+    RegionWatermark, WatermarkContext, WatermarkSettings, apply_full_watermark,
+};
 use platform_api::{BarcodeResult, OcrTextBlock, PhysicalRect, RgbaImage};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -33,6 +36,7 @@ pub enum ToolKind {
     SolidRedact,
     FrostedNoise,
     SemanticMask,
+    RegionWatermark,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,6 +86,7 @@ pub enum Annotation {
         radius: f32,
     },
     Redaction(RedactionRegion),
+    WatermarkRegion(RegionWatermark),
 }
 
 /// Complete editing session for a captured frame.
@@ -94,11 +99,19 @@ pub struct CaptureSession {
     redo_stack: Vec<Annotation>,
     pub ocr_blocks: Vec<OcrTextBlock>,
     pub barcodes: Vec<BarcodeResult>,
+    pub watermark: WatermarkSettings,
+    pub watermark_ctx: WatermarkContext,
 }
 
 impl CaptureSession {
     pub fn new(base_image: RgbaImage) -> Self {
         let crop_rect = PhysicalRect::new(0, 0, base_image.width, base_image.height);
+        let watermark_ctx = WatermarkContext::new(
+            "NullShot",
+            base_image.width,
+            base_image.height,
+            base_image.scale(),
+        );
         Self {
             base_image,
             crop_rect,
@@ -106,6 +119,8 @@ impl CaptureSession {
             redo_stack: Vec::new(),
             ocr_blocks: Vec::new(),
             barcodes: Vec::new(),
+            watermark: WatermarkSettings::default(),
+            watermark_ctx,
         }
     }
 
@@ -157,8 +172,12 @@ impl CaptureSession {
     }
 
     /// Renders an irreversibly flattened output image cropped to `crop_rect`.
-    /// Redactions are ALWAYS applied BEFORE vector annotations so original pixels
-    /// beneath translucent/adjacent strokes are permanently destroyed first.
+    /// Strict security pipeline order:
+    /// 1. Destroy all redacted pixel regions irreversibly (zero mutual information)
+    /// 2. Rasterize vector annotations
+    /// 3. Crop to active selection
+    /// 4. Render visible watermark (Anti-AI Tiled / Corner+Logo / Footer EXIF Bar / Region Stamps)
+    /// 5. Embed invisible 2D-DCT blind forensic watermark LAST so nothing corrupts its DCT payload
     pub fn render_flattened(&self, fresh_export_entropy: bool) -> RgbaImage {
         let mut full = self.base_image.clone();
 
@@ -171,15 +190,61 @@ impl CaptureSession {
 
         // Pass 2: Rasterize vector annotations
         for ann in &self.annotations {
-            if !matches!(ann, Annotation::Redaction(_)) {
+            if !matches!(
+                ann,
+                Annotation::Redaction(_) | Annotation::WatermarkRegion(_)
+            ) {
                 raster::draw_annotation(&mut full, ann);
             }
         }
 
-        if self.crop_rect.is_empty() {
-            full
+        // Pass 3: Crop to active selection and translate regional watermark boxes into cropped space
+        let (cropped, offset_x, offset_y) = if self.crop_rect.is_empty() {
+            (full, 0i32, 0i32)
         } else {
-            full.crop(self.crop_rect)
+            let clamped = self.crop_rect.clamp_to(full.width, full.height);
+            (full.crop(clamped), clamped.x, clamped.y)
+        };
+
+        let region_watermarks: Vec<RegionWatermark> = self
+            .annotations
+            .iter()
+            .filter_map(|ann| match ann {
+                Annotation::WatermarkRegion(rw) => {
+                    let shifted = PhysicalRect::new(
+                        rw.rect.x - offset_x,
+                        rw.rect.y - offset_y,
+                        rw.rect.width,
+                        rw.rect.height,
+                    )
+                    .clamp_to(cropped.width, cropped.height);
+                    if shifted.width >= 8 && shifted.height >= 8 {
+                        Some(RegionWatermark {
+                            rect: shifted,
+                            text_override: rw.text_override.clone(),
+                            opacity: rw.opacity,
+                            angle_deg: rw.angle_deg,
+                        })
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            })
+            .collect();
+
+        // Pass 4 + 5: Visible Watermark + Invisible 2D-DCT Blind Watermark
+        if self.watermark.visible_enabled
+            || self.watermark.blind_enabled
+            || !region_watermarks.is_empty()
+        {
+            let mut ctx = self.watermark_ctx.clone();
+            ctx.image_width = cropped.width;
+            ctx.image_height = cropped.height;
+            ctx.scale_factor = cropped.scale();
+            apply_full_watermark(&cropped, &self.watermark, &ctx, &region_watermarks)
+        } else {
+            cropped
         }
     }
 

@@ -66,7 +66,10 @@ char *ns_start_mp4_recording(
     bool capture_audio,
     const char *output_path,
     const NsLiveRedaction *redactions,
-    size_t redaction_count
+    size_t redaction_count,
+    const uint8_t *watermark_rgba,
+    uint32_t watermark_w,
+    uint32_t watermark_h
 );
 bool ns_pause_mp4_recording(void);
 bool ns_resume_mp4_recording(void);

@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 ab_glyph.workspace = true
 core-redact = { path = "../core-redact" }
+core-watermark = { path = "../core-watermark" }
 gif.workspace = true
 image.workspace = true
 platform-api = { path = "../platform-api" }

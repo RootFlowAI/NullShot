@@ -17,6 +17,7 @@ pub enum IconKind {
     SmartErase,
     SolidHatch,
     AutoShield,
+    Watermark,
     Pin,
     Ocr,
     QrCode,
@@ -86,6 +87,11 @@ fn svg_markup(kind: IconKind) -> &'static str {
         IconKind::AutoShield => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
             <path d="M19.5 13c0 4.6-3.2 7-7.2 8.4a.9.9 0 0 1-.6 0C7.7 20 4.5 17.6 4.5 13V6.3a.9.9 0 0 1 .9-.9c1.9 0 4.2-1.1 5.9-2.5a1.1 1.1 0 0 1 1.4 0c1.7 1.4 4 2.5 5.9 2.5a.9.9 0 0 1 .9.9z"/>
             <path d="m9.2 12.1 2 2 3.8-3.8"/>
+        </svg>"##,
+        IconKind::Watermark => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M5 20h14"/>
+            <path d="M6.2 16.5h11.6a1.4 1.4 0 0 0 1.4-1.4v-.5a2.4 2.4 0 0 0-2.4-2.4H7.2a2.4 2.4 0 0 0-2.4 2.4v.5a1.4 1.4 0 0 0 1.4 1.4z"/>
+            <path d="M10.2 12.2 9.4 7.6a2.6 2.6 0 1 1 5.2 0l-.8 4.6"/>
         </svg>"##,
         IconKind::Pin => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
             <path d="M12 16.5v4.5"/>

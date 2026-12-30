@@ -526,6 +526,9 @@ bool ns_inject_scroll(float logical_x, float logical_y, int32_t delta_lines) {
 @property (nonatomic, assign) uint64_t pauseEnteredMs;
 @property (nonatomic, assign) NsLiveRedaction *redactions;
 @property (nonatomic, assign) size_t redactionCount;
+@property (nonatomic, assign) uint8_t *watermarkRgba;
+@property (nonatomic, assign) size_t watermarkW;
+@property (nonatomic, assign) size_t watermarkH;
 @property (nonatomic, assign) size_t outWidth;
 @property (nonatomic, assign) size_t outHeight;
 @end
@@ -590,12 +593,52 @@ static void burn_live_redactions_bgra(
     }
 }
 
+static void blend_watermark_rgba_onto_bgra(
+    uint8_t *dstBase,
+    size_t dstW,
+    size_t dstH,
+    size_t dstStride,
+    const uint8_t *wmRgba,
+    size_t wmW,
+    size_t wmH
+) {
+    if (!wmRgba || wmW == 0 || wmH == 0) return;
+    size_t h = MIN(dstH, wmH);
+    size_t w = MIN(dstW, wmW);
+    for (size_t y = 0; y < h; y++) {
+        uint8_t *dRow = dstBase + y * dstStride;
+        const uint8_t *sRow = wmRgba + y * wmW * 4;
+        for (size_t x = 0; x < w; x++) {
+            const uint8_t *s = sRow + x * 4;
+            uint32_t a = s[3];
+            if (a == 0) continue;
+            uint8_t *d = dRow + x * 4;
+            if (a == 255) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = 255;
+            } else {
+                uint32_t inv = 255 - a;
+                d[0] = (uint8_t)((s[2] * a + d[0] * inv + 127) / 255);
+                d[1] = (uint8_t)((s[1] * a + d[1] * inv + 127) / 255);
+                d[2] = (uint8_t)((s[0] * a + d[2] * inv + 127) / 255);
+                d[3] = 255;
+            }
+        }
+    }
+}
+
 @implementation NullShotMp4Recorder
 
 - (void)dealloc {
     if (self.redactions) {
         free(self.redactions);
         self.redactions = NULL;
+    }
+    if (self.watermarkRgba) {
+        free(self.watermarkRgba);
+        self.watermarkRgba = NULL;
     }
 }
 
@@ -641,7 +684,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         if (!self.sessionStarted || self.writer.status != AVAssetWriterStatusWriting) return;
         if (!self.videoInput.isReadyForMoreMediaData) return;
 
-        if (self.redactionCount > 0 && self.pixelAdaptor.pixelBufferPool) {
+        if ((self.redactionCount > 0 || self.watermarkRgba != NULL) && self.pixelAdaptor.pixelBufferPool) {
             CVPixelBufferRef dstBuf = NULL;
             if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, self.pixelAdaptor.pixelBufferPool, &dstBuf) == kCVReturnSuccess && dstBuf) {
                 CVPixelBufferLockBaseAddress(imgBuf, kCVPixelBufferLock_ReadOnly);
@@ -661,7 +704,12 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
                 for (size_t y = 0; y < copyH; y++) {
                     memcpy(dstBase + y * dstStride, srcBase + y * srcStride, copyRowBytes);
                 }
-                burn_live_redactions_bgra(dstBase, dstW, dstH, dstStride, self.redactions, self.redactionCount);
+                if (self.redactionCount > 0) {
+                    burn_live_redactions_bgra(dstBase, dstW, dstH, dstStride, self.redactions, self.redactionCount);
+                }
+                if (self.watermarkRgba != NULL) {
+                    blend_watermark_rgba_onto_bgra(dstBase, dstW, dstH, dstStride, self.watermarkRgba, self.watermarkW, self.watermarkH);
+                }
 
                 CVPixelBufferUnlockBaseAddress(dstBuf, 0);
                 CVPixelBufferUnlockBaseAddress(imgBuf, kCVPixelBufferLock_ReadOnly);
@@ -703,7 +751,10 @@ char *ns_start_mp4_recording(
     bool capture_audio,
     const char *output_path,
     const NsLiveRedaction *redactions,
-    size_t redaction_count
+    size_t redaction_count,
+    const uint8_t *watermark_rgba,
+    uint32_t watermark_w,
+    uint32_t watermark_h
 ) {
     @autoreleasepool {
         if (gRecorder && gRecorder.recording) {
@@ -831,6 +882,15 @@ char *ns_start_mp4_recording(
                 rec.redactions = (NsLiveRedaction *)calloc(redaction_count, sizeof(NsLiveRedaction));
                 memcpy(rec.redactions, redactions, redaction_count * sizeof(NsLiveRedaction));
                 rec.redactionCount = redaction_count;
+            }
+            if (watermark_rgba && watermark_w > 0 && watermark_h > 0) {
+                size_t wmBytes = (size_t)watermark_w * (size_t)watermark_h * 4;
+                rec.watermarkRgba = (uint8_t *)malloc(wmBytes);
+                if (rec.watermarkRgba) {
+                    memcpy(rec.watermarkRgba, watermark_rgba, wmBytes);
+                    rec.watermarkW = watermark_w;
+                    rec.watermarkH = watermark_h;
+                }
             }
 
             SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:rec];

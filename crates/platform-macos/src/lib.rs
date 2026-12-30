@@ -94,6 +94,9 @@ mod ffi {
             output_path: *const c_char,
             redactions: *const NsLiveRedaction,
             redaction_count: usize,
+            watermark_rgba: *const u8,
+            watermark_w: u32,
+            watermark_h: u32,
         ) -> *mut c_char;
         pub fn ns_pause_mp4_recording() -> bool;
         pub fn ns_resume_mp4_recording() -> bool;
@@ -390,6 +393,13 @@ impl PlatformBackend for MacOsPlatform {
                     })
                     .collect();
 
+                let (wm_ptr, wm_w, wm_h) = match &config.watermark_overlay {
+                    Some(wm) if wm.width > 0 && wm.height > 0 => {
+                        (wm.pixels.as_ptr(), wm.width, wm.height)
+                    }
+                    _ => (std::ptr::null(), 0u32, 0u32),
+                };
+
                 let err_ptr = unsafe {
                     ffi::ns_start_mp4_recording(
                         config.display_id,
@@ -406,6 +416,9 @@ impl PlatformBackend for MacOsPlatform {
                             c_redactions.as_ptr()
                         },
                         c_redactions.len(),
+                        wm_ptr,
+                        wm_w,
+                        wm_h,
                     )
                 };
                 if let Some(err_msg) = Self::take_c_string(err_ptr) {
@@ -464,6 +477,26 @@ impl PlatformBackend for MacOsPlatform {
                                         },
                                     );
                                     apply_redaction(&mut img, &reg, true);
+                                }
+                                // Blend pre-rendered transparent watermark overlay onto GIF frame
+                                if let Some(wm) = &config.watermark_overlay {
+                                    let bw = img.width.min(wm.width);
+                                    let bh = img.height.min(wm.height);
+                                    for y in 0..bh {
+                                        for x in 0..bw {
+                                            let s = wm.get_pixel(x, y);
+                                            let a = s[3] as u32;
+                                            if a == 0 {
+                                                continue;
+                                            }
+                                            let d = img.get_pixel(x, y);
+                                            let inv = 255 - a;
+                                            let r = ((s[0] as u32 * a + d[0] as u32 * inv + 127) / 255) as u8;
+                                            let g = ((s[1] as u32 * a + d[1] as u32 * inv + 127) / 255) as u8;
+                                            let b = ((s[2] as u32 * a + d[2] as u32 * inv + 127) / 255) as u8;
+                                            img.set_pixel(x, y, [r, g, b, 255]);
+                                        }
+                                    }
                                 }
                                 frames.push(img);
                                 count_c.fetch_add(1, Ordering::Relaxed);

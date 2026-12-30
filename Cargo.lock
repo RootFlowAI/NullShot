@@ -759,6 +759,7 @@ version = "0.2.0"
 dependencies = [
  "ab_glyph",
  "core-redact",
+ "core-watermark",
  "gif",
  "image",
  "platform-api",
@@ -825,6 +826,22 @@ dependencies = [
  "platform-api",
  "rayon",
  "serde",
+]
+
+[[package]]
+name = "core-watermark"
+version = "0.2.0"
+dependencies = [
+ "ab_glyph",
+ "chrono",
+ "image",
+ "platform-api",
+ "rand",
+ "rand_chacha",
+ "rayon",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -2563,6 +2580,7 @@ dependencies = [
  "core-engine",
  "core-redact",
  "core-stitch",
+ "core-watermark",
  "directories",
  "eframe",
  "egui",

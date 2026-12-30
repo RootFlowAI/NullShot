@@ -1,9 +1,13 @@
 use crate::icons::{IconKind, draw_icon, tool_icon_button, tool_labeled_button};
-use crate::theme::{Appearance, Palette, mac_toggle, overlay_palette};
+use crate::theme::{Appearance, Palette, mac_slider, mac_toggle, overlay_palette};
 use core_engine::{Annotation, CaptureSession, ToolKind};
 use core_redact::{
     RedactionMode, RedactionOptions, RedactionRegion, SensitiveMatch, detect_sensitive_blocks,
     expand_with_ocr_guard, render_redaction_patch,
+};
+use core_watermark::{
+    FooterTheme, RegionWatermark, WatermarkContext, WatermarkSettings, WatermarkStyle,
+    apply_visible_watermark, builtin_presets,
 };
 use egui::{
     Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, Sense, Shadow, Stroke, StrokeKind,
@@ -13,7 +17,9 @@ use platform_api::{
     DisplayInfo, LiveRedactionZone, OcrTextBlock, PhysicalRect, PlatformBackend, RecordingFormat,
     RgbaImage, WindowInfo,
 };
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -95,6 +101,7 @@ pub enum OverlayOutcome {
         logical_h: f32,
         format: RecordingFormat,
         live_redactions: Vec<LiveRedactionZone>,
+        watermark_override: Option<WatermarkSettings>,
     },
 }
 
@@ -166,6 +173,10 @@ pub struct CaptureOverlayState {
     pub toast: Option<String>,
     pub record_format_choice: RecordingFormat,
     pub save_dir: std::path::PathBuf,
+    pub watermark: WatermarkSettings,
+    pub show_watermark_panel: bool,
+    wm_preview_tex: Option<(TextureHandle, u32, u32)>,
+    wm_preview_hash: u64,
     window_enhanced: bool,
 }
 
@@ -177,12 +188,15 @@ impl CaptureOverlayState {
         windows: Vec<WindowInfo>,
         intent: CaptureIntent,
         default_redact: RedactionUiSettings,
+        default_watermark: WatermarkSettings,
         save_dir: std::path::PathBuf,
     ) -> Self {
         let record_format_choice = match intent {
             CaptureIntent::Record(fmt) => fmt,
             _ => RecordingFormat::Mp4,
         };
+        let mut watermark = default_watermark;
+        watermark.visible_enabled = watermark.auto_visible_on_capture;
         Self {
             viewport_id: ViewportId::from_hash_of(format!("nullshot_capture_overlay_{session_seq}")),
             display,
@@ -221,6 +235,10 @@ impl CaptureOverlayState {
             toast: None,
             record_format_choice,
             save_dir,
+            watermark,
+            show_watermark_panel: false,
+            wm_preview_tex: None,
+            wm_preview_hash: 0,
             window_enhanced: false,
         }
     }
@@ -230,6 +248,7 @@ impl CaptureOverlayState {
         display: DisplayInfo,
         stitched_image: RgbaImage,
         default_redact: RedactionUiSettings,
+        default_watermark: WatermarkSettings,
         save_dir: std::path::PathBuf,
     ) -> Self {
         let mut s = Self::new_live_selector(
@@ -238,11 +257,14 @@ impl CaptureOverlayState {
             Vec::new(),
             CaptureIntent::Standard,
             default_redact,
+            default_watermark,
             save_dir,
         );
-        s.session = Some(CaptureSession::new(stitched_image));
+        let mut session = CaptureSession::new(stitched_image);
+        session.watermark = s.watermark.clone();
+        s.session = Some(session);
         s.is_standalone_image = true;
-        s.toast = Some("长图拼接完成，可继续标注 / 防 AI 打码 / 复制或保存".into());
+        s.toast = Some("长图拼接完成，可继续标注 / 防 AI 打码 / 水印 / 复制或保存".into());
         s
     }
 
@@ -268,10 +290,26 @@ impl CaptureOverlayState {
             sel.height(),
         ) {
             Ok(img) => {
-                self.session = Some(CaptureSession::new(img));
+                let win_label = self
+                    .hovered_target
+                    .as_ref()
+                    .map(|t| t.label.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "NullShot".into());
+                let mut session = CaptureSession::new(img);
+                session.watermark = self.watermark.clone();
+                session.watermark_ctx = WatermarkContext::new(
+                    win_label,
+                    session.base_image.width,
+                    session.base_image.height,
+                    session.base_image.scale(),
+                );
+                self.session = Some(session);
                 self.capture_origin_rect = Some(sel);
                 self.selection = Some(sel);
                 self.texture = None;
+                self.wm_preview_tex = None;
+                self.wm_preview_hash = 0;
                 self.redaction_patches.clear();
                 self.capture_gen = self.capture_gen.wrapping_add(1);
                 self.cached_full_ocr = false;
@@ -1050,6 +1088,11 @@ pub fn show_capture_overlay(
                                         logical_h: sel.height(),
                                         format: fmt,
                                         live_redactions: Vec::new(),
+                                        watermark_override: if state.watermark.visible_enabled {
+                                            Some(state.watermark.clone())
+                                        } else {
+                                            None
+                                        },
                                     };
                                     return;
                                 }
@@ -1087,6 +1130,19 @@ pub fn show_capture_overlay(
                                 if let Some(session) = &mut state.session {
                                     session.push_annotation(Annotation::Redaction(
                                         RedactionRegion::new(final_rect, opts),
+                                    ));
+                                }
+                            }
+                        } else if state.active_tool == ToolKind::RegionWatermark {
+                            if w >= 16 && h >= 16 {
+                                if let Some(session) = &mut state.session {
+                                    session.push_annotation(Annotation::WatermarkRegion(
+                                        RegionWatermark {
+                                            rect: phys_rect,
+                                            text_override: state.watermark.text_template.clone(),
+                                            opacity: state.watermark.opacity.max(0.18),
+                                            angle_deg: state.watermark.angle_deg,
+                                        },
                                     ));
                                 }
                             }
@@ -1165,6 +1221,11 @@ pub fn show_capture_overlay(
                                         logical_h: sel.height(),
                                         format: fmt,
                                         live_redactions: Vec::new(),
+                                        watermark_override: if state.watermark.visible_enabled {
+                                            Some(state.watermark.clone())
+                                        } else {
+                                            None
+                                        },
                                     };
                                     return;
                                 }
@@ -1250,6 +1311,60 @@ pub fn show_capture_overlay(
             }
         }
 
+        // Keep session.watermark always synced & update live GPU visible-watermark preview texture ONLY when changed
+        if let Some(session) = &mut state.session {
+            session.watermark = state.watermark.clone();
+            let region_wms: Vec<RegionWatermark> = session
+                .annotations
+                .iter()
+                .filter_map(|ann| match ann {
+                    Annotation::WatermarkRegion(rw) => Some(rw.clone()),
+                    _ => None,
+                })
+                .collect();
+            let needs_preview = state.watermark.visible_enabled || !region_wms.is_empty();
+            if needs_preview {
+                let mut h = DefaultHasher::new();
+                if let Ok(js) = serde_json::to_string(&state.watermark) {
+                    js.hash(&mut h);
+                }
+                if let Ok(rjs) = serde_json::to_string(&region_wms) {
+                    rjs.hash(&mut h);
+                }
+                session.base_image.width.hash(&mut h);
+                session.base_image.height.hash(&mut h);
+                session.watermark_ctx.trace_id.hash(&mut h);
+                let cur_hash = h.finish();
+                if cur_hash != state.wm_preview_hash || state.wm_preview_tex.is_none() {
+                    let mut ctx_wm = session.watermark_ctx.clone();
+                    ctx_wm.image_width = session.base_image.width;
+                    ctx_wm.image_height = session.base_image.height;
+                    ctx_wm.scale_factor = session.base_image.scale();
+                    // Render live WYSIWYG watermark preview over base image (no blind DCT during interactive drag!)
+                    let preview_img = apply_visible_watermark(
+                        &session.base_image,
+                        &state.watermark,
+                        &ctx_wm,
+                        &region_wms,
+                    );
+                    let color_img = ColorImage::from_rgba_unmultiplied(
+                        [preview_img.width as usize, preview_img.height as usize],
+                        &preview_img.pixels,
+                    );
+                    let tex = vp_ctx.load_texture(
+                        "nullshot_wm_live_preview",
+                        color_img,
+                        TextureOptions::LINEAR,
+                    );
+                    state.wm_preview_tex = Some((tex, preview_img.width, preview_img.height));
+                    state.wm_preview_hash = cur_hash;
+                }
+            } else {
+                state.wm_preview_tex = None;
+                state.wm_preview_hash = 0;
+            }
+        }
+
         // 5. Paint EVERYTHING in one synchronized pass from finalized `img_rect_opt` and `state.selection`
         if state.is_standalone_image {
             ui.painter()
@@ -1263,13 +1378,36 @@ pub fn show_capture_overlay(
         if let (Some(img_rect), Some(sel), Some(tex), Some(session)) =
             (img_rect_opt, state.selection, &state.texture, &state.session)
         {
+            if let Some((wm_tex, wm_w, wm_h)) = &state.wm_preview_tex {
+                // WYSIWYG live watermark preview (if FooterFrame extends height, show bottom EXIF bar cleanly below sel!)
+                let base_h = session.base_image.height.max(1) as f32;
+                let extra_ratio = (*wm_h as f32 / base_h).max(1.0);
+                let extra_ui_h = img_rect.height() * (extra_ratio - 1.0);
+                let draw_rect = Rect::from_min_size(
+                    img_rect.min,
+                    Vec2::new(img_rect.width(), img_rect.height() + extra_ui_h),
+                );
+                let clip_rect = Rect::from_min_max(
+                    sel.min,
+                    Pos2::new(sel.max.x, (sel.max.y + extra_ui_h).min(viewport_rect.bottom())),
+                );
+                let _ = wm_w;
+                ui.painter().with_clip_rect(clip_rect).image(
+                    wm_tex.id(),
+                    draw_rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            } else {
+                let clipped_painter = ui.painter().with_clip_rect(sel);
+                clipped_painter.image(
+                    tex.id(),
+                    img_rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
             let clipped_painter = ui.painter().with_clip_rect(sel);
-            clipped_painter.image(
-                tex.id(),
-                img_rect,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                Color32::WHITE,
-            );
             for ann in &session.annotations {
                 if let Annotation::Redaction(region) = ann {
                     if let Some((patch_rect, ptex)) = state.redaction_patches.get(&region.nonce) {
@@ -1422,6 +1560,18 @@ pub fn show_capture_overlay(
                         live_r,
                         2.0,
                         Stroke::new(1.4, overlay_palette::APPLE_GREEN),
+                        StrokeKind::Outside,
+                    );
+                } else if state.active_tool == ToolKind::RegionWatermark {
+                    ui.painter().rect_filled(
+                        live_r,
+                        2.0,
+                        Color32::from_rgba_unmultiplied(124, 58, 237, 45),
+                    );
+                    ui.painter().rect_stroke(
+                        live_r,
+                        2.0,
+                        Stroke::new(1.5, Color32::from_rgb(139, 92, 246)),
                         StrokeKind::Outside,
                     );
                 } else {
@@ -1721,6 +1871,22 @@ pub fn show_capture_overlay(
                                 {
                                     state.trigger_async_auto_redact(platform, &vp_ctx);
                                 }
+                                let wm_active = state.show_watermark_panel
+                                    || state.watermark.visible_enabled
+                                    || state.watermark.blind_enabled
+                                    || state.active_tool == ToolKind::RegionWatermark;
+                                if tool_icon_button(
+                                    ui,
+                                    IconKind::Watermark,
+                                    wm_active,
+                                    true,
+                                    &p,
+                                    "抗 AI 明暗双水印 / 局部盖印 / EXIF 底栏 / 隐形溯源",
+                                )
+                                .clicked()
+                                {
+                                    state.show_watermark_panel = !state.show_watermark_panel;
+                                }
                                 if tool_icon_button(ui, IconKind::Pin, false, true, &p, "贴图到屏幕置顶 (Pin)").clicked() {
                                     if let Some(img_rect) = img_rect_opt {
                                         let crop = state.current_crop_physical(img_rect);
@@ -1789,10 +1955,12 @@ pub fn show_capture_overlay(
                                     )
                                     .clicked()
                                     {
+                                        let disp_x = (win_origin.x - state.display.logical_x) + sel.left();
+                                        let disp_y = (win_origin.y - state.display.logical_y) + sel.top();
                                         outcome = OverlayOutcome::StartScroll {
                                             display_id: state.display.id,
-                                            logical_x: sel.left(),
-                                            logical_y: sel.top(),
+                                            logical_x: disp_x,
+                                            logical_y: disp_y,
                                             logical_w: sel.width(),
                                             logical_h: sel.height(),
                                             auto_scroll: false,
@@ -1805,18 +1973,25 @@ pub fn show_capture_overlay(
                                         false,
                                         Some(overlay_palette::APPLE_RED),
                                         &p,
-                                        "录制当前选区（已画打码框将实时烧录为视频防 AI 遮挡）",
+                                        "录制当前选区（打码框与水印将实时烧录进视频）",
                                     )
                                     .clicked()
                                     {
+                                        let disp_x = (win_origin.x - state.display.logical_x) + sel.left();
+                                        let disp_y = (win_origin.y - state.display.logical_y) + sel.top();
                                         outcome = OverlayOutcome::StartRecord {
                                             display_id: state.display.id,
-                                            logical_x: sel.left(),
-                                            logical_y: sel.top(),
+                                            logical_x: disp_x,
+                                            logical_y: disp_y,
                                             logical_w: sel.width(),
                                             logical_h: sel.height(),
                                             format: state.record_format_choice,
                                             live_redactions: state.collect_live_redactions(),
+                                            watermark_override: if state.watermark.visible_enabled {
+                                                Some(state.watermark.clone())
+                                            } else {
+                                                None
+                                            },
                                         };
                                     }
                                 }
@@ -1985,6 +2160,165 @@ pub fn show_capture_overlay(
                             });
                     }
                 });
+        }
+
+        // Compact Frosted Watermark Popover inside Capture Overlay
+        if state.show_watermark_panel {
+            if let Some(sel) = state.selection {
+                let panel_w = 372.0;
+                let px = (sel.center().x - panel_w * 0.5)
+                    .clamp(14.0, (viewport_rect.right() - panel_w - 14.0).max(14.0));
+                let py = (sel.bottom() + 60.0).min(viewport_rect.bottom() - 256.0).max(60.0);
+                egui::Area::new(egui::Id::unique("nullshot_wm_popover"))
+                    .fixed_pos(Pos2::new(px, py))
+                    .order(egui::Order::Foreground)
+                    .show(&vp_ctx, |ui| {
+                        egui::Frame::new()
+                            .fill(p.pill_bg)
+                            .corner_radius(CornerRadius::same(12))
+                            .stroke(Stroke::new(0.8, p.pill_border))
+                            .shadow(Shadow {
+                                offset: [0, 8],
+                                blur: 24,
+                                spread: 0,
+                                color: Color32::from_rgba_unmultiplied(0, 0, 0, 48),
+                            })
+                            .inner_margin(egui::Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.set_width(panel_w - 24.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("抗 AI 水印与隐形溯源")
+                                            .size(12.5)
+                                            .strong()
+                                            .color(p.text_primary),
+                                    );
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.small_button("收起").clicked() {
+                                            state.show_watermark_panel = false;
+                                        }
+                                    });
+                                });
+                                ui.add_space(6.0);
+
+                                // Quick 5 presets
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                                    for preset in builtin_presets() {
+                                        let active = state.watermark.active_preset_id == preset.id
+                                            && (state.watermark.visible_enabled == preset.visible_enabled
+                                                && state.watermark.blind_enabled == preset.blind_enabled);
+                                        let btn = egui::Button::new(
+                                            egui::RichText::new(&preset.name)
+                                                .size(11.0)
+                                                .color(if active { Color32::WHITE } else { p.text_primary }),
+                                        )
+                                        .fill(if active { p.accent } else { p.track_bg })
+                                        .corner_radius(CornerRadius::same(6));
+                                        if ui.add(btn).on_hover_text(&preset.description).clicked() {
+                                            state.watermark.apply_preset(&preset);
+                                            state.toast = Some(format!("已应用水印预设：{}", preset.name));
+                                        }
+                                    }
+                                });
+                                ui.add_space(7.0);
+
+                                // Visible & Blind dual switches
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new("明水印").size(11.5).color(p.text_secondary));
+                                    mac_toggle(ui, &mut state.watermark.visible_enabled, &p);
+                                    ui.add_space(10.0);
+                                    ui.label(egui::RichText::new("暗水印(防泄密)").size(11.5).color(p.text_secondary));
+                                    mac_toggle(ui, &mut state.watermark.blind_enabled, &p);
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        let is_reg = state.active_tool == ToolKind::RegionWatermark;
+                                        let btn = egui::Button::new(
+                                            egui::RichText::new(if is_reg { "框选盖印中" } else { "框选区域盖印" })
+                                                .size(11.0)
+                                                .color(if is_reg { Color32::WHITE } else { p.text_primary }),
+                                        )
+                                        .fill(if is_reg { Color32::from_rgb(124, 58, 237) } else { p.track_bg })
+                                        .corner_radius(CornerRadius::same(6));
+                                        if ui.add(btn).on_hover_text("直接在截图上拖框，只在局部区域（如证件/合同）盖印").clicked() {
+                                            state.active_tool = if is_reg {
+                                                ToolKind::Select
+                                            } else {
+                                                ToolKind::RegionWatermark
+                                            };
+                                            if state.active_tool == ToolKind::RegionWatermark {
+                                                state.toast = Some("在截图上拖拽框选即可局部盖印（⌘Z 可撤销）".into());
+                                            }
+                                        }
+                                    });
+                                });
+                                ui.add_space(7.0);
+
+                                // Style selector
+                                ui.horizontal(|ui| {
+                                    for (label, style) in [
+                                        ("抗 AI 平铺", WatermarkStyle::AntiAiTiled),
+                                        ("角标 Logo", WatermarkStyle::CornerStamp),
+                                        ("底部 EXIF 栏", WatermarkStyle::FooterFrame),
+                                    ] {
+                                        let on = state.watermark.style == style;
+                                        let b = egui::Button::new(
+                                            egui::RichText::new(label)
+                                                .size(11.0)
+                                                .color(if on { Color32::WHITE } else { p.text_secondary }),
+                                        )
+                                        .fill(if on { p.accent } else { p.track_bg })
+                                        .corner_radius(CornerRadius::same(6));
+                                        if ui.add(b).clicked() {
+                                            state.watermark.style = style;
+                                            state.watermark.visible_enabled = true;
+                                        }
+                                    }
+                                    if state.watermark.style == WatermarkStyle::FooterFrame {
+                                        let is_dark = state.watermark.footer_theme == FooterTheme::Dark;
+                                        if ui.small_button(if is_dark { "深色栏" } else { "浅色栏" }).clicked() {
+                                            state.watermark.footer_theme = if is_dark {
+                                                FooterTheme::Light
+                                            } else {
+                                                FooterTheme::Dark
+                                            };
+                                        }
+                                    }
+                                });
+                                ui.add_space(6.0);
+
+                                // Inline text template + quick opacity slider
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new("文案").size(11.5).color(p.text_secondary));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut state.watermark.text_template)
+                                            .desired_width(292.0)
+                                            .hint_text("支持 {{user}} {{date}} {{time}} {{window}} {{id}}"),
+                                    );
+                                });
+                                ui.add_space(5.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new("透明度").size(11.5).color(p.text_secondary));
+                                    let mut pct = (state.watermark.opacity * 100.0).round() as i32;
+                                    mac_slider(ui, &mut pct, 8, 95, "%", &p);
+                                    state.watermark.opacity = pct as f32 / 100.0;
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.small_button("选 Logo…").clicked() {
+                                            if let Some(path) = rfd::FileDialog::new()
+                                                .add_filter("图片 Logo", &["png", "jpg", "jpeg"])
+                                                .pick_file()
+                                            {
+                                                state.watermark.logo_path = Some(path);
+                                                if matches!(state.watermark.style, WatermarkStyle::AntiAiTiled) {
+                                                    state.watermark.style = WatermarkStyle::CornerStamp;
+                                                }
+                                                state.watermark.visible_enabled = true;
+                                            }
+                                        }
+                                    });
+                                });
+                            });
+                    });
+            }
         }
 
         // OCR Floating Result Drawer
@@ -2209,6 +2543,6 @@ fn paint_vector_annotation(
                 fg,
             );
         }
-        Annotation::Redaction(_) => {}
+        Annotation::Redaction(_) | Annotation::WatermarkRegion(_) => {}
     }
 }

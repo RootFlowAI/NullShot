@@ -237,6 +237,9 @@ pub struct RecordingConfig {
     pub format: RecordingFormat,
     pub output_path: PathBuf,
     pub live_redactions: Vec<LiveRedactionZone>,
+    /// Optional pre-rendered transparent RGBA watermark overlay burned into every frame (MP4 & GIF).
+    #[serde(skip)]
+    pub watermark_overlay: Option<RgbaImage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

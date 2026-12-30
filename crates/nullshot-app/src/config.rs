@@ -1,6 +1,7 @@
 use crate::overlay::RedactionUiSettings;
 use crate::theme::AppearancePreference;
 use core_redact::RedactionMode;
+use core_watermark::WatermarkSettings;
 use platform_api::RecordingFormat;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -20,6 +21,7 @@ pub fn config_file_path() -> Option<PathBuf> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
     pub save_dir: PathBuf,
     pub appearance_pref: String,
@@ -31,6 +33,7 @@ pub struct AppConfig {
     pub record_format: RecordingFormat,
     pub record_fps: u32,
     pub record_audio: bool,
+    pub watermark: WatermarkSettings,
 }
 
 impl Default for AppConfig {
@@ -47,6 +50,7 @@ impl Default for AppConfig {
             record_format: RecordingFormat::Mp4,
             record_fps: 30,
             record_audio: false,
+            watermark: WatermarkSettings::default(),
         }
     }
 }

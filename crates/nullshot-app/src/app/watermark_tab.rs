@@ -773,6 +773,24 @@ impl NullShotApp {
                                 }
                             }
                         });
+                        if self.watermark.logo_path.is_some() {
+                            inset_divider(ui, p);
+                            setting_row(
+                                ui,
+                                tr(l, "Logo 图标大小", "Logo Scale"),
+                                Some(tr(l, "调整角标或底栏中 PNG 图标的显示比例", "Scale the PNG logo inside corner or footer bar")),
+                                p,
+                                |ui| {
+                                    let mut sc = (self.watermark.logo_scale * 100.0).round() as i32;
+                                    let old = sc;
+                                    mac_slider(ui, &mut sc, 25, 250, "%", p);
+                                    if sc != old {
+                                        self.watermark.logo_scale = sc as f32 / 100.0;
+                                        changed = true;
+                                    }
+                                },
+                            );
+                        }
                     }
                 });
 

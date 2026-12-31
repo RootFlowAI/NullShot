@@ -481,7 +481,12 @@ fn render_corner_into(
         .logo_path
         .as_deref()
         .and_then(load_logo_cached)
-        .map(|l| resize_logo_to_height(&l, (font_px * 1.35 * settings.logo_scale).round() as u32));
+        .map(|l| {
+            let h = (font_px * 1.45 * settings.logo_scale.clamp(0.25, 3.0))
+                .round()
+                .clamp(14.0, (target.height as f32 * 0.45).max(24.0)) as u32;
+            resize_logo_to_height(&l, h)
+        });
 
     if text.trim().is_empty() && logo_opt.is_none() {
         return;
@@ -644,7 +649,17 @@ fn render_footer_frame(
     ctx: &WatermarkContext,
 ) -> RgbaImage {
     let scale = ctx.scale_factor.max(1.0);
-    let bar_h = ((settings.font_size * 2.55).clamp(44.0, 96.0) * scale).round() as u32;
+    let logo_loaded = settings.logo_path.as_deref().and_then(load_logo_cached);
+    let base_bar_h = (settings.font_size * 2.55).clamp(44.0, 96.0) * scale;
+    let desired_logo_h = if logo_loaded.is_some() {
+        (28.0 * scale * settings.logo_scale.clamp(0.25, 3.0)).round()
+    } else {
+        0.0
+    };
+    let bar_h = base_bar_h
+        .max(desired_logo_h + 20.0 * scale)
+        .clamp(44.0 * scale, 180.0 * scale)
+        .round() as u32;
     let new_h = img.height + bar_h;
     let (bg, sep, primary_fg, secondary_fg) = match settings.footer_theme {
         FooterTheme::Light => (
@@ -681,10 +696,10 @@ fn render_footer_frame(
     let bar_top = img.height as i32;
     let bar_h_i = bar_h as i32;
 
-    // Left: optional PNG Logo
-    if let Some(logo) = settings.logo_path.as_deref().and_then(load_logo_cached) {
-        let target_h = ((bar_h as f32 * 0.56 * settings.logo_scale).round() as u32)
-            .clamp(16, bar_h.saturating_sub(12));
+    // Left: optional PNG Logo (scales cleanly with logo_scale!)
+    if let Some(logo) = logo_loaded {
+        let max_logo_h = bar_h.saturating_sub((12.0 * scale).round() as u32).max(16);
+        let target_h = (desired_logo_h as u32).clamp(16, max_logo_h);
         let resized = resize_logo_to_height(&logo, target_h);
         let ly = bar_top + (bar_h_i - resized.height as i32) / 2;
         for py in 0..resized.height {

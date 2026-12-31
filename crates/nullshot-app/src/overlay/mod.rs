@@ -3716,66 +3716,72 @@ pub fn show_capture_overlay(
                                 });
                                 ui.add_space(6.0);
 
-                                // Inline text template OR PNG image scale row
-                                if state.watermark.style == WatermarkStyle::ImageWatermark {
-                                    ui.horizontal(|ui| {
-                                        ui.label(egui::RichText::new(t("大小", "Scale")).size(11.5).color(p.text_secondary));
-                                        let mut sc = (state.watermark.logo_scale * 100.0).round() as i32;
-                                        mac_slider(ui, &mut sc, 25, 250, "%", &p);
-                                        state.watermark.logo_scale = sc as f32 / 100.0;
-                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            if mac_button(ui, t("上传 PNG…", "Upload PNG…"), MacBtnStyle::Secondary, &p).clicked()
-                                                && state.wm_logo_pick_rx.is_none()
-                                            {
-                                                let (tx, rx) = mpsc::channel();
-                                                let ctx_c = vp_ctx.clone();
-                                                state.wm_logo_pick_rx = Some(rx);
-                                                platform.pick_image_file_above_overlay(
-                                                    t("选择 PNG 水印图片", "Select PNG Watermark Image"),
-                                                    Box::new(move |picked| {
-                                                        let _ = tx.send((picked, false));
-                                                        ctx_c.request_repaint();
-                                                    }),
-                                                );
-                                            }
-                                        });
-                                    });
-                                } else {
+                                // Inline text template (hidden for pure PNG mode)
+                                if state.watermark.style != WatermarkStyle::ImageWatermark {
                                     ui.horizontal(|ui| {
                                         ui.label(egui::RichText::new(t("文案", "Text")).size(11.5).color(p.text_secondary));
                                         ui.add(
                                             egui::TextEdit::singleline(&mut state.watermark.text_template)
                                                 .desired_width(292.0)
                                                 .hint_text(t(
-                                                    "支持 {{user}} {{date}} {{time}} {{window}} {{id}}",
-                                                    "Vars: {{user}} {{date}} {{time}} {{window}} {{id}}",
+                                                    "支持 {{user}} {{date}} {{time}} {{id}}",
+                                                    "Vars: {{user}} {{date}} {{time}} {{id}}",
                                                 )),
                                         );
                                     });
+                                    ui.add_space(5.0);
                                 }
-                                ui.add_space(5.0);
+
+                                // Unified Size row (available for ALL styles: PNG scale for PNG/Logo modes, font size for text modes!)
+                                let uses_png_scale = state.watermark.style == WatermarkStyle::ImageWatermark
+                                    || (matches!(
+                                        state.watermark.style,
+                                        WatermarkStyle::CornerStamp | WatermarkStyle::FooterFrame
+                                    ) && state.watermark.logo_path.is_some());
                                 ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new(t("透明度", "Opacity")).size(11.5).color(p.text_secondary));
-                                    let mut pct = (state.watermark.opacity * 100.0).round() as i32;
-                                    mac_slider(ui, &mut pct, 8, 100, "%", &p);
-                                    state.watermark.opacity = pct as f32 / 100.0;
+                                    if uses_png_scale {
+                                        ui.label(
+                                            egui::RichText::new(if state.watermark.style == WatermarkStyle::ImageWatermark {
+                                                t("大小", "Scale")
+                                            } else {
+                                                t("图标大小", "Logo Size")
+                                            })
+                                            .size(11.5)
+                                            .color(p.text_secondary),
+                                        );
+                                        let mut sc = (state.watermark.logo_scale * 100.0).round() as i32;
+                                        mac_slider(ui, &mut sc, 25, 250, "%", &p);
+                                        state.watermark.logo_scale = sc as f32 / 100.0;
+                                    } else {
+                                        ui.label(egui::RichText::new(t("字号", "Size")).size(11.5).color(p.text_secondary));
+                                        let mut fs = state.watermark.font_size.round() as i32;
+                                        mac_slider(ui, &mut fs, 12, 48, " px", &p);
+                                        state.watermark.font_size = fs as f32;
+                                    }
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if state.watermark.style != WatermarkStyle::ImageWatermark
-                                            && mac_button(ui, t("上传 PNG…", "Upload PNG…"), MacBtnStyle::Secondary, &p).clicked()
+                                        if mac_button(ui, t("上传 PNG…", "Upload PNG…"), MacBtnStyle::Secondary, &p).clicked()
                                             && state.wm_logo_pick_rx.is_none()
                                         {
+                                            let switch_to_png = state.watermark.style == WatermarkStyle::AntiAiTiled;
                                             let (tx, rx) = mpsc::channel();
                                             let ctx_c = vp_ctx.clone();
                                             state.wm_logo_pick_rx = Some(rx);
                                             platform.pick_image_file_above_overlay(
                                                 t("选择 PNG 水印图片", "Select PNG Watermark Image"),
                                                 Box::new(move |picked| {
-                                                    let _ = tx.send((picked, true));
+                                                    let _ = tx.send((picked, switch_to_png));
                                                     ctx_c.request_repaint();
                                                 }),
                                             );
                                         }
                                     });
+                                });
+                                ui.add_space(5.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(t("透明度", "Opacity")).size(11.5).color(p.text_secondary));
+                                    let mut pct = (state.watermark.opacity * 100.0).round() as i32;
+                                    mac_slider(ui, &mut pct, 8, 100, "%", &p);
+                                    state.watermark.opacity = pct as f32 / 100.0;
                                 });
                             });
                     });

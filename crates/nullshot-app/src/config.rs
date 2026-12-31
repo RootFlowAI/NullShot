@@ -179,6 +179,14 @@ impl AppConfig {
             cfg.watermark.blind_secret_key = core_watermark::generate_strong_secret_key();
             needs_save = true;
         }
+        // Clean legacy verbose footer metadata defaults ("{{window}} · {{date}} {{time}}") to timestamp only
+        if matches!(
+            cfg.watermark.footer_meta_template.trim(),
+            "{{window}} · {{date}} {{time}}" | "{{window}} · {{date}} {{time}} · {{size}}"
+        ) {
+            cfg.watermark.footer_meta_template = "{{date}} {{time}}".into();
+            needs_save = true;
+        }
         if !cfg.save_dir.exists() {
             cfg.save_dir = default_downloads_dir();
         }

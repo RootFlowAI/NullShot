@@ -137,7 +137,7 @@ pub fn builtin_presets() -> Vec<WatermarkPreset> {
             anchor: WatermarkAnchor::BottomRight,
             badge_style: WatermarkBadgeStyle::FrostedPill,
             footer_theme: FooterTheme::Light,
-            footer_meta_template: "{{window}} · {{date}} {{time}}".into(),
+            footer_meta_template: "{{date}} {{time}}".into(),
             blind_text_template: "ID:{{user}}|{{short_date}}|#{{id}}".into(),
         },
         WatermarkPreset {
@@ -157,7 +157,7 @@ pub fn builtin_presets() -> Vec<WatermarkPreset> {
             anchor: WatermarkAnchor::BottomRight,
             badge_style: WatermarkBadgeStyle::FrostedPill,
             footer_theme: FooterTheme::Light,
-            footer_meta_template: "{{window}} · {{date}} {{time}}".into(),
+            footer_meta_template: "{{date}} {{time}}".into(),
             blind_text_template: "UID:{{user}}|{{short_date}}|#{{id}}".into(),
         },
         WatermarkPreset {
@@ -177,7 +177,7 @@ pub fn builtin_presets() -> Vec<WatermarkPreset> {
             anchor: WatermarkAnchor::BottomRight,
             badge_style: WatermarkBadgeStyle::FrostedPill,
             footer_theme: FooterTheme::Light,
-            footer_meta_template: "{{window}} · {{date}} {{time}} · {{size}}".into(),
+            footer_meta_template: "{{date}} {{time}}".into(),
             blind_text_template: "BY:{{user}}|{{short_date}}|#{{id}}".into(),
         },
         WatermarkPreset {
@@ -197,7 +197,7 @@ pub fn builtin_presets() -> Vec<WatermarkPreset> {
             anchor: WatermarkAnchor::BottomRight,
             badge_style: WatermarkBadgeStyle::FrostedPill,
             footer_theme: FooterTheme::Light,
-            footer_meta_template: "{{window}} · {{date}} {{time}}".into(),
+            footer_meta_template: "{{date}} {{time}}".into(),
             blind_text_template: "BY:{{user}}|{{short_date}}|#{{id}}".into(),
         },
         WatermarkPreset {
@@ -217,7 +217,7 @@ pub fn builtin_presets() -> Vec<WatermarkPreset> {
             anchor: WatermarkAnchor::BottomRight,
             badge_style: WatermarkBadgeStyle::Minimal,
             footer_theme: FooterTheme::Light,
-            footer_meta_template: "{{window}} · {{date}} {{time}}".into(),
+            footer_meta_template: "{{date}} {{time}}".into(),
             blind_text_template: "IMG:{{user}}|{{short_date}}|#{{id}}".into(),
         },
         WatermarkPreset {
@@ -237,7 +237,7 @@ pub fn builtin_presets() -> Vec<WatermarkPreset> {
             anchor: WatermarkAnchor::BottomRight,
             badge_style: WatermarkBadgeStyle::FrostedPill,
             footer_theme: FooterTheme::Light,
-            footer_meta_template: "{{window}} · {{date}} {{time}}".into(),
+            footer_meta_template: "{{date}} {{time}}".into(),
             blind_text_template: "UID:{{user}}|{{short_date}}|#{{id}}".into(),
         },
     ]

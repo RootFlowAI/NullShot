@@ -854,12 +854,12 @@ impl CaptureOverlayState {
             return;
         };
         let pad = self.redact_settings.safe_padding_px;
-        let custom_kws = parse_custom_keywords(&self.redact_settings.custom_keywords);
+        let rules = self.redact_settings.rules.clone();
         let detect_chat = self.redact_settings.auto_redact_chat_identity;
-        let need_full_ocr = detect_chat || custom_kws.iter().any(|k| !k.is_ascii());
+        let need_full_ocr = detect_chat || rules.needs_unicode_ocr();
 
         if self.cached_full_ocr && !session.ocr_blocks.is_empty() {
-            let mut hits = detect_sensitive_blocks_with_keywords(&session.ocr_blocks, pad, &custom_kws);
+            let mut hits = detect_sensitive_blocks_with_rules(&session.ocr_blocks, pad, &rules);
             if detect_chat {
                 hits.extend(detect_chat_avatars_and_nicknames(
                     &session.base_image,
@@ -871,8 +871,7 @@ impl CaptureOverlayState {
             return;
         }
         if !need_full_ocr && !self.cached_fast_blocks.is_empty() {
-            let hits =
-                detect_sensitive_blocks_with_keywords(&self.cached_fast_blocks, pad, &custom_kws);
+            let hits = detect_sensitive_blocks_with_rules(&self.cached_fast_blocks, pad, &rules);
             self.apply_sensitive_hits(hits, 0);
             return;
         }
@@ -897,7 +896,7 @@ impl CaptureOverlayState {
             } else {
                 platform_c.recognize_text_fast(&img).unwrap_or_default()
             };
-            let mut hits = detect_sensitive_blocks_with_keywords(&blocks, pad, &custom_kws);
+            let mut hits = detect_sensitive_blocks_with_rules(&blocks, pad, &rules);
             if detect_chat {
                 hits.extend(detect_chat_avatars_and_nicknames(&img, &blocks, pad));
             }

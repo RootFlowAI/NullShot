@@ -2,7 +2,10 @@ mod general_tab;
 mod history_tab;
 mod recording_tab;
 mod redaction_tab;
+mod rules_tab;
 mod watermark_tab;
+
+use rules_tab::RulesPageState;
 
 use crate::config::{
     AppConfig, CustomWatermarkPreset, ImageExportFormat, OcrCopyAction, default_downloads_dir,
@@ -60,6 +63,7 @@ use tracing::info;
 enum NavTab {
     History,
     Redaction,
+    Rules,
     Watermark,
     Recording,
     General,
@@ -132,6 +136,7 @@ pub struct NullShotApp {
     scroll_session: Option<ActiveScrollSession>,
     recording_hud: Option<ActiveRecordingHud>,
     default_redact: RedactionUiSettings,
+    rules_ui: RulesPageState,
     watermark: WatermarkSettings,
     custom_watermark_presets: Vec<CustomWatermarkPreset>,
     new_wm_preset_name: String,
@@ -240,6 +245,7 @@ impl NullShotApp {
             scroll_session: None,
             recording_hud: None,
             default_redact,
+            rules_ui: RulesPageState::default(),
             watermark: cfg.watermark,
             custom_watermark_presets: cfg.custom_watermark_presets,
             new_wm_preset_name: String::new(),
@@ -287,7 +293,8 @@ impl NullShotApp {
             redact_safe_padding_px: self.default_redact.safe_padding_px,
             redact_snap_to_ocr: self.default_redact.snap_to_ocr,
             redact_length_jitter_px: self.default_redact.length_jitter_px,
-            custom_redact_keywords: self.default_redact.custom_keywords.clone(),
+            custom_redact_keywords: String::new(),
+            redaction_rules: self.default_redact.rules.clone(),
             redact_auto_chat_identity: self.default_redact.auto_redact_chat_identity,
             record_format: self.record_setup.format,
             record_fps: self.record_fps,
@@ -1593,6 +1600,9 @@ impl eframe::App for NullShotApp {
                 if sidebar_nav_row(ui, IconKind::AutoShield, tr(l, "防 AI 打码", "Redaction"), self.active_tab == NavTab::Redaction, &p) {
                     self.active_tab = NavTab::Redaction;
                 }
+                if sidebar_nav_row(ui, IconKind::BookRules, tr(l, "脱敏词库", "Redaction Rules"), self.active_tab == NavTab::Rules, &p) {
+                    self.active_tab = NavTab::Rules;
+                }
                 if sidebar_nav_row(ui, IconKind::Watermark, tr(l, "水印与溯源", "Watermark"), self.active_tab == NavTab::Watermark, &p) {
                     self.active_tab = NavTab::Watermark;
                 }
@@ -1850,6 +1860,7 @@ impl eframe::App for NullShotApp {
                 match self.active_tab {
                     NavTab::History => self.render_history_tab(ui, &ctx, &p),
                     NavTab::Redaction => self.render_redaction_tab(ui, &ctx, &p),
+                    NavTab::Rules => self.render_rules_tab(ui, &p),
                     NavTab::Watermark => self.render_watermark_tab(ui, &ctx, &p),
                     NavTab::Recording => self.render_recording_tab(ui, &p),
                     NavTab::General => self.render_general_tab(ui, &p),

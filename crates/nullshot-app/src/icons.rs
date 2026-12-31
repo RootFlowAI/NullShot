@@ -42,6 +42,7 @@ pub enum IconKind {
     Trash,
     Copy,
     ClickThrough,
+    BookRules,
 }
 
 fn svg_markup(kind: IconKind) -> &'static str {
@@ -222,6 +223,12 @@ fn svg_markup(kind: IconKind) -> &'static str {
         IconKind::ClickThrough => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round">
             <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" stroke-dasharray="3 2.5"/>
             <path d="M10 9.5l5.5 3.2-2.4.9-.9 2.4z"/>
+        </svg>"##,
+        IconKind::BookRules => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M5 4.5h11.5A2.5 2.5 0 0 1 19 7v12.5H7a2 2 0 0 0-2 2V4.5z"/>
+            <path d="M5 19.5A2 2 0 0 1 7 17.5h12"/>
+            <line x1="9" y1="8.8" x2="15" y2="8.8"/>
+            <line x1="9" y1="12.5" x2="13.5" y2="12.5"/>
         </svg>"##,
     }
 }

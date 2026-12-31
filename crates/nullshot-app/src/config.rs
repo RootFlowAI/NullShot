@@ -3,7 +3,7 @@ use crate::overlay::RedactionUiSettings;
 use crate::theme::AppearancePreference;
 use crate::tray_hotkeys::HotkeyConfig;
 use core_engine::BeautifySettings;
-use core_redact::RedactionMode;
+use core_redact::{CustomRedactRule, RedactionMode, RedactionRuleSet, parse_custom_keywords};
 use core_watermark::WatermarkSettings;
 use platform_api::RecordingFormat;
 use serde::{Deserialize, Serialize};
@@ -68,6 +68,7 @@ pub struct AppConfig {
     pub redact_snap_to_ocr: bool,
     pub redact_length_jitter_px: u32,
     pub custom_redact_keywords: String,
+    pub redaction_rules: RedactionRuleSet,
     pub redact_auto_chat_identity: bool,
     pub record_format: RecordingFormat,
     pub record_fps: u32,
@@ -107,6 +108,7 @@ impl Default for AppConfig {
             redact_snap_to_ocr: r.snap_to_ocr,
             redact_length_jitter_px: r.length_jitter_px,
             custom_redact_keywords: String::new(),
+            redaction_rules: RedactionRuleSet::default(),
             redact_auto_chat_identity: r.auto_redact_chat_identity,
             record_format: RecordingFormat::Mp4,
             record_fps: 30,
@@ -172,6 +174,12 @@ impl AppConfig {
         if !cfg.save_dir.exists() {
             cfg.save_dir = default_downloads_dir();
         }
+        // Seamless one-time migration from legacy comma-separated string into structured RedactionRuleSet
+        if cfg.redaction_rules.custom_rules.is_empty() && !cfg.custom_redact_keywords.trim().is_empty() {
+            for kw in parse_custom_keywords(&cfg.custom_redact_keywords) {
+                cfg.redaction_rules.custom_rules.push(CustomRedactRule::keyword(kw));
+            }
+        }
         cfg.beautify.padding_px = cfg.beautify.padding_px.clamp(1, 64);
         cfg.beautify.corner_radius = cfg.beautify.corner_radius.clamp(0, 16);
         cfg.beautify.shadow_strength = cfg.beautify.shadow_strength.clamp(0.0, 1.0);
@@ -232,7 +240,7 @@ impl AppConfig {
             snap_to_ocr: self.redact_snap_to_ocr,
             length_jitter_px: self.redact_length_jitter_px,
             solid_color: [16, 18, 24, 255],
-            custom_keywords: self.custom_redact_keywords.clone(),
+            rules: self.redaction_rules.clone(),
             auto_redact_chat_identity: self.redact_auto_chat_identity,
         }
     }

@@ -382,23 +382,37 @@ impl NullShotApp {
                 }
             });
             inset_divider(ui, p);
+            let rule_summary = match l {
+                Lang::Zh => format!(
+                    "已启用 {} 条自定义规则 · {} 条白名单 · {}/9 项内置检测",
+                    self.default_redact.rules.enabled_custom_count(),
+                    self.default_redact.rules.enabled_whitelist_count(),
+                    self.default_redact.rules.builtins.enabled_count()
+                        + usize::from(self.default_redact.auto_redact_chat_identity),
+                ),
+                Lang::En => format!(
+                    "{} custom rules · {} whitelist · {}/9 built-in active",
+                    self.default_redact.rules.enabled_custom_count(),
+                    self.default_redact.rules.enabled_whitelist_count(),
+                    self.default_redact.rules.builtins.enabled_count()
+                        + usize::from(self.default_redact.auto_redact_chat_identity),
+                ),
+            };
             setting_row(
                 ui,
-                tr(l, "自定义脱敏词库", "Custom Redaction Keywords"),
-                Some(tr(
-                    l,
-                    "逗号分隔（如公司名、内部域名、项目代号），一键扫描时自动精准打码",
-                    "Comma-separated words (company, internal domain, codenames) auto-redacted on scan",
-                )),
+                tr(l, "自定义脱敏词库与规则", "Redaction Rules & Dictionary"),
+                Some(&rule_summary),
                 p,
                 |ui| {
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.default_redact.custom_keywords)
-                            .desired_width(190.0)
-                            .hint_text(tr(l, "如：RootFlow, internal.corp", "e.g. Acme, internal.corp")),
-                    );
-                    if resp.changed() {
-                        redact_changed = true;
+                    if mac_button(
+                        ui,
+                        tr(l, "打开词库管理 →", "Manage Rules →"),
+                        MacBtnStyle::Secondary,
+                        p,
+                    )
+                    .clicked()
+                    {
+                        self.active_tab = NavTab::Rules;
                     }
                 },
             );

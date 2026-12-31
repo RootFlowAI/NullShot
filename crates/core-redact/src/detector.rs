@@ -53,6 +53,161 @@ impl SensitiveCategory {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleMatchMode {
+    Keyword,
+    Wildcard,
+    Regex,
+}
+
+impl Default for RuleMatchMode {
+    fn default() -> Self {
+        Self::Keyword
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomRedactRule {
+    pub pattern: String,
+    #[serde(default)]
+    pub mode: RuleMatchMode,
+    #[serde(default)]
+    pub case_sensitive: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl CustomRedactRule {
+    pub fn keyword(pattern: impl Into<String>) -> Self {
+        Self {
+            pattern: pattern.into(),
+            mode: RuleMatchMode::Keyword,
+            case_sensitive: false,
+            enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WhitelistEntry {
+    pub pattern: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl WhitelistEntry {
+    pub fn new(pattern: impl Into<String>) -> Self {
+        Self {
+            pattern: pattern.into(),
+            enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BuiltinRuleToggles {
+    pub api_key: bool,
+    pub jwt: bool,
+    pub email: bool,
+    pub phone: bool,
+    pub ip_address: bool,
+    pub credential_field: bool,
+    pub national_or_card_id: bool,
+    pub high_entropy_secret: bool,
+}
+
+impl Default for BuiltinRuleToggles {
+    fn default() -> Self {
+        Self {
+            api_key: true,
+            jwt: true,
+            email: true,
+            phone: true,
+            ip_address: true,
+            credential_field: true,
+            national_or_card_id: true,
+            high_entropy_secret: true,
+        }
+    }
+}
+
+impl BuiltinRuleToggles {
+    pub fn enabled_count(&self) -> usize {
+        [
+            self.api_key,
+            self.jwt,
+            self.email,
+            self.phone,
+            self.ip_address,
+            self.credential_field,
+            self.national_or_card_id,
+            self.high_entropy_secret,
+        ]
+        .into_iter()
+        .filter(|&v| v)
+        .count()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct RedactionRuleSet {
+    pub custom_rules: Vec<CustomRedactRule>,
+    pub whitelist: Vec<WhitelistEntry>,
+    pub builtins: BuiltinRuleToggles,
+}
+
+impl RedactionRuleSet {
+    pub fn enabled_custom_count(&self) -> usize {
+        self.custom_rules
+            .iter()
+            .filter(|r| r.enabled && !r.pattern.trim().is_empty())
+            .count()
+    }
+
+    pub fn enabled_whitelist_count(&self) -> usize {
+        self.whitelist
+            .iter()
+            .filter(|w| w.enabled && !w.pattern.trim().is_empty())
+            .count()
+    }
+
+    pub fn needs_unicode_ocr(&self) -> bool {
+        self.custom_rules.iter().any(|r| {
+            r.enabled
+                && !r.pattern.trim().is_empty()
+                && (!r.pattern.is_ascii() || r.mode == RuleMatchMode::Regex)
+        }) || self
+            .whitelist
+            .iter()
+            .any(|w| w.enabled && !w.pattern.trim().is_empty() && !w.pattern.is_ascii())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EvalSpanStatus {
+    Redacted {
+        category: SensitiveCategory,
+        rule_label: String,
+    },
+    Whitelisted {
+        matched_by: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextEvalSpan {
+    pub range: Range<usize>,
+    pub snippet: String,
+    pub status: EvalSpanStatus,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SensitiveMatch {
     pub category: SensitiveCategory,
@@ -153,105 +308,328 @@ fn overlaps(a: &Range<usize>, b: &Range<usize>) -> bool {
     a.start < b.end && b.start < a.end
 }
 
+/// Compiles a wildcard pattern (`*` matches non-whitespace token chars, `?` matches 1 char) into a Regex.
+fn compile_wildcard_regex(pattern: &str, case_sensitive: bool) -> Result<Regex, regex::Error> {
+    let mut out = String::new();
+    if !case_sensitive {
+        out.push_str("(?i)");
+    }
+    for ch in pattern.chars() {
+        match ch {
+            '*' => out.push_str(r#"[^\s,，;；"'\)\]\}>]*"#),
+            '?' => out.push_str(r"[^\s]"),
+            other => {
+                let mut buf = [0u8; 4];
+                out.push_str(&regex::escape(other.encode_utf8(&mut buf)));
+            }
+        }
+    }
+    Regex::new(&out)
+}
+
+/// Validates a custom redaction rule pattern before saving.
+pub fn validate_rule_pattern(pattern: &str, mode: RuleMatchMode) -> Result<(), String> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return Err("规则内容不能为空".into());
+    }
+    match mode {
+        RuleMatchMode::Keyword => Ok(()),
+        RuleMatchMode::Wildcard => compile_wildcard_regex(trimmed, false)
+            .map(|_| ())
+            .map_err(|e| format!("通配符无效：{e}")),
+        RuleMatchMode::Regex => Regex::new(trimmed)
+            .map(|_| ())
+            .map_err(|e| format!("正则语法错误：{e}")),
+    }
+}
+
+fn find_keyword_ranges(text: &str, needle: &str, case_sensitive: bool) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    if needle.is_empty() {
+        return ranges;
+    }
+    if !case_sensitive {
+        let text_lower = text.to_lowercase();
+        if text_lower.len() == text.len() {
+            let needle_lower = needle.to_lowercase();
+            if needle_lower.is_empty() {
+                return ranges;
+            }
+            let mut offset = 0usize;
+            while let Some(pos) = text_lower[offset..].find(&needle_lower) {
+                let s = offset + pos;
+                let e = s + needle_lower.len();
+                if text.is_char_boundary(s) && text.is_char_boundary(e) {
+                    ranges.push(s..e);
+                }
+                offset = e;
+            }
+            return ranges;
+        }
+    }
+    let mut offset = 0usize;
+    while let Some(pos) = text[offset..].find(needle) {
+        let s = offset + pos;
+        let e = s + needle.len();
+        if text.is_char_boundary(s) && text.is_char_boundary(e) {
+            ranges.push(s..e);
+        }
+        offset = e;
+    }
+    ranges
+}
+
+/// Evaluates `text` against a full `RedactionRuleSet` (built-in toggles + custom keyword/wildcard/regex
+/// rules + whitelist exclusions) and returns sorted non-overlapping spans for both live preview and redaction.
+pub fn evaluate_text_with_rules(text: &str, rules: &RedactionRuleSet) -> Vec<TextEvalSpan> {
+    let p = patterns();
+    let b = &rules.builtins;
+    let mut raw_hits: Vec<(SensitiveCategory, Range<usize>, String, String)> = Vec::new();
+
+    let mut push_hit = |cat: SensitiveCategory, range: Range<usize>, snippet: String, label: String| {
+        if range.start >= range.end {
+            return;
+        }
+        if !raw_hits.iter().any(|(_, r, _, _)| overlaps(r, &range)) {
+            raw_hits.push((cat, range, snippet, label));
+        }
+    };
+
+    // 1. Enabled built-in detectors
+    if b.api_key {
+        for m in p.api_key.find_iter(text) {
+            push_hit(
+                SensitiveCategory::ApiKeyOrToken,
+                m.range(),
+                m.as_str().to_string(),
+                SensitiveCategory::ApiKeyOrToken.label_zh().into(),
+            );
+        }
+    }
+    if b.jwt {
+        for m in p.jwt.find_iter(text) {
+            push_hit(
+                SensitiveCategory::JwtToken,
+                m.range(),
+                m.as_str().to_string(),
+                SensitiveCategory::JwtToken.label_zh().into(),
+            );
+        }
+    }
+    if b.email {
+        for m in p.email.find_iter(text) {
+            push_hit(
+                SensitiveCategory::Email,
+                m.range(),
+                m.as_str().to_string(),
+                SensitiveCategory::Email.label_zh().into(),
+            );
+        }
+    }
+    if b.phone {
+        for m in p.phone.find_iter(text) {
+            push_hit(
+                SensitiveCategory::PhoneNumber,
+                m.range(),
+                m.as_str().to_string(),
+                SensitiveCategory::PhoneNumber.label_zh().into(),
+            );
+        }
+    }
+    if b.ip_address {
+        for m in p.ipv4.find_iter(text) {
+            push_hit(
+                SensitiveCategory::IpAddress,
+                m.range(),
+                m.as_str().to_string(),
+                SensitiveCategory::IpAddress.label_zh().into(),
+            );
+        }
+    }
+    if b.credential_field {
+        for cap in p.cred.captures_iter(text) {
+            if let Some(val) = cap.get(1) {
+                push_hit(
+                    SensitiveCategory::CredentialField,
+                    val.range(),
+                    val.as_str().to_string(),
+                    SensitiveCategory::CredentialField.label_zh().into(),
+                );
+            }
+        }
+    }
+    if b.national_or_card_id {
+        for m in p.cn_id.find_iter(text) {
+            push_hit(
+                SensitiveCategory::NationalOrCardId,
+                m.range(),
+                m.as_str().to_string(),
+                SensitiveCategory::NationalOrCardId.label_zh().into(),
+            );
+        }
+        for m in p.card.find_iter(text) {
+            if looks_like_luhn_card(m.as_str()) {
+                push_hit(
+                    SensitiveCategory::NationalOrCardId,
+                    m.range(),
+                    m.as_str().to_string(),
+                    SensitiveCategory::NationalOrCardId.label_zh().into(),
+                );
+            }
+        }
+    }
+    if b.high_entropy_secret {
+        for m in p.token_candidate.find_iter(text) {
+            let s = m.as_str();
+            let has_digit = s.bytes().any(|b| b.is_ascii_digit());
+            let has_upper = s.bytes().any(|b| b.is_ascii_uppercase());
+            let has_lower = s.bytes().any(|b| b.is_ascii_lowercase());
+            if has_digit && has_upper && has_lower && shannon_entropy(s) >= 4.2 {
+                push_hit(
+                    SensitiveCategory::HighEntropySecret,
+                    m.range(),
+                    s.to_string(),
+                    SensitiveCategory::HighEntropySecret.label_zh().into(),
+                );
+            }
+        }
+    }
+
+    // 2. Enabled custom rules (Keyword / Wildcard / Regex)
+    for rule in &rules.custom_rules {
+        if !rule.enabled {
+            continue;
+        }
+        let pat = rule.pattern.trim();
+        if pat.is_empty() {
+            continue;
+        }
+        match rule.mode {
+            RuleMatchMode::Keyword => {
+                for r in find_keyword_ranges(text, pat, rule.case_sensitive) {
+                    let snip = text[r.clone()].to_string();
+                    push_hit(
+                        SensitiveCategory::CustomKeyword,
+                        r,
+                        snip,
+                        format!("自定义·关键词 ({pat})"),
+                    );
+                }
+            }
+            RuleMatchMode::Wildcard => {
+                if let Ok(re) = compile_wildcard_regex(pat, rule.case_sensitive) {
+                    for m in re.find_iter(text) {
+                        if !m.as_str().is_empty() {
+                            push_hit(
+                                SensitiveCategory::CustomKeyword,
+                                m.range(),
+                                m.as_str().to_string(),
+                                format!("自定义·通配符 ({pat})"),
+                            );
+                        }
+                    }
+                }
+            }
+            RuleMatchMode::Regex => {
+                let re_pat = if rule.case_sensitive {
+                    pat.to_string()
+                } else {
+                    format!("(?i){pat}")
+                };
+                if let Ok(re) = Regex::new(&re_pat) {
+                    for m in re.find_iter(text) {
+                        if !m.as_str().is_empty() {
+                            push_hit(
+                                SensitiveCategory::CustomKeyword,
+                                m.range(),
+                                m.as_str().to_string(),
+                                format!("自定义·正则 ({pat})"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Whitelist check: any hit whose snippet or text span matches an enabled whitelist entry is exempted!
+    let active_wl: Vec<&str> = rules
+        .whitelist
+        .iter()
+        .filter(|w| w.enabled)
+        .map(|w| w.pattern.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut wl_ranges: Vec<(Range<usize>, &str)> = Vec::new();
+    for &wl in &active_wl {
+        for r in find_keyword_ranges(text, wl, false) {
+            wl_ranges.push((r, wl));
+        }
+    }
+
+    let mut spans: Vec<TextEvalSpan> = raw_hits
+        .into_iter()
+        .map(|(cat, range, snippet, rule_label)| {
+            let snippet_lower = snippet.to_lowercase();
+            let exempted_by = active_wl
+                .iter()
+                .copied()
+                .find(|wl| {
+                    let wl_lower = wl.to_lowercase();
+                    snippet_lower == wl_lower || snippet_lower.contains(&wl_lower)
+                })
+                .or_else(|| {
+                    wl_ranges
+                        .iter()
+                        .find(|(wr, _)| overlaps(wr, &range))
+                        .map(|(_, wl)| *wl)
+                });
+            if let Some(wl) = exempted_by {
+                TextEvalSpan {
+                    range,
+                    snippet,
+                    status: EvalSpanStatus::Whitelisted {
+                        matched_by: wl.to_string(),
+                    },
+                }
+            } else {
+                TextEvalSpan {
+                    range,
+                    snippet,
+                    status: EvalSpanStatus::Redacted {
+                        category: cat,
+                        rule_label,
+                    },
+                }
+            }
+        })
+        .collect();
+
+    spans.sort_by_key(|s| s.range.start);
+    spans
+}
+
 fn detect_sensitive_ranges(
     text: &str,
     custom_keywords: &[String],
 ) -> Vec<(SensitiveCategory, Range<usize>, String)> {
-    let p = patterns();
-    let mut found: Vec<(SensitiveCategory, Range<usize>, String)> = Vec::new();
-    let mut push_if_new = |cat: SensitiveCategory, range: Range<usize>, snippet: String| {
-        if !found.iter().any(|(_, r, _)| overlaps(r, &range)) {
-            found.push((cat, range, snippet));
-        }
+    let rules = RedactionRuleSet {
+        custom_rules: custom_keywords
+            .iter()
+            .map(|k| CustomRedactRule::keyword(k.clone()))
+            .collect(),
+        whitelist: Vec::new(),
+        builtins: BuiltinRuleToggles::default(),
     };
-
-    for m in p.api_key.find_iter(text) {
-        push_if_new(SensitiveCategory::ApiKeyOrToken, m.range(), m.as_str().to_string());
-    }
-    for m in p.jwt.find_iter(text) {
-        push_if_new(SensitiveCategory::JwtToken, m.range(), m.as_str().to_string());
-    }
-    for m in p.email.find_iter(text) {
-        push_if_new(SensitiveCategory::Email, m.range(), m.as_str().to_string());
-    }
-    for m in p.phone.find_iter(text) {
-        push_if_new(SensitiveCategory::PhoneNumber, m.range(), m.as_str().to_string());
-    }
-    for m in p.ipv4.find_iter(text) {
-        push_if_new(SensitiveCategory::IpAddress, m.range(), m.as_str().to_string());
-    }
-    for cap in p.cred.captures_iter(text) {
-        if let Some(val) = cap.get(1) {
-            push_if_new(
-                SensitiveCategory::CredentialField,
-                val.range(),
-                val.as_str().to_string(),
-            );
-        }
-    }
-    for m in p.cn_id.find_iter(text) {
-        push_if_new(SensitiveCategory::NationalOrCardId, m.range(), m.as_str().to_string());
-    }
-    for m in p.card.find_iter(text) {
-        if looks_like_luhn_card(m.as_str()) {
-            push_if_new(SensitiveCategory::NationalOrCardId, m.range(), m.as_str().to_string());
-        }
-    }
-    for m in p.token_candidate.find_iter(text) {
-        let s = m.as_str();
-        let has_digit = s.bytes().any(|b| b.is_ascii_digit());
-        let has_upper = s.bytes().any(|b| b.is_ascii_uppercase());
-        let has_lower = s.bytes().any(|b| b.is_ascii_lowercase());
-        if has_digit && has_upper && has_lower && shannon_entropy(s) >= 4.2 {
-            push_if_new(SensitiveCategory::HighEntropySecret, m.range(), s.to_string());
-        }
-    }
-
-    // Custom case-insensitive keyword matching (works for both ASCII & Chinese!)
-    if !custom_keywords.is_empty() {
-        let text_lower = text.to_lowercase();
-        let same_byte_map = text_lower.len() == text.len();
-        for kw in custom_keywords {
-            let kw_trimmed = kw.trim();
-            if kw_trimmed.is_empty() {
-                continue;
-            }
-            if same_byte_map {
-                let needle = kw_trimmed.to_lowercase();
-                if needle.is_empty() {
-                    continue;
-                }
-                let mut offset = 0usize;
-                while let Some(pos) = text_lower[offset..].find(&needle) {
-                    let s = offset + pos;
-                    let e = s + needle.len();
-                    if text.is_char_boundary(s) && text.is_char_boundary(e) {
-                        push_if_new(
-                            SensitiveCategory::CustomKeyword,
-                            s..e,
-                            text[s..e].to_string(),
-                        );
-                    }
-                    offset = e;
-                }
-            } else {
-                // Exact fallback if Unicode case folding changes byte length
-                let mut offset = 0usize;
-                while let Some(pos) = text[offset..].find(kw_trimmed) {
-                    let s = offset + pos;
-                    let e = s + kw_trimmed.len();
-                    push_if_new(
-                        SensitiveCategory::CustomKeyword,
-                        s..e,
-                        text[s..e].to_string(),
-                    );
-                    offset = e;
-                }
-            }
-        }
-    }
-
-    found
+    evaluate_text_with_rules(text, &rules)
+        .into_iter()
+        .filter_map(|span| match span.status {
+            EvalSpanStatus::Redacted { category, .. } => Some((category, span.range, span.snippet)),
+            EvalSpanStatus::Whitelisted { .. } => None,
+        })
+        .collect()
 }
 
 /// Detects sensitive categories within a single text string.
@@ -313,24 +691,43 @@ pub(crate) fn resolve_sub_rect(block: &OcrTextBlock, range: &Range<usize>) -> Ph
     PhysicalRect::new(sx, block.rect.y, sw, block.rect.height)
 }
 
+/// Scans OCR blocks with a full `RedactionRuleSet` (custom keyword/wildcard/regex + whitelist + built-in toggles).
+pub fn detect_sensitive_blocks_with_rules(
+    blocks: &[OcrTextBlock],
+    safe_padding_px: i32,
+    rules: &RedactionRuleSet,
+) -> Vec<SensitiveMatch> {
+    let mut matches = Vec::new();
+    for block in blocks {
+        for span in evaluate_text_with_rules(&block.text, rules) {
+            if let EvalSpanStatus::Redacted { category, .. } = span.status {
+                let sub_rect = resolve_sub_rect(block, &span.range);
+                matches.push(SensitiveMatch {
+                    category,
+                    snippet: span.snippet,
+                    rect: sub_rect.expanded(safe_padding_px),
+                });
+            }
+        }
+    }
+    matches
+}
+
 /// Scans OCR blocks with optional custom sensitive keywords and returns word-precise bounding boxes.
 pub fn detect_sensitive_blocks_with_keywords(
     blocks: &[OcrTextBlock],
     safe_padding_px: i32,
     custom_keywords: &[String],
 ) -> Vec<SensitiveMatch> {
-    let mut matches = Vec::new();
-    for block in blocks {
-        for (category, range, snippet) in detect_sensitive_ranges(&block.text, custom_keywords) {
-            let sub_rect = resolve_sub_rect(block, &range);
-            matches.push(SensitiveMatch {
-                category,
-                snippet,
-                rect: sub_rect.expanded(safe_padding_px),
-            });
-        }
-    }
-    matches
+    let rules = RedactionRuleSet {
+        custom_rules: custom_keywords
+            .iter()
+            .map(|k| CustomRedactRule::keyword(k.clone()))
+            .collect(),
+        whitelist: Vec::new(),
+        builtins: BuiltinRuleToggles::default(),
+    };
+    detect_sensitive_blocks_with_rules(blocks, safe_padding_px, &rules)
 }
 
 /// Scans OCR blocks and returns word-precise bounding boxes of sensitive items ready for one-click redaction.
@@ -398,5 +795,48 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert!(hits[0].rect.width < 120);
         assert!(hits[1].rect.x > 160);
+    }
+
+    #[test]
+    fn ruleset_supports_wildcard_regex_whitelist_and_builtin_toggles() {
+        let mut rules = RedactionRuleSet::default();
+        rules.custom_rules.push(CustomRedactRule {
+            pattern: "*.internal.corp".into(),
+            mode: RuleMatchMode::Wildcard,
+            case_sensitive: false,
+            enabled: true,
+        });
+        rules.custom_rules.push(CustomRedactRule {
+            pattern: r"ORD-\d{6}".into(),
+            mode: RuleMatchMode::Regex,
+            case_sensitive: true,
+            enabled: true,
+        });
+        rules.whitelist.push(WhitelistEntry::new("127.0.0.1"));
+        rules.whitelist.push(WhitelistEntry::new("rootflowai.com"));
+        rules.builtins.phone = false;
+
+        let sample = "访问 api.internal.corp 工单 ORD-123456 忽略 ord-999999，本地 127.0.0.1，官网 support@rootflowai.com，手机 13812345678，内网 10.0.1.8";
+        let spans = evaluate_text_with_rules(sample, &rules);
+
+        let redacted: Vec<&str> = spans
+            .iter()
+            .filter_map(|s| match &s.status {
+                EvalSpanStatus::Redacted { .. } => Some(s.snippet.as_str()),
+                _ => None,
+            })
+            .collect();
+        let whitelisted: Vec<&str> = spans
+            .iter()
+            .filter_map(|s| match &s.status {
+                EvalSpanStatus::Whitelisted { .. } => Some(s.snippet.as_str()),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(redacted, vec!["api.internal.corp", "ORD-123456", "10.0.1.8"]);
+        assert_eq!(whitelisted, vec!["127.0.0.1", "support@rootflowai.com"]);
+        assert!(validate_rule_pattern("[unclosed", RuleMatchMode::Regex).is_err());
+        assert!(validate_rule_pattern(r"ORD-\d{6}", RuleMatchMode::Regex).is_ok());
     }
 }

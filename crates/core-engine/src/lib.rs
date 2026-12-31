@@ -1,7 +1,7 @@
 pub mod export;
 pub mod raster;
 
-use core_redact::{RedactionRegion, apply_redaction};
+use core_redact::{RedactionRegion, apply_redactions};
 use core_watermark::{
     RegionWatermark, WatermarkContext, WatermarkSettings, apply_full_watermark,
 };
@@ -576,12 +576,17 @@ impl CaptureSession {
     pub fn render_flattened(&self, fresh_export_entropy: bool) -> RgbaImage {
         let mut full = self.base_image.clone();
 
-        // Pass 1: Destroy all redacted pixel regions irreversibly
-        for ann in &self.annotations {
-            if let Annotation::Redaction(region) = ann {
-                apply_redaction(&mut full, region, fresh_export_entropy);
-            }
-        }
+        // Pass 1: Destroy all redacted pixel regions irreversibly using joint exclusion mask
+        // so stacked/overlapping partial boxes NEVER sample pixels from sibling redacted boxes!
+        let redactions: Vec<RedactionRegion> = self
+            .annotations
+            .iter()
+            .filter_map(|ann| match ann {
+                Annotation::Redaction(r) => Some(r.clone()),
+                _ => None,
+            })
+            .collect();
+        apply_redactions(&mut full, &redactions, fresh_export_entropy);
 
         // Pass 1.5: Spotlight veil (dims everything outside spotlight rects while keeping focus bright!)
         let spotlights: Vec<PhysicalRect> = self
@@ -676,11 +681,15 @@ impl CaptureSession {
     /// Renders ONLY the redactions onto a cloned image (for fast GPU preview texture updates).
     pub fn render_redactions_preview(&self) -> RgbaImage {
         let mut full = self.base_image.clone();
-        for ann in &self.annotations {
-            if let Annotation::Redaction(region) = ann {
-                apply_redaction(&mut full, region, false);
-            }
-        }
+        let redactions: Vec<RedactionRegion> = self
+            .annotations
+            .iter()
+            .filter_map(|ann| match ann {
+                Annotation::Redaction(r) => Some(r.clone()),
+                _ => None,
+            })
+            .collect();
+        apply_redactions(&mut full, &redactions, false);
         full
     }
 

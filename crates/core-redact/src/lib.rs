@@ -5,7 +5,7 @@ pub mod padding;
 
 pub use algorithms::{
     RedactionMode, RedactionOptions, RedactionRegion, apply_redaction, apply_redactions,
-    render_redaction_patch,
+    render_redaction_patch, render_redaction_patch_with_exclusions,
 };
 pub use chat_privacy::detect_chat_avatars_and_nicknames;
 pub use detector::{

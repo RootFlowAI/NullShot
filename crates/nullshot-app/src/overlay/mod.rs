@@ -16,7 +16,7 @@ use core_redact::{
     RedactionMode, RedactionOptions, RedactionRegion, SensitiveCategory, SensitiveMatch,
     detect_chat_avatars_and_nicknames, detect_sensitive_blocks_with_keywords,
     expand_over_clipped_ink_pixels, expand_with_ocr_guard, parse_custom_keywords,
-    render_redaction_patch,
+    render_redaction_patch_with_exclusions,
 };
 use core_watermark::{
     FooterTheme, ImageWatermarkLayout, RegionWatermark, WatermarkContext, WatermarkSettings,
@@ -1062,6 +1062,8 @@ pub fn show_capture_overlay(
                                     session.push_annotation(Annotation::Redaction(
                                         RedactionRegion::new(final_rect, opts),
                                     ));
+                                    // Re-synthesize overlapping patches against the updated joint exclusion mask
+                                    state.redaction_patches.clear();
                                 }
                             }
                         } else if state.active_tool == ToolKind::RegionWatermark {
@@ -1267,11 +1269,28 @@ pub fn show_capture_overlay(
                     TextureOptions::LINEAR,
                 ));
             }
+            let all_redact_rects: Vec<PhysicalRect> = session
+                .annotations
+                .iter()
+                .filter_map(|ann| match ann {
+                    Annotation::Redaction(r) => Some(
+                        r.rect
+                            .expanded(r.options.safe_padding_px)
+                            .clamp_to(session.base_image.width, session.base_image.height),
+                    ),
+                    _ => None,
+                })
+                .collect();
             for ann in &session.annotations {
                 if let Annotation::Redaction(region) = ann {
                     if !state.redaction_patches.contains_key(&region.nonce) {
                         if let Some((patch_rect, patch_img)) =
-                            render_redaction_patch(&session.base_image, region, false)
+                            render_redaction_patch_with_exclusions(
+                                &session.base_image,
+                                region,
+                                &all_redact_rects,
+                                false,
+                            )
                         {
                             let color_img = ColorImage::from_rgba_unmultiplied(
                                 [patch_img.width as usize, patch_img.height as usize],

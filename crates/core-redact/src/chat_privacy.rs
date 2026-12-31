@@ -774,9 +774,9 @@ fn expand_nickname_rect_by_pixels(
         }
     }
 
-    // Bridge small inter-character / emoji / space gaps (up to 72% of avatar width),
-    // but STOP cleanly at wide empty gaps so far-right timestamps are never swallowed.
-    let max_gap = ((av_w as f32 * 0.72).round() as i32).max(16);
+    // Bridge small inter-character / emoji / space / parenthetical remark gaps (up to 95% of avatar width),
+    // while STILL stopping cleanly before far-right timestamps (>= 3x avatar width away).
+    let max_gap = ((av_w as f32 * 0.95).round() as i32).max(20);
     let seed_l = (seed.x - strip_x0).clamp(0, span as i32 - 1);
     let seed_r = (seed.right() - strip_x0).clamp(seed_l, span as i32 - 1);
 

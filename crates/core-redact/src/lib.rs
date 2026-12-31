@@ -12,4 +12,4 @@ pub use detector::{
     SensitiveCategory, SensitiveMatch, detect_sensitive_blocks,
     detect_sensitive_blocks_with_keywords, detect_sensitive_text, parse_custom_keywords,
 };
-pub use padding::{expand_with_ocr_guard, sanitize_redaction_rect};
+pub use padding::{expand_over_clipped_ink_pixels, expand_with_ocr_guard, sanitize_redaction_rect};

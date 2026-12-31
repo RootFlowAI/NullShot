@@ -955,8 +955,13 @@ impl CaptureOverlayState {
                 safe_padding_px: 0,
                 max_length_jitter_px: jitter,
             };
+            let final_rect = if hit.category == SensitiveCategory::ChatAvatar {
+                hit.rect
+            } else {
+                expand_over_clipped_ink_pixels(&session.base_image, hit.rect)
+            };
             session.push_annotation(Annotation::Redaction(RedactionRegion::new(
-                hit.rect,
+                final_rect,
                 opts,
             )));
         }
@@ -1103,25 +1108,28 @@ impl CaptureOverlayState {
         let Some(session) = &self.session else {
             return phys_rect;
         };
-        if !session.ocr_blocks.is_empty() {
-            return expand_with_ocr_guard(phys_rect, &session.ocr_blocks, 0);
-        }
-        if !self.cached_fast_blocks.is_empty() {
-            return expand_with_ocr_guard(phys_rect, &self.cached_fast_blocks, 0);
-        }
-        let roi = phys_rect
-            .expanded(24)
-            .clamp_to(session.base_image.width, session.base_image.height);
-        let sub = session.base_image.crop(roi);
-        if let Ok(mut local_blocks) = platform.recognize_text_fast(&sub) {
-            for b in &mut local_blocks {
-                b.rect.x += roi.x;
-                b.rect.y += roi.y;
-            }
-            expand_with_ocr_guard(phys_rect, &local_blocks, 0)
+        let ocr_snapped = if !session.ocr_blocks.is_empty() {
+            expand_with_ocr_guard(phys_rect, &session.ocr_blocks, 0)
+        } else if !self.cached_fast_blocks.is_empty() {
+            expand_with_ocr_guard(phys_rect, &self.cached_fast_blocks, 0)
         } else {
-            phys_rect
-        }
+            let roi = phys_rect
+                .expanded(28)
+                .clamp_to(session.base_image.width, session.base_image.height);
+            let sub = session.base_image.crop(roi);
+            // Use full bilingual OCR (zh-Hans + en-US) so Chinese text strokes never get skipped!
+            if let Ok(mut local_blocks) = platform.recognize_text(&sub) {
+                for b in &mut local_blocks {
+                    b.rect.x += roi.x;
+                    b.rect.y += roi.y;
+                }
+                expand_with_ocr_guard(phys_rect, &local_blocks, 0)
+            } else {
+                phys_rect
+            }
+        };
+        // Always finish with pixel-level ink edge guard so ZERO descenders/stroke bottoms/tops can ever peek out!
+        expand_over_clipped_ink_pixels(&session.base_image, ocr_snapped)
     }
 
     pub(super) fn collect_live_redactions(&self) -> Vec<LiveRedactionZone> {

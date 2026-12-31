@@ -15,7 +15,8 @@ use core_engine::{
 use core_redact::{
     RedactionMode, RedactionOptions, RedactionRegion, SensitiveCategory, SensitiveMatch,
     detect_chat_avatars_and_nicknames, detect_sensitive_blocks_with_keywords,
-    expand_with_ocr_guard, parse_custom_keywords, render_redaction_patch,
+    expand_over_clipped_ink_pixels, expand_with_ocr_guard, parse_custom_keywords,
+    render_redaction_patch,
 };
 use core_watermark::{
     FooterTheme, ImageWatermarkLayout, RegionWatermark, WatermarkContext, WatermarkSettings,

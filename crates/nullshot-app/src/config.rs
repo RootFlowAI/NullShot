@@ -170,6 +170,8 @@ impl AppConfig {
         if !cfg.save_dir.exists() {
             cfg.save_dir = default_downloads_dir();
         }
+        cfg.beautify.padding_px = cfg.beautify.padding_px.clamp(8, 48);
+        cfg.beautify.corner_radius = cfg.beautify.corner_radius.clamp(0, 16);
         cfg
     }
 

@@ -102,8 +102,8 @@ impl Default for BeautifySettings {
     fn default() -> Self {
         Self {
             enabled: false,
-            padding_px: 44,
-            corner_radius: 12,
+            padding_px: 24,
+            corner_radius: 8,
             shadow_strength: 0.45,
             glass_frame: true,
             background: BeautifyBackground::OceanBlue,
@@ -619,9 +619,9 @@ impl CaptureSession {
 /// crisp anti-aliased rounded corners, and a realistic 2-layer elevation drop shadow (contact + ambient).
 pub fn apply_beautifier(src: &RgbaImage, cfg: &BeautifySettings) -> RgbaImage {
     let scale = src.scale().max(1.0);
-    let pad = ((cfg.padding_px as f32) * scale).round().clamp(16.0, 260.0) as u32;
+    let pad = ((cfg.padding_px as f32) * scale).round().clamp(8.0, 160.0) as u32;
     let bezel = if cfg.glass_frame {
-        (7.0 * scale).round().clamp(4.0, 18.0)
+        (5.0 * scale).round().clamp(3.0, 14.0)
     } else {
         0.0
     };

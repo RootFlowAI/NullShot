@@ -1464,24 +1464,30 @@ pub fn show_capture_overlay(
         } else {
             viewport_rect
         };
+        let is_live_recording_select =
+            matches!(state.intent, CaptureIntent::Record(_)) || state.record_setup_mode;
+
         if state.is_standalone_image {
             ui.painter()
                 .rect_filled(viewport_rect, 0.0, Color32::from_rgba_unmultiplied(16, 18, 24, 242));
-        } else if let Some(btex) = &state.frozen_backdrop_tex {
-            let display_rect = Rect::from_min_size(
-                Pos2::new(
-                    state.display.logical_x - win_origin.x,
-                    state.display.logical_y - win_origin.y,
-                ),
-                Vec2::new(state.display.logical_width, state.display.logical_height),
-            );
-            ui.painter().image(
-                btex.id(),
-                display_rect,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                Color32::WHITE,
-            );
+        } else if !is_live_recording_select && state.frozen_backdrop_tex.is_some() {
+            if let Some(btex) = &state.frozen_backdrop_tex {
+                let display_rect = Rect::from_min_size(
+                    Pos2::new(
+                        state.display.logical_x - win_origin.x,
+                        state.display.logical_y - win_origin.y,
+                    ),
+                    Vec2::new(state.display.logical_width, state.display.logical_height),
+                );
+                ui.painter().image(
+                    btex.id(),
+                    display_rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
         } else {
+            // Transparent hit-test fill so live video / moving apps shine through smoothly at 60-120fps!
             ui.painter()
                 .rect_filled(viewport_rect, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 1));
         }
@@ -1574,6 +1580,7 @@ pub fn show_capture_overlay(
             (img_rect_opt, state.selection, &state.texture, &state.session)
         {
             let vis_sel = sel.intersect(stage_clip);
+            if !state.record_setup_mode {
             if let Some((wm_tex, wm_w, wm_h)) = &state.wm_preview_tex {
                 // WYSIWYG live watermark preview (if FooterFrame extends height, show bottom EXIF bar cleanly below sel!)
                 let base_h = session.base_image.height.max(1) as f32;
@@ -1605,6 +1612,7 @@ pub fn show_capture_overlay(
                     Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                     Color32::WHITE,
                 );
+            }
             }
             if vis_sel.is_positive() {
                 let clipped_painter = ui.painter().with_clip_rect(vis_sel);

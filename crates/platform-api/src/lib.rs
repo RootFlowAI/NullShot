@@ -438,6 +438,27 @@ pub trait PlatformBackend: Send + Sync {
     /// Toggles mouse click-through on a floating Pin window by title.
     fn set_pin_window_click_through(&self, _pin_title: &str, _click_through: bool) {}
 
+    /// Toggles mouse click-through on a floating Pin window while keeping its original
+    /// top-right toolbar rect (`bar_x, bar_y, bar_w, bar_h` in window-local top-left logical points)
+    /// dynamically interactive whenever the cursor enters the toolbar.
+    fn set_pin_window_click_through_bar(
+        &self,
+        pin_title: &str,
+        click_through: bool,
+        _bar_x: f32,
+        _bar_y: f32,
+        _bar_w: f32,
+        _bar_h: f32,
+    ) {
+        self.set_pin_window_click_through(pin_title, click_through);
+    }
+
+    /// Queries the live OS pointer state relative to a click-through Pin window:
+    /// `0` = cursor outside pin, `1` = cursor over click-through image area, `2` = cursor over interactive toolbar.
+    fn pin_window_pointer_state(&self, _pin_title: &str) -> u8 {
+        0
+    }
+
     /// Starts a native OS outbound file drag session (e.g. drag from History directly into WeChat/Lark/Finder).
     fn start_file_drag(&self, _path: &std::path::Path) -> bool {
         false

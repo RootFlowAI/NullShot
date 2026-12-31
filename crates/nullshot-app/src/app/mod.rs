@@ -321,12 +321,6 @@ impl NullShotApp {
         self.pins_hidden = !self.pins_hidden;
         for pin in &self.pins {
             ctx.send_viewport_cmd_to(pin.viewport_id, ViewportCommand::Visible(!self.pins_hidden));
-            if pin.click_through {
-                ctx.send_viewport_cmd_to(
-                    pin.unlock_viewport_id,
-                    ViewportCommand::Visible(!self.pins_hidden),
-                );
-            }
         }
         if !self.pins_hidden {
             self.platform.enhance_overlay_windows();
@@ -1049,19 +1043,14 @@ impl NullShotApp {
                 AppCommand::PinClipboard => self.pin_from_clipboard(ctx),
                 AppCommand::TogglePins => self.toggle_all_pins_visibility(ctx),
                 AppCommand::RestoreClickThroughPins => {
-                    let mut unlock_vps = Vec::new();
                     for pin in &mut self.pins {
                         if pin.click_through {
                             pin.click_through = false;
-                            pin.opacity = 1.0;
-                            pin.unlock_pill_open = false;
+                            pin.opacity = pin.pre_click_through_opacity.max(0.35);
+                            pin.last_registered_bar_rect = None;
                             self.platform
                                 .set_pin_window_click_through(&pin.title(), false);
-                            unlock_vps.push(pin.unlock_viewport_id);
                         }
-                    }
-                    for vp in unlock_vps {
-                        self.close_child_viewport(ctx, vp);
                     }
                     self.tray_hotkeys.set_click_through_pins_active(false);
                     self.last_message = t(
@@ -1330,9 +1319,6 @@ impl NullShotApp {
                 let keep = show_pin_window(ctx, pin, &platform, &save_dir);
                 if !keep {
                     closed_pins.push(pin.viewport_id);
-                    if pin.unlock_pill_open || pin.click_through {
-                        closed_pins.push(pin.unlock_viewport_id);
-                    }
                 }
                 keep
             });
@@ -1817,7 +1803,8 @@ impl eframe::App for NullShotApp {
                                         for pin in &mut self.pins {
                                             if pin.click_through {
                                                 pin.click_through = false;
-                                                pin.opacity = 1.0;
+                                                pin.opacity = pin.pre_click_through_opacity.max(0.35);
+                                                pin.last_registered_bar_rect = None;
                                                 self.platform
                                                     .set_pin_window_click_through(&pin.title(), false);
                                             }

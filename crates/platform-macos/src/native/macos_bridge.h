@@ -145,6 +145,15 @@ bool ns_is_launch_at_login(void);
 bool ns_set_launch_at_login(bool enabled);
 bool ns_activate_existing_instance(void);
 void ns_set_pin_window_click_through(const char *title, bool click_through);
+void ns_set_pin_window_click_through_rect(
+    const char *title,
+    bool click_through,
+    float bar_x,
+    float bar_y,
+    float bar_w,
+    float bar_h
+);
+uint8_t ns_pin_window_pointer_state(const char *title);
 bool ns_start_file_drag(const char *file_path);
 void ns_register_reopen_callback(void (*cb)(void));
 

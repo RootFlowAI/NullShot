@@ -197,16 +197,148 @@ bool ns_activate_existing_instance(void) {
     }
 }
 
-void ns_set_pin_window_click_through(const char *title, bool click_through) {
+static NSMutableDictionary<NSString *, NSValue *> *gClickThroughPinBars = nil;
+static id gClickThroughGlobalMonitor = nil;
+static id gClickThroughLocalMonitor = nil;
+
+static NSRect ns_bar_screen_rect_for_window(NSWindow *win, NSRect barLocal) {
+    NSRect contentScreen = [win contentRectForFrameRect:win.frame];
+    return NSMakeRect(
+        contentScreen.origin.x + barLocal.origin.x,
+        contentScreen.origin.y + contentScreen.size.height - barLocal.origin.y - barLocal.size.height,
+        barLocal.size.width,
+        barLocal.size.height
+    );
+}
+
+static void ns_update_click_through_windows_for_mouse(void) {
+    if (!gClickThroughPinBars || gClickThroughPinBars.count == 0) {
+        return;
+    }
+    // Never flip ignoresMouseEvents mid-click or mid-drag (in either direction) so
+    // underlying app drags aren't hijacked and toolbar clicks never drop mouseUp.
+    BOOL buttonDown = ([NSEvent pressedMouseButtons] != 0);
+    if (buttonDown) {
+        return;
+    }
+    NSPoint mouse = [NSEvent mouseLocation];
+    for (NSWindow *win in [NSApp windows]) {
+        if (!win.isVisible || !win.title) continue;
+        NSValue *val = gClickThroughPinBars[win.title];
+        if (!val) continue;
+        NSRect barLocal = [val rectValue];
+        if (barLocal.size.width <= 0.0 || barLocal.size.height <= 0.0) {
+            if (!win.ignoresMouseEvents) {
+                win.ignoresMouseEvents = YES;
+            }
+            continue;
+        }
+        NSRect barScreen = ns_bar_screen_rect_for_window(win, barLocal);
+        NSRect hitRect = NSInsetRect(barScreen, -3.0, -3.0);
+        BOOL inBar = NSPointInRect(mouse, hitRect);
+        BOOL wantIgnore = !inBar;
+        if (win.ignoresMouseEvents != wantIgnore) {
+            win.ignoresMouseEvents = wantIgnore;
+        }
+    }
+}
+
+static void ns_sync_click_through_monitors(void) {
+    BOOL needMonitors = (gClickThroughPinBars && gClickThroughPinBars.count > 0);
+    if (needMonitors) {
+        NSEventMask mask = NSEventMaskMouseMoved | NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp;
+        if (!gClickThroughGlobalMonitor) {
+            gClickThroughGlobalMonitor =
+                [NSEvent addGlobalMonitorForEventsMatchingMask:mask
+                                                       handler:^(__unused NSEvent *ev) {
+                                                           ns_update_click_through_windows_for_mouse();
+                                                       }];
+        }
+        if (!gClickThroughLocalMonitor) {
+            gClickThroughLocalMonitor =
+                [NSEvent addLocalMonitorForEventsMatchingMask:mask
+                                                      handler:^NSEvent *(NSEvent *ev) {
+                                                          ns_update_click_through_windows_for_mouse();
+                                                          return ev;
+                                                      }];
+        }
+    } else {
+        if (gClickThroughGlobalMonitor) {
+            [NSEvent removeMonitor:gClickThroughGlobalMonitor];
+            gClickThroughGlobalMonitor = nil;
+        }
+        if (gClickThroughLocalMonitor) {
+            [NSEvent removeMonitor:gClickThroughLocalMonitor];
+            gClickThroughLocalMonitor = nil;
+        }
+    }
+}
+
+void ns_set_pin_window_click_through_rect(
+    const char *title,
+    bool click_through,
+    float bar_x,
+    float bar_y,
+    float bar_w,
+    float bar_h
+) {
     if (!title) return;
     NSString *target = [NSString stringWithUTF8String:title];
-    dispatch_async(dispatch_get_main_queue(), ^{
-        for (NSWindow *win in [NSApp windows]) {
-            if ([win.title isEqualToString:target]) {
-                win.ignoresMouseEvents = click_through ? YES : NO;
+    void (^apply)(void) = ^{
+        if (!gClickThroughPinBars) {
+            gClickThroughPinBars = [[NSMutableDictionary alloc] init];
+        }
+        if (click_through) {
+            NSRect barLocal = NSMakeRect(bar_x, bar_y, bar_w, bar_h);
+            gClickThroughPinBars[target] = [NSValue valueWithRect:barLocal];
+            ns_sync_click_through_monitors();
+            ns_update_click_through_windows_for_mouse();
+        } else {
+            [gClickThroughPinBars removeObjectForKey:target];
+            ns_sync_click_through_monitors();
+            for (NSWindow *win in [NSApp windows]) {
+                if ([win.title isEqualToString:target]) {
+                    win.ignoresMouseEvents = NO;
+                }
             }
         }
-    });
+    };
+    if ([NSThread isMainThread]) {
+        apply();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), apply);
+    }
+}
+
+void ns_set_pin_window_click_through(const char *title, bool click_through) {
+    ns_set_pin_window_click_through_rect(title, click_through, 0.0f, 0.0f, 0.0f, 0.0f);
+}
+
+uint8_t ns_pin_window_pointer_state(const char *title) {
+    if (!title || ![NSThread isMainThread]) return 0;
+    ns_update_click_through_windows_for_mouse();
+    NSString *target = [NSString stringWithUTF8String:title];
+    NSPoint mouse = [NSEvent mouseLocation];
+    for (NSWindow *win in [NSApp windows]) {
+        if (!win.isVisible || ![win.title isEqualToString:target]) continue;
+        NSRect contentScreen = [win contentRectForFrameRect:win.frame];
+        if (!NSPointInRect(mouse, contentScreen)) {
+            return 0;
+        }
+        NSValue *val = gClickThroughPinBars ? gClickThroughPinBars[target] : nil;
+        if (val) {
+            NSRect barLocal = [val rectValue];
+            if (barLocal.size.width > 0.0 && barLocal.size.height > 0.0) {
+                NSRect barScreen = ns_bar_screen_rect_for_window(win, barLocal);
+                NSRect hitRect = NSInsetRect(barScreen, -3.0, -3.0);
+                if (NSPointInRect(mouse, hitRect) && !win.ignoresMouseEvents) {
+                    return 2;
+                }
+            }
+        }
+        return 1;
+    }
+    return 0;
 }
 
 @interface NullShotFileDragSource : NSObject <NSDraggingSource>

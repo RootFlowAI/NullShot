@@ -120,10 +120,6 @@ static void ns_enhance_overlay_windows_impl(uint32_t display_id, uint64_t expect
                     win.ignoresMouseEvents = NO;
                     win.level = NSScreenSaverWindowLevel + 2;
                     hudWin = win;
-                } else if ([win.title hasPrefix:@"NullShot Pin Unlock #"]) {
-                    // Always clickable & strictly above the click-through pin so user can exit click-through in 1 click!
-                    win.ignoresMouseEvents = NO;
-                    win.level = NSScreenSaverWindowLevel + 1;
                 } else {
                     // Preserve explicit click-through state for pinned windows!
                     if (![win.title hasPrefix:@"NullShot Pin #"]) {

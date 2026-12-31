@@ -170,6 +170,15 @@ mod ffi {
         pub fn ns_set_launch_at_login(enabled: bool) -> bool;
         pub fn ns_activate_existing_instance() -> bool;
         pub fn ns_set_pin_window_click_through(title: *const c_char, click_through: bool);
+        pub fn ns_set_pin_window_click_through_rect(
+            title: *const c_char,
+            click_through: bool,
+            bar_x: f32,
+            bar_y: f32,
+            bar_w: f32,
+            bar_h: f32,
+        );
+        pub fn ns_pin_window_pointer_state(title: *const c_char) -> u8;
         pub fn ns_start_file_drag(file_path: *const c_char) -> bool;
         pub fn ns_register_reopen_callback(cb: extern "C" fn());
 
@@ -832,6 +841,37 @@ impl PlatformBackend for MacOsPlatform {
     fn set_pin_window_click_through(&self, pin_title: &str, click_through: bool) {
         if let Ok(c) = CString::new(pin_title) {
             unsafe { ffi::ns_set_pin_window_click_through(c.as_ptr(), click_through) };
+        }
+    }
+
+    fn set_pin_window_click_through_bar(
+        &self,
+        pin_title: &str,
+        click_through: bool,
+        bar_x: f32,
+        bar_y: f32,
+        bar_w: f32,
+        bar_h: f32,
+    ) {
+        if let Ok(c) = CString::new(pin_title) {
+            unsafe {
+                ffi::ns_set_pin_window_click_through_rect(
+                    c.as_ptr(),
+                    click_through,
+                    bar_x,
+                    bar_y,
+                    bar_w,
+                    bar_h,
+                )
+            };
+        }
+    }
+
+    fn pin_window_pointer_state(&self, pin_title: &str) -> u8 {
+        if let Ok(c) = CString::new(pin_title) {
+            unsafe { ffi::ns_pin_window_pointer_state(c.as_ptr()) }
+        } else {
+            0
         }
     }
 

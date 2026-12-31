@@ -264,7 +264,7 @@ pub fn detect_sensitive_text(text: &str) -> Vec<(SensitiveCategory, String)> {
 
 /// Resolves the exact pixel sub-rectangle for a UTF-8 byte range inside `block`.
 /// Prefers Vision's exact `OcrWordSpan` boxes; gracefully falls back to proportional width interpolation.
-fn resolve_sub_rect(block: &OcrTextBlock, range: &Range<usize>) -> PhysicalRect {
+pub(crate) fn resolve_sub_rect(block: &OcrTextBlock, range: &Range<usize>) -> PhysicalRect {
     let u16_start = block.text[..range.start].encode_utf16().count();
     let u16_end = block.text[..range.end].encode_utf16().count();
 

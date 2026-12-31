@@ -704,6 +704,223 @@ fn find_pixel_nickname_fallback(
     ))
 }
 
+/// Expands an OCR-detected nickname box pixel-accurately along the exact nickname row
+/// above the message bubble so leading/trailing emojis (e.g. `🌸LZ🍯`), role badges, and
+/// WeCom org tags (e.g. `@微信`, `@公司名`) are 100% covered without leaking into the bubble
+/// below or swallowing a far-right timestamp!
+fn expand_nickname_rect_by_pixels(
+    img: &RgbaImage,
+    av: PhysicalRect,
+    seed: PhysicalRect,
+    bg: [i32; 3],
+    is_left: bool,
+) -> PhysicalRect {
+    let av_w = av.width as i32;
+    let av_h = av.height as i32;
+    let w = img.width as i32;
+    let h = img.height as i32;
+
+    let (strip_x0, strip_x1) = if is_left {
+        (
+            (av.right() + 3).clamp(0, w - 1),
+            (av.right() + av_w * 9).min(w - 4),
+        )
+    } else {
+        (
+            (av.x - av_w * 9).max(4),
+            (av.x - 3).clamp(0, w - 1),
+        )
+    };
+    if strip_x1 <= strip_x0 + 4 {
+        return seed;
+    }
+
+    let y_min = (seed.y.min(av.y - 3)).max(0);
+    // Find the clean background gap row separating the nickname line from the message bubble below
+    let max_probe_y = (av.y + ((av_h as f32 * 0.62).round() as i32)).min(h - 1);
+    let mut y_max = (seed.bottom() + 4).min(max_probe_y);
+    let probe_x0 = seed.x.max(strip_x0);
+    let probe_x1 = (seed.right() + av_w * 2).min(strip_x1);
+    for y in seed.bottom()..=max_probe_y {
+        let mut bg_cnt = 0usize;
+        let mut tot = 0usize;
+        let mut x = probe_x0;
+        while x <= probe_x1 {
+            tot += 1;
+            if rgb_dist(rgb_at(img, x, y), bg) <= 18 {
+                bg_cnt += 1;
+            }
+            x += 3;
+        }
+        if tot > 0 && bg_cnt * 100 >= tot * 90 {
+            y_max = y;
+            break;
+        }
+    }
+    if y_max <= y_min + 2 {
+        return seed;
+    }
+
+    // Build per-column foreground presence along the nickname band [strip_x0..=strip_x1]
+    let span = (strip_x1 - strip_x0 + 1) as usize;
+    let mut col_fg = vec![false; span];
+    for (ci, has_fg) in col_fg.iter_mut().enumerate() {
+        let x = strip_x0 + ci as i32;
+        for y in y_min..=y_max {
+            if rgb_dist(rgb_at(img, x, y), bg) >= 20 {
+                *has_fg = true;
+                break;
+            }
+        }
+    }
+
+    // Bridge small inter-character / emoji / space gaps (up to 72% of avatar width),
+    // but STOP cleanly at wide empty gaps so far-right timestamps are never swallowed.
+    let max_gap = ((av_w as f32 * 0.72).round() as i32).max(16);
+    let seed_l = (seed.x - strip_x0).clamp(0, span as i32 - 1);
+    let seed_r = (seed.right() - strip_x0).clamp(seed_l, span as i32 - 1);
+
+    let mut exp_l = seed_l;
+    let mut gap = 0i32;
+    let mut i = seed_l - 1;
+    while i >= 0 {
+        if col_fg[i as usize] {
+            exp_l = i;
+            gap = 0;
+        } else {
+            gap += 1;
+            if gap > max_gap {
+                break;
+            }
+        }
+        i -= 1;
+    }
+
+    let mut exp_r = seed_r;
+    gap = 0;
+    let mut j = seed_r + 1;
+    while j < span as i32 {
+        if col_fg[j as usize] {
+            exp_r = j;
+            gap = 0;
+        } else {
+            gap += 1;
+            if gap > max_gap {
+                break;
+            }
+        }
+        j += 1;
+    }
+
+    let abs_x0 = (strip_x0 + exp_l).min(seed.x);
+    let abs_x1 = (strip_x0 + exp_r).max(seed.right());
+
+    // Tighten vertical bounds across the expanded horizontal run so tall emojis (🌸/🍯) never peek out
+    let mut tight_y0 = seed.y;
+    let mut tight_y1 = seed.bottom();
+    for y in y_min..=y_max {
+        let mut hit = false;
+        let mut x = abs_x0;
+        while x <= abs_x1 {
+            if rgb_dist(rgb_at(img, x, y), bg) >= 20 {
+                hit = true;
+                break;
+            }
+            x += 2;
+        }
+        if hit {
+            if y < tight_y0 {
+                tight_y0 = y;
+            }
+            if y + 1 > tight_y1 {
+                tight_y1 = y + 1;
+            }
+        }
+    }
+
+    PhysicalRect::new(
+        abs_x0,
+        tight_y0,
+        (abs_x1 - abs_x0 + 1).max(seed.width as i32) as u32,
+        (tight_y1 - tight_y0).max(seed.height as i32) as u32,
+    )
+    .clamp_to(img.width, img.height)
+}
+
+/// Detects `@Nickname` mentions inside chat message bubbles (e.g. WeCom/WeChat `@AI老炮`, `@张三`)
+/// ONLY after chat avatars have been confirmed, using word-precise OCR spans so the rest of the
+/// message stays completely readable.
+fn detect_in_chat_mentions(
+    img: &RgbaImage,
+    ocr_blocks: &[OcrTextBlock],
+    nick_pad: i32,
+) -> Vec<SensitiveMatch> {
+    let mut out = Vec::new();
+    for block in ocr_blocks {
+        let text = &block.text;
+        let chars: Vec<(usize, char)> = text.char_indices().collect();
+        let mut idx = 0usize;
+        while idx < chars.len() {
+            let (byte_pos, ch) = chars[idx];
+            if ch == '@' || ch == '＠' {
+                // Must be at start of line or preceded by whitespace / CJK punctuation (NOT an email like a@b.com!)
+                let prev_ok = if idx == 0 {
+                    true
+                } else {
+                    let prev = chars[idx - 1].1;
+                    prev.is_whitespace() || matches!(prev, '，' | '。' | '：' | ':' | '、' | '(' | '（' | '[' | '【')
+                };
+                if prev_ok && idx + 1 < chars.len() {
+                    let mut end_idx = idx + 1;
+                    let mut token_chars = 0usize;
+                    while end_idx < chars.len() && token_chars < 18 {
+                        let c = chars[end_idx].1;
+                        if c.is_whitespace()
+                            || matches!(
+                                c,
+                                ',' | '，' | '。' | '!' | '！' | '?' | '？' | ';' | '；' | ':' | '：' | ')' | '）' | ']' | '】'
+                            )
+                        {
+                            break;
+                        }
+                        end_idx += 1;
+                        token_chars += 1;
+                    }
+                    if token_chars >= 1 {
+                        let end_byte = if end_idx < chars.len() {
+                            chars[end_idx].0
+                        } else {
+                            text.len()
+                        };
+                        let mention = &text[byte_pos..end_byte];
+                        // Skip pure domain/platform tags like "@微信" (already handled on nickname row) or emails
+                        let is_email_like = mention.contains('.');
+                        if !is_email_like {
+                            let sub = crate::detector::resolve_sub_rect(block, &(byte_pos..end_byte));
+                            let padded = PhysicalRect::new(
+                                sub.x.saturating_sub(nick_pad + 3),
+                                sub.y.saturating_sub(nick_pad + 2),
+                                sub.width + ((nick_pad + 3) * 2) as u32,
+                                sub.height + ((nick_pad + 2) * 2) as u32,
+                            )
+                            .clamp_to(img.width, img.height);
+                            out.push(SensitiveMatch {
+                                category: SensitiveCategory::ChatNickname,
+                                snippet: mention.to_string(),
+                                rect: padded,
+                            });
+                        }
+                        idx = end_idx;
+                        continue;
+                    }
+                }
+            }
+            idx += 1;
+        }
+    }
+    out
+}
+
 /// Automatically detects chat avatars and their paired nicknames (WeChat, 企业微信, QQ, Feishu,
 /// Slack, Telegram, Discord — light mode, dark mode, standard or long scrolling screenshots).
 pub fn detect_chat_avatars_and_nicknames(
@@ -796,10 +1013,13 @@ pub fn detect_chat_avatars_and_nicknames(
                     combined = combined.union(&extra.rect);
                 }
             }
+            // Expand across ALL foreground pixels on the nickname line (catches leading emojis like 🌸,
+            // middle/trailing emojis like 🍯, and green WeCom tags like @微信 that OCR skipped!)
+            let expanded = expand_nickname_rect_by_pixels(img, av, combined, bg, is_left);
             matches.push(SensitiveMatch {
                 category: SensitiveCategory::ChatNickname,
                 snippet: primary.text.clone(),
-                rect: combined.expanded(nick_pad).clamp_to(img.width, img.height),
+                rect: expanded.expanded(nick_pad).clamp_to(img.width, img.height),
             });
             matched_nick_for_avatar[idx] = true;
             ocr_nick_count += 1;
@@ -813,14 +1033,18 @@ pub fn detect_chat_avatars_and_nicknames(
                 continue;
             }
             if let Some(nick_rect) = find_pixel_nickname_fallback(img, av, bg, is_left) {
+                let expanded = expand_nickname_rect_by_pixels(img, av, nick_rect, bg, is_left);
                 matches.push(SensitiveMatch {
                     category: SensitiveCategory::ChatNickname,
                     snippet: "nickname".into(),
-                    rect: nick_rect.expanded(nick_pad).clamp_to(img.width, img.height),
+                    rect: expanded.expanded(nick_pad).clamp_to(img.width, img.height),
                 });
             }
         }
     }
+
+    // 4) Also mask `@Nickname` mention chips inside chat messages (e.g. `@AI老炮` in WeCom/WeChat)
+    matches.extend(detect_in_chat_mentions(img, ocr_blocks, nick_pad));
 
     matches
 }
@@ -930,6 +1154,56 @@ mod tests {
 
         assert_eq!(avatars, 2, "Should redact both 1-on-1 avatars");
         assert_eq!(nicks, 0, "Must NOT redact 1-on-1 message bubble text as nickname!");
+    }
+
+    #[test]
+    fn expands_nickname_over_leading_emoji_wecom_tag_and_redacts_in_chat_mention() {
+        let mut img = RgbaImage::from_solid(1000, 700, [252, 252, 252, 255]);
+        img.scale_factor = 200;
+
+        // 2 avatars so column consensus activates
+        paint_colorful_avatar(&mut img, 36, 80, 76, 1);
+        paint_colorful_avatar(&mut img, 36, 280, 76, 2);
+
+        // Message 1: nickname + "@AI老炮 可以先帮授信吗" inside bubble
+        fill_rect(&mut img, 140, 84, 240, 108, [120, 120, 120, 255]);
+        fill_rect(&mut img, 140, 126, 620, 196, [238, 238, 238, 255]);
+
+        // Message 2: leading pink emoji 🌸 at x=140..168 (skipped by OCR!), OCR text "LZ" at x=172..220,
+        // trailing green "@微信" at x=228..308 (skipped by OCR!)
+        fill_rect(&mut img, 140, 282, 168, 308, [242, 120, 170, 255]); // 🌸
+        fill_rect(&mut img, 172, 284, 220, 306, [110, 110, 110, 255]); // LZ
+        fill_rect(&mut img, 228, 284, 308, 306, [40, 185, 95, 255]); // @微信
+        fill_rect(&mut img, 140, 326, 460, 396, [238, 238, 238, 255]);
+
+        let ocr = vec![
+            make_ocr("Alice", 140, 84, 100, 24),
+            make_ocr("@AI老炮 可以先帮授信吗", 156, 144, 420, 32),
+            make_ocr("LZ", 172, 284, 48, 22),
+            make_ocr("本月你们不能开票了", 156, 344, 260, 32),
+        ];
+
+        let hits = detect_chat_avatars_and_nicknames(&img, &ocr, 3);
+        // Message 2 nickname MUST expand leftward to cover 🌸 (<= 140) and rightward to cover @微信 (>= 308)!
+        let lz_hit = hits
+            .iter()
+            .find(|h| h.category == SensitiveCategory::ChatNickname && h.snippet == "LZ")
+            .expect("should detect LZ nickname");
+        assert!(
+            lz_hit.rect.x <= 140 && lz_hit.rect.right() >= 308,
+            "Expected LZ nickname to expand over leading 🌸 (140) and trailing @微信 (308), got: {:?}",
+            lz_hit.rect
+        );
+        // In-chat "@AI老炮" mention MUST be detected separately without covering the whole message!
+        let mention_hit = hits
+            .iter()
+            .find(|h| h.category == SensitiveCategory::ChatNickname && h.snippet == "@AI老炮")
+            .expect("should detect @AI老炮 in-chat mention");
+        assert!(
+            mention_hit.rect.width < 260,
+            "Mention redaction should only cover @AI老炮, not the full message: {:?}",
+            mention_hit.rect
+        );
     }
 
     #[test]

@@ -577,6 +577,7 @@ impl TrayAndHotkeys {
                         .and_then(|m| m.get(&ev.id).copied());
                     if let Some(c) = cmd {
                         let _ = tx_hk.send(c);
+                        ctx_hk.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
                         ctx_hk.request_repaint();
                     }
                 }));
@@ -719,6 +720,7 @@ impl TrayAndHotkeys {
             };
             if let Some(c) = cmd {
                 let _ = tx_menu.send(c);
+                ctx_menu.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
                 ctx_menu.request_repaint();
             }
         })));

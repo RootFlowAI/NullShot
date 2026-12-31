@@ -591,7 +591,7 @@ impl NullShotApp {
             scale_factor: 2.0,
             is_primary: true,
         });
-        let disp_id = display.id;
+        let _ = display.id;
         let seq = self.alloc_seq();
         self.overlay = Some(CaptureOverlayState::new_stitched_editor(
             seq,
@@ -608,8 +608,6 @@ impl NullShotApp {
             self.filename_template.clone(),
             self.ocr_copy_action,
         ));
-        self.platform.enhance_overlay_windows_for_display(disp_id);
-        self.platform.activate_app();
         if !self.hub_visible {
             ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
         }
@@ -858,7 +856,10 @@ impl NullShotApp {
 
     fn close_child_viewport(&mut self, ctx: &egui::Context, vp_id: egui::ViewportId) {
         ctx.send_viewport_cmd_to(vp_id, ViewportCommand::Visible(false));
-        self.cleanup_frames = 3;
+        self.cleanup_frames = 4;
+        if !self.hub_visible {
+            ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
+        }
         ctx.request_repaint();
     }
 
@@ -942,7 +943,9 @@ impl NullShotApp {
             self.filename_template.clone(),
             self.ocr_copy_action,
         ));
-        self.platform.enhance_overlay_windows_for_display(target_disp_id);
+        // Note: Do NOT call enhance_overlay_windows_for_display here before show_viewport_immediate
+        // creates the new NSWindow (doing so could match a stale closing NSWindow). Frame 1 of
+        // show_capture_overlay enhances and activates the newly created visible capture window!
         if !self.hub_visible {
             ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
         }

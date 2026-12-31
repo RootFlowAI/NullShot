@@ -1,8 +1,21 @@
 #import "bridge_internal.h"
 
 static NSRunningApplication *gPreviousFrontApp = nil;
+static uint64_t gFocusSessionGen = 0;
 
 void ns_save_previous_front_app(void) {
+    gFocusSessionGen++;
+    // Hide any lingering stale capture overlay windows synchronously so rapid re-triggers
+    // can never collide with or resurrect a previous capture NSWindow!
+    if ([NSThread isMainThread]) {
+        for (NSWindow *win in [NSApp windows]) {
+            if ((win.styleMask & NSWindowStyleMaskTitled) == 0 &&
+                [win.title isEqualToString:@"NullShot Capture"] &&
+                win.isVisible) {
+                [win orderOut:nil];
+            }
+        }
+    }
     NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
     if (front && front.processIdentifier != getpid()) {
         gPreviousFrontApp = front;
@@ -14,11 +27,13 @@ void ns_save_previous_front_app(void) {
 void ns_restore_previous_front_app(void) {
     NSRunningApplication *prev = gPreviousFrontApp;
     gPreviousFrontApp = nil;
+    uint64_t myGen = gFocusSessionGen;
     if (!prev || prev.isTerminated) {
         return;
     }
     void (^doRestore)(void) = ^{
-        if (prev.isTerminated) return;
+        // Abort if a newer capture session started before this delayed restore fired!
+        if (gFocusSessionGen != myGen || prev.isTerminated) return;
         for (NSWindow *win in [NSApp windows]) {
             if ((win.styleMask & NSWindowStyleMaskTitled) != 0 && win.isVisible) {
                 [win orderBack:nil];
@@ -31,8 +46,11 @@ void ns_restore_previous_front_app(void) {
                    dispatch_get_main_queue(), doRestore);
 }
 
-void ns_enhance_overlay_windows_for_display(uint32_t display_id) {
+static void ns_enhance_overlay_windows_impl(uint32_t display_id, uint64_t expected_gen, int retries_left) {
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (expected_gen != 0 && expected_gen != gFocusSessionGen) {
+            return;
+        }
         NSWindow *captureWin = nil;
         NSWindow *hudWin = nil;
         NSWindow *frameWin = nil;
@@ -49,6 +67,10 @@ void ns_enhance_overlay_windows_for_display(uint32_t display_id) {
         }
         for (NSWindow *win in [NSApp windows]) {
             if ((win.styleMask & NSWindowStyleMaskTitled) == 0) {
+                if (!win.isVisible) {
+                    // NEVER touch or resurrect hidden/closing stale overlay windows!
+                    continue;
+                }
                 win.opaque = NO;
                 win.backgroundColor = [NSColor clearColor];
                 win.hasShadow = NO;
@@ -98,7 +120,7 @@ void ns_enhance_overlay_windows_for_display(uint32_t display_id) {
         if (hudWin && hudWin.isVisible) {
             [hudWin orderFrontRegardless];
         }
-        if (captureWin) {
+        if (captureWin && captureWin.isVisible) {
             [NSApp activateIgnoringOtherApps:YES];
             // Never yank a background Hub/Settings window in front of the user's active app!
             if (gPreviousFrontApp != nil) {
@@ -107,12 +129,23 @@ void ns_enhance_overlay_windows_for_display(uint32_t display_id) {
                 }
             }
             [captureWin makeKeyAndOrderFront:nil];
+        } else if (display_id != 0 && retries_left > 0) {
+            // winit creates the new NSWindow asynchronously on the first viewport paint; retry once on next frame.
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_MSEC)),
+                           dispatch_get_main_queue(), ^{
+                ns_enhance_overlay_windows_impl(display_id, expected_gen, retries_left - 1);
+            });
         }
     });
 }
 
+void ns_enhance_overlay_windows_for_display(uint32_t display_id) {
+    uint64_t gen = gFocusSessionGen;
+    ns_enhance_overlay_windows_impl(display_id, gen, 2);
+}
+
 void ns_enhance_overlay_windows(void) {
-    ns_enhance_overlay_windows_for_display(0);
+    ns_enhance_overlay_windows_impl(0, 0, 0);
 }
 
 void ns_activate_app(void) {

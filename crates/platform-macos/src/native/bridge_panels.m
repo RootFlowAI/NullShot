@@ -1450,7 +1450,7 @@ void ns_show_scroll_panels(
         framePanel.contentView = fv;
         [framePanel orderFrontRegardless];
 
-        // Interactive non-activating control bar (496x48) anchored cleanly at the bottom-right corner of the active screen!
+        // Interactive non-activating control bar (496x48) anchored cleanly at the bottom-left of the capture region!
         CGFloat hudW = 496.0, hudH = 48.0;
         NSScreen *targetScr = [NSScreen mainScreen] ?: [NSScreen screens].firstObject;
         NSPoint regionCenterAppKit = NSMakePoint(
@@ -1464,8 +1464,21 @@ void ns_show_scroll_panels(
             }
         }
         NSRect vf = targetScr ? targetScr.visibleFrame : NSMakeRect(0, 0, 1440, 900);
-        CGFloat hudCgX = NSMaxX(vf) - hudW - 22.0;
-        CGFloat hudAppKitY = NSMinY(vf) + 22.0;
+        CGFloat regionBottomAppKit = primaryH - ((CGFloat)global_y + (CGFloat)logical_h);
+        CGFloat hudCgX = (CGFloat)global_x;
+        CGFloat hudAppKitY = regionBottomAppKit - hudH - 10.0;
+        // If not enough room below the capture region (e.g. touches Dock), tuck neatly inside its bottom-left corner
+        // (ScreenCaptureKit excludes NullShot's PID so the HUD never appears in the stitched image!)
+        if (hudAppKitY < NSMinY(vf) + 8.0) {
+            hudAppKitY = MAX(regionBottomAppKit + 10.0, NSMinY(vf) + 8.0);
+            hudCgX = (CGFloat)global_x + 10.0;
+        }
+        CGFloat minX = NSMinX(vf) + 8.0;
+        CGFloat maxX = MAX(minX, NSMaxX(vf) - hudW - 8.0);
+        hudCgX = MIN(MAX(hudCgX, minX), maxX);
+        CGFloat minY = NSMinY(vf) + 8.0;
+        CGFloat maxY = MAX(minY, NSMaxY(vf) - hudH - 8.0);
+        hudAppKitY = MIN(MAX(hudAppKitY, minY), maxY);
         CGFloat hudCgY = primaryH - (hudAppKitY + hudH);
 
         NullShotNonActivatingPanel *hudPanel = [[NullShotNonActivatingPanel alloc]

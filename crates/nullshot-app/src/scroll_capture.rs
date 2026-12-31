@@ -202,7 +202,7 @@ impl ActiveScrollSession {
 
         Ok(Self {
             viewport_id: ViewportId::from_hash_of(format!("nullshot_scroll_hud_{session_seq}")),
-            hud_pos: egui::pos2((global_x + 12.0).max(20.0), (global_y - 68.0).max(36.0)),
+            hud_pos: egui::pos2(global_x.max(12.0), global_y + logical_h + 10.0),
             native_mode,
             stop_flag,
             auto_scroll_flag,

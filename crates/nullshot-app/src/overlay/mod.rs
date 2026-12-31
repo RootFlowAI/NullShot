@@ -216,9 +216,6 @@ pub struct CaptureOverlayState {
     /// stretching or re-capturing live desktop pixels).
     capture_origin_rect: Option<Rect>,
     hovered_target: Option<SnapTarget>,
-    snap_candidates: Vec<SnapTarget>,
-    snap_level: usize,
-    snap_scroll_accum: f32,
     last_snap_win_id: Option<u32>,
     animated_snap_rect: Option<Rect>,
     last_ax_probe: Instant,
@@ -355,8 +352,7 @@ pub fn show_capture_overlay(
                         state.loupe_snapshot = None;
                         state.loupe_rx = None;
                         state.hovered_target = None;
-                        state.snap_candidates.clear();
-                        state.snap_level = 0;
+                        state.last_snap_win_id = None;
                         state.animated_snap_rect = None;
                         state.cached_ax_rects.clear();
                         state.last_ax_pos = None;
@@ -618,37 +614,6 @@ pub fn show_capture_overlay(
         {
             if let Some(pos) = pointer_pos {
                 state.update_hover_snap(platform, &vp_ctx, pos, win_origin, viewport_rect);
-            }
-            // Tab / Shift+Tab or Mouse Wheel cycles through smart snap hierarchy (element -> panel -> window -> full screen)!
-            let (tab_next, tab_prev, scroll_y) = vp_ctx.input(|i| {
-                let tab = i.key_pressed(egui::Key::Tab);
-                (
-                    tab && !i.modifiers.shift,
-                    tab && i.modifiers.shift,
-                    i.smooth_scroll_delta.y,
-                )
-            });
-            let mut step: i32 = 0;
-            if tab_next {
-                step += 1;
-            } else if tab_prev {
-                step -= 1;
-            } else if scroll_y.abs() > 0.1 {
-                state.snap_scroll_accum += scroll_y;
-                if state.snap_scroll_accum >= 22.0 {
-                    step += 1;
-                    state.snap_scroll_accum = 0.0;
-                } else if state.snap_scroll_accum <= -22.0 {
-                    step -= 1;
-                    state.snap_scroll_accum = 0.0;
-                }
-            }
-            if step != 0 && state.snap_candidates.len() > 1 {
-                let n = state.snap_candidates.len() as i32;
-                let cur = state.snap_level as i32;
-                state.snap_level = ((cur + step).rem_euclid(n)) as usize;
-                state.hovered_target = state.snap_candidates.get(state.snap_level).cloned();
-                vp_ctx.request_repaint();
             }
         }
 

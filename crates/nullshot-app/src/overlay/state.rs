@@ -46,9 +46,6 @@ impl CaptureOverlayState {
             selection: None,
             capture_origin_rect: None,
             hovered_target: None,
-            snap_candidates: Vec::new(),
-            snap_level: 0,
-            snap_scroll_accum: 0.0,
             last_snap_win_id: None,
             animated_snap_rect: None,
             last_ax_probe: Instant::now() - Duration::from_secs(1),
@@ -487,13 +484,8 @@ impl CaptureOverlayState {
         //    are returned by native AX — zero noisy icons/text/buttons, ZERO extra keys required!
         if top_win_id != self.last_snap_win_id {
             self.last_snap_win_id = top_win_id;
-            self.snap_level = 0;
-            self.snap_scroll_accum = 0.0;
             self.cached_ax_rects.clear();
             self.last_ax_pos = None;
-        } else if self.snap_level > 0 && self.last_ax_pos.is_some_and(|p| p.distance(pos) > 42.0) {
-            self.snap_level = 0;
-            self.snap_scroll_accum = 0.0;
         }
 
         if let Some(rx) = &self.ax_rx {
@@ -686,14 +678,7 @@ impl CaptureOverlayState {
         // Outermost fallback: full active screen (works seamlessly on empty desktop too!)
         push_unique(viewport_rect, t("全屏", "Full Screen").to_string(), 16.0);
 
-        self.snap_candidates = candidates;
-        if self.snap_candidates.is_empty() {
-            self.snap_level = 0;
-            self.hovered_target = None;
-        } else {
-            self.snap_level = self.snap_level.min(self.snap_candidates.len() - 1);
-            self.hovered_target = Some(self.snap_candidates[self.snap_level].clone());
-        }
+        self.hovered_target = candidates.into_iter().next();
     }
 
     /// Formats OCR blocks (filtered to active crop if resized) into clean top-to-bottom text.

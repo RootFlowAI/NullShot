@@ -220,8 +220,15 @@ impl NullShotApp {
                             .fill(if active { p.accent } else { p.track_bg })
                             .corner_radius(CornerRadius::same(6));
                             if ui.add(btn).on_hover_text(desc).clicked() {
+                                let keep_auto = self.watermark.auto_visible_on_capture;
                                 self.watermark.apply_preset(&preset);
-                                self.watermark.auto_visible_on_capture = preset.visible_enabled;
+                                // Keep auto-apply strictly under the user's explicit toggle (clicking a preset
+                                // should configure the style without forcing every future screenshot to auto-stamp).
+                                self.watermark.auto_visible_on_capture = if preset.visible_enabled {
+                                    keep_auto
+                                } else {
+                                    false
+                                };
                                 changed = true;
                             }
                         }
@@ -249,8 +256,10 @@ impl NullShotApp {
                                 .fill(if active { p.green } else { p.track_bg })
                                 .corner_radius(CornerRadius::same(6));
                                 if ui.add(btn).clicked() {
+                                    let keep_auto = self.watermark.auto_visible_on_capture;
                                     self.watermark = cp.settings.clone();
                                     self.watermark.active_preset_id = cp.id.clone();
+                                    self.watermark.auto_visible_on_capture = keep_auto;
                                     changed = true;
                                 }
                                 let del_btn = egui::Button::new(

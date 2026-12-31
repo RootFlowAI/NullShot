@@ -1142,16 +1142,33 @@ impl NullShotApp {
         if let Some(mut overlay) = self.overlay.take() {
             let vp_id = overlay.viewport_id;
             let outcome = show_capture_overlay(ctx, &mut overlay, &self.platform, self.appearance);
-            // Always persist user's Beautifier & Redaction settings (including `snap_to_ocr` toggle!)
-            // back into app state & config.json so the next screenshot remembers every adjustment!
+            // Always persist user's Beautifier, Redaction, & Watermark adjustments (logo, scale, style,
+            // opacity, footer theme, blind toggle, and disabling auto-visible) back into app state & config.json!
             let beautify_changed = overlay.beautify != self.beautify;
             let redact_changed = overlay.redact_settings.mode != self.default_redact.mode
                 || overlay.redact_settings.snap_to_ocr != self.default_redact.snap_to_ocr
                 || overlay.redact_settings.length_jitter_px != self.default_redact.length_jitter_px;
-            if beautify_changed || redact_changed || !matches!(outcome, OverlayOutcome::Active) {
+            let wm_changed = overlay.watermark.active_preset_id != self.watermark.active_preset_id
+                || overlay.watermark.style != self.watermark.style
+                || overlay.watermark.text_template != self.watermark.text_template
+                || (overlay.watermark.font_size - self.watermark.font_size).abs() > 0.01
+                || (overlay.watermark.opacity - self.watermark.opacity).abs() > 0.005
+                || overlay.watermark.footer_theme != self.watermark.footer_theme
+                || overlay.watermark.logo_path != self.watermark.logo_path
+                || (overlay.watermark.logo_scale - self.watermark.logo_scale).abs() > 0.005
+                || overlay.watermark.image_layout != self.watermark.image_layout
+                || overlay.watermark.blind_enabled != self.watermark.blind_enabled
+                || overlay.watermark.auto_visible_on_capture != self.watermark.auto_visible_on_capture;
+            if beautify_changed || redact_changed || wm_changed || !matches!(outcome, OverlayOutcome::Active) {
                 self.beautify = overlay.beautify.clone();
                 self.default_redact = overlay.redact_settings.clone();
-                if beautify_changed || redact_changed {
+                if wm_changed {
+                    let keep_visible_flag = overlay.watermark.auto_visible_on_capture;
+                    self.watermark = overlay.watermark.clone();
+                    // Never leak one-off overlay visible toggle into next capture unless auto_visible_on_capture is ON.
+                    self.watermark.visible_enabled = keep_visible_flag;
+                }
+                if beautify_changed || redact_changed || wm_changed {
                     self.persist_config();
                 }
             }

@@ -1,18 +1,19 @@
 use platform_api::{OcrTextBlock, PhysicalRect, RgbaImage};
 use std::collections::HashMap;
 
-/// Surgically guards a user-drawn redaction box against ascender/descender edge leaks
+/// Surgically guards a user-drawn redaction box against ascender/descender & half-clipped-line leaks
 /// WITHOUT cascading into neighboring lines above/below or blowing up a partial selection
 /// horizontally across an entire text line.
 ///
 /// Rules:
 /// 1. Never cascades (always tests overlap against the original `user_rect`, never the mutated box).
-/// 2. Only considers OCR blocks with substantial vertical overlap (>= 35% of the block height
-///    OR >= 35% of `user_rect` height) AND real horizontal overlap.
-/// 3. Vertically snaps top/bottom to cover clipped ascenders/descenders (`g/y/p/t/l`) plus a
-///    small descender safety margin (`2px` per side), bounded to `max_vertical_snap` px.
-/// 4. Horizontally preserves the user's exact `[x, right]` range unless the user already covered
-///    >= 75% of that OCR block's width (in which case it cleanly snaps the remaining clipped edge).
+/// 2. Accepts any OCR line with meaningful vertical overlap (>= 16% of the block height AND >= 4px,
+///    OR >= 30% of `user_rect` height) AND real horizontal overlap (>= 4px), so even boxing only the
+///    top 20% of a character cleanly snaps to cover the full character height!
+/// 3. Vertically snaps top/bottom to cover the full text line (+2px baseline cushion), bounded to
+///    `block.rect.height` (at most 68px) so giant multi-line blocks cannot hijack the box.
+/// 4. Horizontally preserves the user's exact `[x, right]` range unless the user covered >= 75% of
+///    the block or sliced into a single-word/single-char span.
 pub fn expand_with_ocr_guard(
     user_rect: PhysicalRect,
     ocr_blocks: &[OcrTextBlock],
@@ -27,9 +28,6 @@ pub fn expand_with_ocr_guard(
     let mut x2 = user_rect.right();
     let mut y2 = user_rect.bottom();
 
-    // Limit vertical snap per side so a mis-grouped tall OCR block can never swallow above/below lines.
-    let max_v_expand = (user_rect.height as i32).clamp(10, 28);
-
     for block in ocr_blocks {
         if !user_rect.intersects(&block.rect) {
             continue;
@@ -40,19 +38,20 @@ pub fn expand_with_ocr_guard(
         let iy2 = user_rect.bottom().min(block.rect.bottom());
         let iw = (ix2 - ix1).max(0) as u32;
         let ih = (iy2 - iy1).max(0) as u32;
-        if iw == 0 || ih == 0 {
+        if iw < 4 || ih < 4 {
             continue;
         }
 
         let v_cov_block = ih as f32 / block.rect.height.max(1) as f32;
         let v_cov_user = ih as f32 / user_rect.height.max(1) as f32;
-        // Reject adjacent lines above/below that merely grazed the edge of user_rect
-        if v_cov_block < 0.35 && v_cov_user < 0.35 {
+        // Reject adjacent lines above/below that merely grazed the edge of user_rect by 1-3px,
+        // while reliably catching boxes that clipped only the top/bottom ~20% of a text line!
+        if v_cov_block < 0.16 && v_cov_user < 0.30 {
             continue;
         }
 
-        // Safely snap top/bottom to cover ascenders/descenders (+2px Vision baseline cushion),
-        // clamped to max_v_expand
+        // Allow snapping across the full single-line height (even on 2x Retina 40px CJK lines!)
+        let max_v_expand = (block.rect.height as i32 + 6).clamp(16, 68);
         let snapped_top = (block.rect.y - 2).max(user_rect.y - max_v_expand);
         let snapped_bot = (block.rect.bottom() + 2).min(user_rect.bottom() + max_v_expand);
         y1 = y1.min(snapped_top);
@@ -73,7 +72,7 @@ pub fn expand_with_ocr_guard(
                 let sx1 = user_rect.x.max(sp.rect.x);
                 let sx2 = user_rect.right().min(sp.rect.right());
                 let sw = (sx2 - sx1).max(0) as u32;
-                if sw >= 3 && sw * 100 >= sp.rect.width * 25 {
+                if sw >= 3 && sw * 100 >= sp.rect.width * 20 {
                     x1 = x1.min(sp.rect.x);
                     x2 = x2.max(sp.rect.right());
                 }
@@ -102,15 +101,20 @@ fn px_rgb(img: &RgbaImage, x: i32, y: i32) -> [i32; 3] {
 }
 
 #[inline]
+fn px_luma(c: [i32; 3]) -> i32 {
+    (c[0] * 299 + c[1] * 587 + c[2] * 114) / 1000
+}
+
+#[inline]
 fn px_dist(a: [i32; 3], b: [i32; 3]) -> i32 {
     (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()
 }
 
-/// Pixel-level ink edge guard: inspects the actual pixels just outside the top, bottom, left,
-/// and right edges of `rect` on uniform text surfaces (chat bubbles, docs, code, terminals).
-/// Whenever clipped letter descenders/ascenders/strokes peek out past the edge (even by 2-4px
-/// that OCR bounding boxes miss!), walks outward until hitting clean background rows/columns
-/// and adds a 2px safety cushion — while immediately stopping at solid bubble borders or noisy photos.
+/// Pixel-level ink edge guard: inspects the dominant surface background color INSIDE `rect`
+/// (so touching the top/bottom edge of a chat bubble NEVER confuses the outer white canvas with
+/// the bubble's gray interior!), determines the text ink polarity (dark ink on light surface vs
+/// light ink on dark surface), and walks top/bottom/left/right outward over any clipped strokes,
+/// descenders, or CJK radicals until clean background is reached.
 pub fn expand_over_clipped_ink_pixels(img: &RgbaImage, rect: PhysicalRect) -> PhysicalRect {
     if rect.is_empty() || img.width < 16 || img.height < 16 {
         return rect;
@@ -123,10 +127,12 @@ pub fn expand_over_clipped_ink_pixels(img: &RgbaImage, rect: PhysicalRect) -> Ph
     let w = img.width as i32;
     let h = img.height as i32;
 
-    // 1. Estimate local background surface color from a tight ring 3..7px outside `rect`
+    // 1. Estimate local background surface color from INSIDE `rect` plus tight left/right flanks
+    //    at the same vertical band (stays strictly inside chat bubbles even when top/bottom touch
+    //    the outer white canvas, AND still finds the true bg if the user boxed a dense bold glyph!).
     let mut buckets: HashMap<(u8, u8, u8), (usize, i64, i64, i64)> = HashMap::new();
-    let mut ring_total = 0usize;
-    let mut sample = |x: i32, y: i32| {
+    let mut inner_total = 0usize;
+    let mut add_bg_sample = |x: i32, y: i32| {
         if x >= 0 && x < w && y >= 0 && y < h {
             let c = px_rgb(img, x, y);
             let key = ((c[0] >> 3) as u8, (c[1] >> 3) as u8, (c[2] >> 3) as u8);
@@ -135,35 +141,32 @@ pub fn expand_over_clipped_ink_pixels(img: &RgbaImage, rect: PhysicalRect) -> Ph
             e.1 += c[0] as i64;
             e.2 += c[1] as i64;
             e.3 += c[2] as i64;
-            ring_total += 1;
+            inner_total += 1;
         }
     };
-
-    let sx = (rect.width / 24).max(1) as i32;
-    for d in [3, 6] {
+    let sx = (rect.width / 14).max(1) as i32;
+    let sy = (rect.height / 14).max(1) as i32;
+    let mut y = rect.y;
+    while y < rect.bottom() {
         let mut x = rect.x;
-        while x <= rect.right() {
-            sample(x, rect.y - d);
-            sample(x, rect.bottom() + d - 1);
+        while x < rect.right() {
+            add_bg_sample(x, y);
             x += sx;
         }
-    }
-    let sy = (rect.height / 12).max(1) as i32;
-    for d in [3, 6] {
-        let mut y = rect.y;
-        while y <= rect.bottom() {
-            sample(rect.x - d, y);
-            sample(rect.right() + d - 1, y);
-            y += sy;
+        // Horizontal flanks inside the same text line (never crosses top/bottom bubble edges!)
+        for d in [3, 8, 16, 24] {
+            add_bg_sample(rect.x - d, y);
+            add_bg_sample(rect.right() + d - 1, y);
         }
+        y += sy;
     }
 
     let Some((_, best)) = buckets.into_iter().max_by_key(|(_, v)| v.0) else {
         return rect;
     };
-    // Only run ink-edge expansion on uniform text/UI surfaces (>= 52% ring matches mode color),
-    // never on noisy photographs or rich gradients!
-    if ring_total == 0 || best.0 * 100 < ring_total * 52 {
+    // Only run ink-edge expansion on uniform text/UI surfaces (>= 40% of interior matches dominant bg),
+    // never on busy photographs or continuous gradients!
+    if inner_total == 0 || best.0 * 100 < inner_total * 40 {
         return rect;
     }
     let bg = [
@@ -171,21 +174,55 @@ pub fn expand_over_clipped_ink_pixels(img: &RgbaImage, rect: PhysicalRect) -> Ph
         (best.2 / best.0 as i64) as i32,
         (best.3 / best.0 as i64) as i32,
     ];
+    let bg_luma = px_luma(bg);
 
-    let ink_thresh = 26;
-    let max_v_walk = ((rect.height as i32) / 2).clamp(10, 22);
-    let max_h_walk = (rect.height as i32).clamp(18, 42);
-    let max_radical_gap = ((rect.height as f32 * 0.16).round() as i32).clamp(3, 6);
-    let max_radical_w = ((rect.height as f32 * 0.56).round() as i32).clamp(10, 24);
+    // 2. Determine text ink polarity inside `rect` (dark text on light bubble vs light text on dark UI).
+    //    Checking ink polarity guarantees a white outer canvas (#FFFFFF) next to a light-gray bubble
+    //    (#EFEFEF) is NEVER mistaken for dark text ink (#181818)!
+    let mut darker_cnt = 0usize;
+    let mut lighter_cnt = 0usize;
+    let mut y_p = rect.y;
+    while y_p < rect.bottom() {
+        let mut x_p = rect.x;
+        while x_p < rect.right() {
+            let c = px_rgb(img, x_p, y_p);
+            let dl = px_luma(c) - bg_luma;
+            if dl <= -28 {
+                darker_cnt += 1;
+            } else if dl >= 28 {
+                lighter_cnt += 1;
+            }
+            x_p += sx;
+        }
+        y_p += sy;
+    }
+    // If there are almost no contrasting ink pixels inside `rect`, nothing to snap
+    if darker_cnt == 0 && lighter_cnt == 0 {
+        return rect;
+    }
+    let ink_is_darker = darker_cnt >= lighter_cnt;
+
+    let is_ink = |c: [i32; 3]| -> bool {
+        let dl = px_luma(c) - bg_luma;
+        if ink_is_darker {
+            dl <= -24 || (dl <= -12 && px_dist(c, bg) >= 42)
+        } else {
+            dl >= 24 || (dl >= 12 && px_dist(c, bg) >= 42)
+        }
+    };
+
+    let max_v_walk = (rect.height as i32 * 2).clamp(36, 64);
+    let max_h_walk = (rect.height as i32).clamp(24, 48);
+    let max_v_gap = 4i32; // bridges top-bottom CJK gaps like `夂` + `口` inside `各`
+    let max_radical_gap = ((rect.height as f32 * 0.18).round() as i32).clamp(3, 7);
+    let max_radical_w = ((rect.height as f32 * 0.60).round() as i32).clamp(12, 28);
 
     let mut x1 = rect.x;
     let mut y1 = rect.y;
     let mut x2 = rect.right();
     let mut y2 = rect.bottom();
 
-    // Helper: returns fraction (0..=100) of pixels in horizontal row `y` (within [x1, x2)) that look like ink.
-    // Returns None if row is out of bounds.
-    let row_ink_pct = |y: i32, lx0: i32, lx1: i32| -> Option<(usize, usize)> {
+    let row_ink_count = |y: i32, lx0: i32, lx1: i32| -> Option<(usize, usize)> {
         if y < 0 || y >= h || lx1 <= lx0 {
             return None;
         }
@@ -194,7 +231,7 @@ pub fn expand_over_clipped_ink_pixels(img: &RgbaImage, rect: PhysicalRect) -> Ph
         let mut x = lx0;
         while x < lx1 {
             tot += 1;
-            if px_dist(px_rgb(img, x, y), bg) >= ink_thresh {
+            if is_ink(px_rgb(img, x, y)) {
                 ink += 1;
             }
             x += 1;
@@ -202,65 +239,83 @@ pub fn expand_over_clipped_ink_pixels(img: &RgbaImage, rect: PhysicalRect) -> Ph
         Some((ink, tot.max(1)))
     };
 
-    // 2. Walk BOTTOM edge downward if clipped letter bottoms/descenders peek out!
-    //    Stop immediately if row is clean (0 ink) OR >= 78% non-bg (hit solid bubble border/edge).
+    // 3. Walk BOTTOM edge downward if clipped strokes/descenders peek out (with small intra-glyph
+    //    vertical gap bridge for top-bottom CJK chars like `各` / `字` / `思`, stopping before next line!)
     let mut bot_expanded = false;
-    let mut clean_streak = 0usize;
     let mut walked = 0i32;
-    while walked < max_v_walk && y2 < h {
-        let Some((ink, tot)) = row_ink_pct(y2, x1, x2) else {
-            break;
-        };
-        if ink * 100 >= tot * 78 {
-            // Solid background/border transition — stop BEFORE crossing out of bubble!
-            break;
-        }
-        if ink > 0 {
-            y2 += 1;
-            walked += 1;
-            clean_streak = 0;
-            bot_expanded = true;
-        } else {
-            clean_streak += 1;
-            if clean_streak >= 1 {
+    let mut gap_v = 0i32;
+    let mut pending_y2 = y2;
+    // Only bridge a vertical gap if we ALREADY saw ink right at the cut edge (`y2` or `y2 - 1`)
+    let cut_has_bot_ink = row_ink_count(y2, x1, x2).is_some_and(|(i, t)| i > 0 && i * 100 < t * 80)
+        || row_ink_count(y2 - 1, x1, x2).is_some_and(|(i, t)| i > 0 && i * 100 < t * 80);
+    if cut_has_bot_ink {
+        while walked < max_v_walk && pending_y2 < h {
+            let Some((ink, tot)) = row_ink_count(pending_y2, x1, x2) else {
+                break;
+            };
+            if ink * 100 >= tot * 80 {
                 break;
             }
+            if ink > 0 {
+                pending_y2 += 1;
+                y2 = pending_y2;
+                gap_v = 0;
+                bot_expanded = true;
+            } else {
+                gap_v += 1;
+                if gap_v > max_v_gap {
+                    break;
+                }
+                pending_y2 += 1;
+            }
+            walked += 1;
         }
     }
     if bot_expanded {
-        // Add up to +2px safety cushion only if those rows stay inside the same surface (not bubble border)
         for _ in 0..2 {
-            if let Some((ink, tot)) = row_ink_pct(y2, x1, x2) {
-                if ink * 100 < tot * 78 {
+            if let Some((ink, tot)) = row_ink_count(y2, x1, x2) {
+                if ink * 100 < tot * 80 {
                     y2 = (y2 + 1).min(h);
                 }
             }
         }
     }
 
-    // 3. Walk TOP edge upward if clipped ascenders/stroke tops peek out!
+    // 4. Walk TOP edge upward if clipped ascenders/stroke tops peek out!
     let mut top_expanded = false;
     walked = 0;
-    while walked < max_v_walk && y1 > 0 {
-        let Some((ink, tot)) = row_ink_pct(y1 - 1, x1, x2) else {
-            break;
-        };
-        if ink * 100 >= tot * 78 {
-            break;
-        }
-        if ink > 0 {
-            y1 -= 1;
+    gap_v = 0;
+    let mut pending_y1 = y1;
+    let cut_has_top_ink = row_ink_count(y1 - 1, x1, x2).is_some_and(|(i, t)| i > 0 && i * 100 < t * 80)
+        || row_ink_count(y1, x1, x2).is_some_and(|(i, t)| i > 0 && i * 100 < t * 80);
+    if cut_has_top_ink {
+        while walked < max_v_walk && pending_y1 > 0 {
+            let Some((ink, tot)) = row_ink_count(pending_y1 - 1, x1, x2) else {
+                break;
+            };
+            if ink * 100 >= tot * 80 {
+                break;
+            }
+            if ink > 0 {
+                pending_y1 -= 1;
+                y1 = pending_y1;
+                gap_v = 0;
+                top_expanded = true;
+            } else {
+                gap_v += 1;
+                if gap_v > max_v_gap {
+                    break;
+                }
+                pending_y1 -= 1;
+            }
             walked += 1;
-            top_expanded = true;
-        } else {
-            break;
         }
     }
     if top_expanded {
         for _ in 0..2 {
             if y1 > 0 {
-                if let Some((ink, tot)) = row_ink_pct(y1 - 1, x1, x2) {
-                    if ink * 100 < tot * 78 {
+                if let Some((ink, tot)) = row_ink_count(y1 - 1, x1, x2) {
+                    if ink * 100 < tot * 80 {
                         y1 -= 1;
                     }
                 }
@@ -268,10 +323,9 @@ pub fn expand_over_clipped_ink_pixels(img: &RgbaImage, rect: PhysicalRect) -> Ph
         }
     }
 
-    // 4. Walk LEFT and RIGHT edges across clipped strokes AND single CJK left/right radicals
-    //    (e.g., `口` separated by 2-3px from `阝可` inside `啊`, without swallowing the next full character!).
-    //    Note: a glyph's vertical stem (`口`, `I`, `H`, `丨`) legitimately fills 80-100% of `y1..y2`,
-    //    so a column is only treated as a bubble/panel border if it ALSO extends vertically outside the text line!
+    // 5. Walk LEFT and RIGHT edges across clipped strokes AND single CJK left/right radicals
+    //    (e.g. `口` in `啊`, right half of `乐`, `刂` in `别` — polarity check ensures white canvas
+    //    outside a light-gray chat bubble is NEVER misread as ink or border!)
     let col_ink_and_border = |x: i32, ly0: i32, ly1: i32| -> Option<(usize, bool)> {
         if x < 0 || x >= w || ly1 <= ly0 {
             return None;
@@ -281,14 +335,14 @@ pub fn expand_over_clipped_ink_pixels(img: &RgbaImage, rect: PhysicalRect) -> Ph
         let mut y = ly0;
         while y < ly1 {
             tot += 1;
-            if px_dist(px_rgb(img, x, y), bg) >= ink_thresh {
+            if is_ink(px_rgb(img, x, y)) {
                 ink += 1;
             }
             y += 1;
         }
-        let above_non_bg = ly0 >= 4 && px_dist(px_rgb(img, x, ly0 - 4), bg) >= ink_thresh;
-        let below_non_bg = ly1 + 3 < h && px_dist(px_rgb(img, x, ly1 + 3), bg) >= ink_thresh;
-        let is_border = tot > 0 && ink * 100 >= tot * 85 && above_non_bg && below_non_bg;
+        let above_ink = ly0 >= 4 && is_ink(px_rgb(img, x, ly0 - 4));
+        let below_ink = ly1 + 3 < h && is_ink(px_rgb(img, x, ly1 + 3));
+        let is_border = tot > 0 && ink * 100 >= tot * 85 && above_ink && below_ink;
         Some((ink, is_border))
     };
 
@@ -310,7 +364,7 @@ pub fn expand_over_clipped_ink_pixels(img: &RgbaImage, rect: PhysicalRect) -> Ph
         }
     }
     // Single-hop CJK radical rescue on LEFT edge (absorbs a narrow clipped radical like `口`/`亻`/`氵`/`讠`
-    // across a tiny 1..=max_radical_gap intra-character gap, but stops before full-width neighbor chars!)
+    // across a tiny 1..=max_radical_gap intra-character gap, stopping before full-width neighbor chars!)
     if x1 > 1 {
         let mut gap_end = x1 - 1;
         let mut gap_len = 0i32;
@@ -382,7 +436,7 @@ pub fn expand_over_clipped_ink_pixels(img: &RgbaImage, rect: PhysicalRect) -> Ph
             break;
         }
     }
-    // Single-hop CJK radical rescue on RIGHT edge (absorbs a narrow clipped right radical like `刂`/`阝`!)
+    // Single-hop CJK radical rescue on RIGHT edge (absorbs clipped right strokes/radicals like right side of `乐` or `刂`!)
     if x2 + 1 < w {
         let mut gap_end = x2;
         let mut gap_len = 0i32;
@@ -502,19 +556,23 @@ mod tests {
 
     #[test]
     fn pixel_ink_guard_absorbs_clipped_cjk_left_radical_without_swallowing_neighbor() {
-        // Light-gray bubble with neighbor full-width char `样` (x=60..92) + 5px gap + `啊` (`口` x=97..109 + 2px gap + `阝可` x=111..132)
+        // Light-gray bubble with neighbor full-width stroked char `样` (x=60..92) + 5px gap
+        // + `啊` (`口` hollow box x=97..109 + 2px gap + `阝可` strokes x=111..132)
         let mut img = RgbaImage::from_solid(240, 100, [238, 238, 238, 255]);
-        let paint = |img: &mut RgbaImage, x0: usize, x1: usize| {
+        let paint_glyph = |img: &mut RgbaImage, x0: usize, x1: usize| {
             for y in 30..64 {
                 for x in x0..x1 {
-                    let i = (y * 240 + x) * 4;
-                    img.pixels[i..i + 4].copy_from_slice(&[25, 25, 25, 255]);
+                    let on_stroke = x < x0 + 3 || x + 3 >= x1 || y < 33 || y >= 61 || (y >= 46 && y <= 48);
+                    if on_stroke {
+                        let i = (y * 240 + x) * 4;
+                        img.pixels[i..i + 4].copy_from_slice(&[25, 25, 25, 255]);
+                    }
                 }
             }
         };
-        paint(&mut img, 60, 92); // 样 (32px wide)
-        paint(&mut img, 97, 109); // 口 radical of 啊 (12px wide)
-        paint(&mut img, 111, 132); // 阝可 of 啊
+        paint_glyph(&mut img, 60, 92); // 样 (32px wide)
+        paint_glyph(&mut img, 97, 109); // 口 radical of 啊 (12px wide)
+        paint_glyph(&mut img, 111, 132); // 阝可 of 啊
 
         // User's box started at x=110 (the 2px gap between 口 and 阝可), leaving 口 peeking out!
         let drawn = PhysicalRect::new(110, 30, 30, 34);
@@ -526,6 +584,55 @@ mod tests {
         assert!(
             guarded.x >= 93,
             "Must NOT swallow neighbor char `样` (ends at 92), got: {guarded:?}"
+        );
+    }
+
+    #[test]
+    fn pixel_ink_guard_works_when_box_touches_white_canvas_outside_gray_chat_bubble() {
+        // White chat canvas (#FFFFFF) + light-gray bubble (#EFEFEF at y=20..88) + dark text (#181818 at y=36..72)
+        let mut img = RgbaImage::from_solid(320, 110, [255, 255, 255, 255]);
+        for y in 20..88 {
+            for x in 20..290 {
+                let i = (y * 320 + x) * 4;
+                img.pixels[i..i + 4].copy_from_slice(&[239, 239, 239, 255]);
+            }
+        }
+        // Paint `各` (top 夂 y=36..50, 2px internal gap, bottom 口 y=52..72) at x=50..82
+        for y in 36..50 {
+            for x in 50..82 {
+                let i = (y * 320 + x) * 4;
+                img.pixels[i..i + 4].copy_from_slice(&[24, 24, 24, 255]);
+            }
+        }
+        for y in 52..72 {
+            for x in 50..82 {
+                let i = (y * 320 + x) * 4;
+                img.pixels[i..i + 4].copy_from_slice(&[24, 24, 24, 255]);
+            }
+        }
+        // Paint `乐` at x=210..244 (y=36..72)
+        for y in 36..72 {
+            for x in 210..244 {
+                let i = (y * 320 + x) * 4;
+                img.pixels[i..i + 4].copy_from_slice(&[24, 24, 24, 255]);
+            }
+        }
+
+        // Case A: User boxes only top ~25% of `各` starting right at bubble top (y=20..44)
+        let top_clip = PhysicalRect::new(44, 20, 46, 24);
+        let guarded_a = expand_over_clipped_ink_pixels(&img, top_clip);
+        assert!(
+            guarded_a.bottom() >= 72,
+            "Must expand down across top-bottom CJK char `各` to y=72 even when top touches white canvas, got: {guarded_a:?}"
+        );
+
+        // Case B: User boxes full bubble height (y=20..88, touching white canvas top & bottom!)
+        // and slices halfway through `乐` on the right (x=170..226, leaving x=226..244 peeking!)
+        let right_clip = PhysicalRect::new(170, 20, 56, 68);
+        let guarded_b = expand_over_clipped_ink_pixels(&img, right_clip);
+        assert!(
+            guarded_b.right() >= 244,
+            "Must expand right over remaining half of `乐` (x=244) even when top/bottom touch white canvas, got: {guarded_b:?}"
         );
     }
 

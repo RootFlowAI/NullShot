@@ -1102,15 +1102,18 @@ impl NullShotApp {
         if let Some(mut overlay) = self.overlay.take() {
             let vp_id = overlay.viewport_id;
             let outcome = show_capture_overlay(ctx, &mut overlay, &self.platform, self.appearance);
-            // Always persist user's Beautifier settings (padding, radius, shadow, frame style, wallpaper, auto-inset)
+            // Always persist user's Beautifier & Redaction settings (including `snap_to_ocr` toggle!)
             // back into app state & config.json so the next screenshot remembers every adjustment!
             let beautify_changed = overlay.beautify != self.beautify;
-            if beautify_changed {
+            let redact_changed = overlay.redact_settings.mode != self.default_redact.mode
+                || overlay.redact_settings.snap_to_ocr != self.default_redact.snap_to_ocr
+                || overlay.redact_settings.length_jitter_px != self.default_redact.length_jitter_px;
+            if beautify_changed || redact_changed || !matches!(outcome, OverlayOutcome::Active) {
                 self.beautify = overlay.beautify.clone();
-                self.persist_config();
-            } else if !matches!(outcome, OverlayOutcome::Active) {
-                self.beautify = overlay.beautify.clone();
-                self.persist_config();
+                self.default_redact = overlay.redact_settings.clone();
+                if beautify_changed || redact_changed {
+                    self.persist_config();
+                }
             }
             match outcome {
                 OverlayOutcome::Active => {

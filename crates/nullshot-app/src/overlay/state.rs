@@ -68,6 +68,7 @@ impl CaptureOverlayState {
             texture: None,
             redaction_patches: HashMap::new(),
             toolbar_drag_offset: Vec2::ZERO,
+            locked_toolbar_base: None,
             capture_gen: 0,
             cached_full_ocr: false,
             speculative_ocr_in_flight: false,

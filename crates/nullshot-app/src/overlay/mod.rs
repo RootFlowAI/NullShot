@@ -243,6 +243,7 @@ pub struct CaptureOverlayState {
     /// Per-redaction tiny GPU patch textures keyed by CSPRNG nonce (< 0.1ms each).
     redaction_patches: HashMap<[u8; 32], (PhysicalRect, TextureHandle)>,
     toolbar_drag_offset: Vec2,
+    locked_toolbar_base: Option<Pos2>,
     capture_gen: u64,
     cached_full_ocr: bool,
     speculative_ocr_in_flight: bool,
@@ -822,6 +823,7 @@ pub fn show_capture_overlay(
                                 if let Some(orig) = state.capture_origin_rect {
                                     state.capture_origin_rect = Some(orig.translate(delta));
                                 }
+                                state.locked_toolbar_base = None;
                             }
                         }
                         DragMode::Resizing { handle } => {
@@ -914,6 +916,7 @@ pub fn show_capture_overlay(
                                     }
                                 }
                                 state.selection = Some(sel);
+                                state.locked_toolbar_base = None;
                             }
                         }
                         DragMode::Drawing { .. } => {
@@ -1456,6 +1459,51 @@ pub fn show_capture_overlay(
         }
 
         let img_rect_opt = state.active_image_rect(viewport_rect);
+
+        // Determine live Beautify mode BEFORE painting the raw image & selection outline so the
+        // beautified card NEVER stacks a duplicate raw layer or stray handles underneath (especially
+        // in standalone / scroll-capture long-screenshot editing!).
+        let showing_live_beautify = state.beautify.enabled
+            && state.active_tool == ToolKind::Select
+            && state.drag_mode == DragMode::None
+            && state.beautify_preview_tex.is_some();
+
+        let live_beautify_rect: Option<Rect> = if showing_live_beautify {
+            if let (Some(sel), Some((_, bw, bh, bscale))) = (state.selection, &state.beautify_preview_tex) {
+                let nat_w = (*bw as f32) / (*bscale).max(0.5);
+                let nat_h = (*bh as f32) / (*bscale).max(0.5);
+                let max_w = (stage_clip.width() - 32.0).max(120.0);
+                // Fixed bottom clearance for the pinned toolbar (NEVER fluctuates when opening/closing panels!)
+                let reserve_bottom = 72.0;
+                let max_h = (stage_clip.height() - reserve_bottom).max(120.0);
+                let fit = (max_w / nat_w.max(1.0)).min(max_h / nat_h.max(1.0)).min(1.0);
+                let draw_sz = Vec2::new((nat_w * fit).round(), (nat_h * fit).round());
+                let min_cx = stage_clip.left() + draw_sz.x * 0.5 + 16.0;
+                let max_cx = (stage_clip.right() - draw_sz.x * 0.5 - 16.0).max(min_cx);
+                let min_cy = stage_clip.top() + draw_sz.y * 0.5 + 16.0;
+                let max_cy = (stage_clip.bottom() - draw_sz.y * 0.5 - reserve_bottom + 12.0).max(min_cy);
+                let pref_center = if state.is_standalone_image {
+                    stage_clip.center()
+                } else {
+                    sel.center()
+                };
+                let center = Pos2::new(
+                    pref_center.x.clamp(min_cx, max_cx),
+                    pref_center.y.clamp(min_cy, max_cy),
+                );
+                let min_pt = Pos2::new(
+                    (center.x - draw_sz.x * 0.5).round(),
+                    (center.y - draw_sz.y * 0.5).round(),
+                );
+                Some(Rect::from_min_size(min_pt, draw_sz))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if !showing_live_beautify {
         if let (Some(img_rect), Some(sel), Some(tex), Some(session)) =
             (img_rect_opt, state.selection, &state.texture, &state.session)
         {
@@ -1510,10 +1558,13 @@ pub fn show_capture_overlay(
                 }
             }
         }
+        }
 
         // Soft translucent scrim ONLY outside the active/hovered region (live desktop shines through inside!)
         // During Stage 1 hover, glide the highlight frame smoothly toward the snapped element/window!
-        let active_box = if let Some(sel) = state.selection {
+        let active_box = if let Some(b_rect) = live_beautify_rect {
+            Some(b_rect)
+        } else if let Some(sel) = state.selection {
             state.animated_snap_rect = Some(sel);
             Some(sel)
         } else if let Some(target) = &state.hovered_target {
@@ -1580,21 +1631,23 @@ pub fn show_capture_overlay(
                 );
             }
 
-            // Crisp selection outline (clipped cleanly to stage in standalone editor!)
-            let outline_painter = ui.painter().with_clip_rect(stage_clip.expand(8.0));
-            outline_painter.rect_stroke(
-                sel,
-                0.0,
-                Stroke::new(1.6, overlay_palette::APPLE_BLUE),
-                StrokeKind::Outside,
-            );
+            // Crisp selection outline & handles (hidden when live Beautify Shell is showing so no raw frame leaks!)
+            if !showing_live_beautify {
+                let outline_painter = ui.painter().with_clip_rect(stage_clip.expand(8.0));
+                outline_painter.rect_stroke(
+                    sel,
+                    0.0,
+                    Stroke::new(1.6, overlay_palette::APPLE_BLUE),
+                    StrokeKind::Outside,
+                );
 
-            // Clean white-centered blue-ring selection handles once captured OR in Pre-Record Setup mode
-            if state.session.is_some() || state.record_setup_mode {
-                for (_, hpos) in handle_positions(sel) {
-                    if !state.is_standalone_image || stage_clip.expand(8.0).contains(hpos) {
-                        outline_painter.circle_filled(hpos, 4.3, Color32::WHITE);
-                        outline_painter.circle_stroke(hpos, 4.3, Stroke::new(1.8, overlay_palette::APPLE_BLUE));
+                // Clean white-centered blue-ring selection handles once captured OR in Pre-Record Setup mode
+                if state.session.is_some() || state.record_setup_mode {
+                    for (_, hpos) in handle_positions(sel) {
+                        if !state.is_standalone_image || stage_clip.expand(8.0).contains(hpos) {
+                            outline_painter.circle_filled(hpos, 4.3, Color32::WHITE);
+                            outline_painter.circle_stroke(hpos, 4.3, Stroke::new(1.8, overlay_palette::APPLE_BLUE));
+                        }
                     }
                 }
             }
@@ -1671,55 +1724,25 @@ pub fn show_capture_overlay(
             }
         }
 
-        // Committed vector annotations inside captured region (clipped to active crop & stage)
-        let showing_live_beautify = state.beautify.enabled
-            && state.active_tool == ToolKind::Select
-            && state.drag_mode == DragMode::None
-            && state.beautify_preview_tex.is_some();
-        let mut live_beautify_rect: Option<Rect> = None;
-
-        if showing_live_beautify {
-            if let (Some(sel), Some((btex, bw, bh, bscale))) = (state.selection, &state.beautify_preview_tex) {
-                let nat_w = (*bw as f32) / (*bscale).max(0.5);
-                let nat_h = (*bh as f32) / (*bscale).max(0.5);
-                let max_w = (stage_clip.width() - 32.0).max(120.0);
-                let reserve_bottom = if state.show_beautify_panel { 255.0 } else { 88.0 };
-                let max_h = (stage_clip.height() - reserve_bottom).max(120.0);
-                let fit = (max_w / nat_w.max(1.0)).min(max_h / nat_h.max(1.0)).min(1.0);
-                let draw_sz = Vec2::new((nat_w * fit).round(), (nat_h * fit).round());
-                let min_cx = stage_clip.left() + draw_sz.x * 0.5 + 14.0;
-                let max_cx = (stage_clip.right() - draw_sz.x * 0.5 - 14.0).max(min_cx);
-                let min_cy = stage_clip.top() + draw_sz.y * 0.5 + 14.0;
-                let max_cy = (stage_clip.bottom() - draw_sz.y * 0.5 - reserve_bottom + 14.0).max(min_cy);
-                let center = Pos2::new(
-                    sel.center().x.clamp(min_cx, max_cx),
-                    sel.center().y.clamp(min_cy, max_cy),
-                );
-                // Pixel-snap top-left corner so Retina 2x pixels align 1:1 with display pixels (zero half-pixel blur!)
-                let min_pt = Pos2::new(
-                    (center.x - draw_sz.x * 0.5).round(),
-                    (center.y - draw_sz.y * 0.5).round(),
-                );
-                let draw_rect = Rect::from_min_size(min_pt, draw_sz);
-                live_beautify_rect = Some(draw_rect);
-                ui.painter().rect_filled(
-                    draw_rect.expand(1.0),
-                    CornerRadius::same(10),
-                    Color32::from_rgba_unmultiplied(0, 0, 0, 90),
-                );
-                ui.painter().image(
-                    btex.id(),
-                    draw_rect,
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-                ui.painter().rect_stroke(
-                    draw_rect,
-                    CornerRadius::same(0),
-                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 40)),
-                    StrokeKind::Outside,
-                );
-            }
+        // Committed vector annotations OR single clean Beautify preview (NEVER double-stacked!)
+        if let (Some(draw_rect), Some((btex, _, _, _))) = (live_beautify_rect, &state.beautify_preview_tex) {
+            ui.painter().rect_filled(
+                draw_rect.expand(1.0),
+                CornerRadius::same(10),
+                Color32::from_rgba_unmultiplied(0, 0, 0, 90),
+            );
+            ui.painter().image(
+                btex.id(),
+                draw_rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            ui.painter().rect_stroke(
+                draw_rect,
+                CornerRadius::same(0),
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 40)),
+                StrokeKind::Outside,
+            );
         } else if let (Some(img_rect), Some(sel), Some(session)) = (img_rect_opt, state.selection, &state.session) {
             let ann_clip = sel.intersect(stage_clip);
             if ann_clip.is_positive() {
@@ -1801,7 +1824,7 @@ pub fn show_capture_overlay(
                 .map(|s| (s.base_image.width, s.base_image.height));
             if let (Some(img_rect), Some((base_w, base_h))) = (img_rect_opt, dims_opt) {
                 let disp_h = img_rect.height();
-                if disp_h > stage_rect.height() + 4.0 {
+                if !showing_live_beautify && disp_h > stage_rect.height() + 4.0 {
                     let track_x = viewport_rect.right() - 16.0;
                     let track_r = Rect::from_min_max(
                         Pos2::new(track_x, stage_rect.top() + 4.0),
@@ -1861,13 +1884,13 @@ pub fn show_capture_overlay(
                     .show(&vp_ctx, |ui| {
                         egui::Frame::new()
                             .fill(p.pill_bg)
-                            .corner_radius(CornerRadius::same(10))
+                            .corner_radius(CornerRadius::same(11))
                             .stroke(Stroke::new(0.8, p.pill_border))
                             .shadow(Shadow {
-                                offset: [0, 4],
-                                blur: 16,
+                                offset: [0, 5],
+                                blur: 20,
                                 spread: 0,
-                                color: Color32::from_rgba_unmultiplied(0, 0, 0, 42),
+                                color: Color32::from_rgba_unmultiplied(0, 0, 0, 40),
                             })
                             .inner_margin(egui::Margin::symmetric(10, 5))
                             .show(ui, |ui| {
@@ -2600,36 +2623,33 @@ pub fn show_capture_overlay(
             }
         }
 
-        // ── Adaptive Frosted Pill Toolbar (shown once region is captured, hidden during Pre-Record Setup) ────
-        let mut active_toolbar_y: Option<f32> = None;
+        // ── Adaptive Frosted Pill Toolbar (PINNED rock-solid once editing starts — NEVER jumps!) ────
+        let mut active_toolbar_pos: Option<Pos2> = None;
         if let (Some(sel), Some(_)) = (state.selection, &state.session) {
             if !state.record_setup_mode {
-            let anchor_rect = live_beautify_rect.unwrap_or(sel);
             let toolbar_w = if state.is_standalone_image { 740.0 } else { 890.0 };
-            let (base_x, base_y) = if state.is_standalone_image {
-                let bx = 20.0;
-                let has_sub = CaptureOverlayState::is_redaction_tool(state.active_tool)
-                    || state.active_tool != ToolKind::Select;
-                let by = viewport_rect.bottom() - if has_sub { 96.0 } else { 58.0 };
-                (bx, by.max(60.0))
+            let base_pos = if state.is_standalone_image {
+                // Rock-solid bottom-left anchor matching bottom-right zoom bar baseline (NEVER shifts on tool click!)
+                Pos2::new(20.0, (viewport_rect.bottom() - 56.0).max(60.0))
             } else {
-                let bx = (anchor_rect.right() - toolbar_w)
-                    .clamp(14.0, (viewport_rect.width() - toolbar_w - 14.0).max(14.0));
-                let below_y = anchor_rect.bottom() + 12.0;
-                let by = if below_y + 52.0 < viewport_rect.bottom() {
-                    below_y
-                } else if anchor_rect.top() - 56.0 > 14.0 {
-                    anchor_rect.top() - 52.0
-                } else {
-                    (viewport_rect.bottom() - 58.0).max(14.0)
-                };
-                (bx, by)
+                *state.locked_toolbar_base.get_or_insert_with(|| {
+                    let bx = (sel.right() - toolbar_w)
+                        .clamp(14.0, (viewport_rect.width() - toolbar_w - 14.0).max(14.0));
+                    let below_y = sel.bottom() + 12.0;
+                    // Stay predictably below selection or cleanly docked at bottom of viewport (never teleport top/bottom!)
+                    let by = if below_y + 46.0 <= viewport_rect.bottom() - 8.0 {
+                        below_y
+                    } else {
+                        (viewport_rect.bottom() - 56.0).max(14.0)
+                    };
+                    Pos2::new(bx, by)
+                })
             };
             let bar_pos = Pos2::new(
-                (base_x + state.toolbar_drag_offset.x).clamp(8.0, (viewport_rect.width() - 260.0).max(8.0)),
-                (base_y + state.toolbar_drag_offset.y).clamp(8.0, (viewport_rect.height() - 54.0).max(8.0)),
+                (base_pos.x + state.toolbar_drag_offset.x).clamp(8.0, (viewport_rect.width() - 260.0).max(8.0)),
+                (base_pos.y + state.toolbar_drag_offset.y).clamp(8.0, (viewport_rect.height() - 52.0).max(8.0)),
             );
-            active_toolbar_y = Some(bar_pos.y);
+            active_toolbar_pos = Some(bar_pos);
 
             let can_undo = state.session.as_ref().is_some_and(|s| s.can_undo());
             let can_redo = state.session.as_ref().is_some_and(|s| s.can_redo());
@@ -2691,6 +2711,8 @@ pub fn show_capture_overlay(
                                             tool
                                         };
                                         state.selected_annotation = None;
+                                        state.show_beautify_panel = false;
+                                        state.show_watermark_panel = false;
                                     }
                                 }
 
@@ -2707,8 +2729,14 @@ pub fn show_capture_overlay(
                                 )
                                 .clicked()
                                 {
-                                    state.active_tool = ToolKind::FakeMosaic;
-                                    state.redact_settings.mode = RedactionMode::FakeMosaic;
+                                    if state.active_tool == ToolKind::FakeMosaic {
+                                        state.active_tool = ToolKind::Select;
+                                    } else {
+                                        state.active_tool = ToolKind::FakeMosaic;
+                                        state.redact_settings.mode = RedactionMode::FakeMosaic;
+                                        state.show_beautify_panel = false;
+                                        state.show_watermark_panel = false;
+                                    }
                                 }
                                 if tool_icon_button(
                                     ui,
@@ -2720,8 +2748,14 @@ pub fn show_capture_overlay(
                                 )
                                 .clicked()
                                 {
-                                    state.active_tool = ToolKind::SmartErase;
-                                    state.redact_settings.mode = RedactionMode::SmartErase;
+                                    if state.active_tool == ToolKind::SmartErase {
+                                        state.active_tool = ToolKind::Select;
+                                    } else {
+                                        state.active_tool = ToolKind::SmartErase;
+                                        state.redact_settings.mode = RedactionMode::SmartErase;
+                                        state.show_beautify_panel = false;
+                                        state.show_watermark_panel = false;
+                                    }
                                 }
                                 if tool_icon_button(
                                     ui,
@@ -2736,8 +2770,17 @@ pub fn show_capture_overlay(
                                 )
                                 .clicked()
                                 {
-                                    state.active_tool = ToolKind::SemanticMask;
-                                    state.redact_settings.mode = RedactionMode::SemanticMask;
+                                    if matches!(
+                                        state.active_tool,
+                                        ToolKind::SolidRedact | ToolKind::SemanticMask | ToolKind::FrostedNoise
+                                    ) {
+                                        state.active_tool = ToolKind::Select;
+                                    } else {
+                                        state.active_tool = ToolKind::SemanticMask;
+                                        state.redact_settings.mode = RedactionMode::SemanticMask;
+                                        state.show_beautify_panel = false;
+                                        state.show_watermark_panel = false;
+                                    }
                                 }
                                 if tool_icon_button(
                                     ui,
@@ -2801,6 +2844,8 @@ pub fn show_capture_overlay(
                                         state.beautify.enabled = false;
                                         state.show_beautify_panel = false;
                                     } else {
+                                        state.active_tool = ToolKind::Select;
+                                        state.selected_annotation = None;
                                         state.beautify.enabled = true;
                                         state.show_beautify_panel = true;
                                         state.show_watermark_panel = false;
@@ -2987,115 +3032,131 @@ pub fn show_capture_overlay(
                                 }
                             });
                         });
-
-                    // Matching Adaptive Frosted Sub-Pill
-                    if CaptureOverlayState::is_redaction_tool(state.active_tool) {
-                        ui.add_space(5.0);
-                        egui::Frame::new()
-                            .fill(p.pill_bg)
-                            .corner_radius(CornerRadius::same(10))
-                            .stroke(Stroke::new(0.8, p.pill_border))
-                            .shadow(Shadow {
-                                offset: [0, 4],
-                                blur: 16,
-                                spread: 0,
-                                color: Color32::from_rgba_unmultiplied(0, 0, 0, 32),
-                            })
-                            .inner_margin(egui::Margin::symmetric(10, 5))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 5.0;
-                                    for (lbl, tool, mode) in [
-                                        (t("马赛克", "Mosaic"), ToolKind::FakeMosaic, RedactionMode::FakeMosaic),
-                                        (t("背景擦除", "Erase"), ToolKind::SmartErase, RedactionMode::SmartErase),
-                                        (t("磨砂", "Frosted"), ToolKind::FrostedNoise, RedactionMode::FrostedNoise),
-                                        (t("斜纹遮挡", "Striped"), ToolKind::SemanticMask, RedactionMode::SemanticMask),
-                                        (t("纯色块", "Solid"), ToolKind::SolidRedact, RedactionMode::SolidBlock),
-                                    ] {
-                                        let active = state.active_tool == tool;
-                                        if sub_pill_chip(ui, lbl, active, &p) {
-                                            state.active_tool = tool;
-                                            state.redact_settings.mode = mode;
-                                        }
-                                    }
-
-                                    toolbar_divider(ui, &p);
-
-                                    ui.label(egui::RichText::new(t("贴合文字", "Snap Text")).size(11.5).color(p.text_secondary));
-                                    mac_toggle(ui, &mut state.redact_settings.snap_to_ocr, &p);
-
-                                    ui.add_space(4.0);
-                                    ui.label(egui::RichText::new(t("隐藏字长", "Hide Length")).size(11.5).color(p.text_secondary));
-                                    let mut jitter_on = state.redact_settings.length_jitter_px > 0;
-                                    if mac_toggle(ui, &mut jitter_on, &p).changed() {
-                                        state.redact_settings.length_jitter_px = if jitter_on { 48 } else { 0 };
-                                    }
-                                });
-                            });
-                    } else if state.active_tool != ToolKind::Select {
-                        ui.add_space(5.0);
-                        egui::Frame::new()
-                            .fill(p.pill_bg)
-                            .corner_radius(CornerRadius::same(10))
-                            .stroke(Stroke::new(0.8, p.pill_border))
-                            .shadow(Shadow {
-                                offset: [0, 4],
-                                blur: 14,
-                                spread: 0,
-                                color: Color32::from_rgba_unmultiplied(0, 0, 0, 32),
-                            })
-                            .inner_margin(egui::Margin::symmetric(10, 5))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    for swatch in [
-                                        [239, 68, 68, 255],
-                                        [245, 158, 11, 255],
-                                        [40, 184, 88, 255],
-                                        [0, 122, 255, 255],
-                                        [139, 92, 246, 255],
-                                        [28, 28, 30, 255],
-                                    ] {
-                                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
-                                        let c = Color32::from_rgb(swatch[0], swatch[1], swatch[2]);
-                                        ui.painter().circle_filled(r.center(), 6.5, c);
-                                        if state.stroke_color == swatch {
-                                            ui.painter().circle_stroke(
-                                                r.center(),
-                                                8.3,
-                                                Stroke::new(1.5, p.accent),
-                                            );
-                                        }
-                                        if resp.clicked() {
-                                            state.stroke_color = swatch;
-                                        }
-                                    }
-
-                                    toolbar_divider(ui, &p);
-
-                                    for (radius, w) in [(2.4, 2.0), (4.0, 3.5), (5.8, 6.5)] {
-                                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
-                                        let active = (state.stroke_width - w).abs() < 0.2;
-                                        if active {
-                                            ui.painter().rect_filled(
-                                                r,
-                                                CornerRadius::same(6),
-                                                Color32::from_rgba_unmultiplied(0, 122, 255, 24),
-                                            );
-                                        }
-                                        ui.painter().circle_filled(
-                                            r.center(),
-                                            radius,
-                                            if active { p.accent } else { p.pill_icon },
-                                        );
-                                        if resp.clicked() {
-                                            state.stroke_width = w;
-                                        }
-                                    }
-                                });
-                            });
-                    }
                 });
+
+            // Independent Adaptive Frosted Sub-Option Pill (anchored cleanly above or below bar_pos — NEVER shifts bar_pos!)
+            let show_sub_pill = !state.show_beautify_panel
+                && !state.show_watermark_panel
+                && (CaptureOverlayState::is_redaction_tool(state.active_tool)
+                    || state.active_tool != ToolKind::Select);
+            if show_sub_pill {
+                let sub_y = if !state.is_standalone_image
+                    && bar_pos.y + 44.0 + 38.0 <= viewport_rect.bottom() - 8.0
+                {
+                    bar_pos.y + 44.0
+                } else {
+                    (bar_pos.y - 40.0).max(8.0)
+                };
+                egui::Area::new(egui::Id::unique("nullshot_sub_toolbar"))
+                    .fixed_pos(Pos2::new(bar_pos.x, sub_y))
+                    .order(egui::Order::Foreground)
+                    .show(&vp_ctx, |ui| {
+                        if CaptureOverlayState::is_redaction_tool(state.active_tool) {
+                            egui::Frame::new()
+                                .fill(p.pill_bg)
+                                .corner_radius(CornerRadius::same(10))
+                                .stroke(Stroke::new(0.8, p.pill_border))
+                                .shadow(Shadow {
+                                    offset: [0, 4],
+                                    blur: 16,
+                                    spread: 0,
+                                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 32),
+                                })
+                                .inner_margin(egui::Margin::symmetric(10, 5))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        for (lbl, tool, mode) in [
+                                            (t("马赛克", "Mosaic"), ToolKind::FakeMosaic, RedactionMode::FakeMosaic),
+                                            (t("背景擦除", "Erase"), ToolKind::SmartErase, RedactionMode::SmartErase),
+                                            (t("磨砂", "Frosted"), ToolKind::FrostedNoise, RedactionMode::FrostedNoise),
+                                            (t("斜纹遮挡", "Striped"), ToolKind::SemanticMask, RedactionMode::SemanticMask),
+                                            (t("纯色块", "Solid"), ToolKind::SolidRedact, RedactionMode::SolidBlock),
+                                        ] {
+                                            let active = state.active_tool == tool;
+                                            if sub_pill_chip(ui, lbl, active, &p) {
+                                                state.active_tool = tool;
+                                                state.redact_settings.mode = mode;
+                                            }
+                                        }
+
+                                        toolbar_divider(ui, &p);
+
+                                        ui.label(egui::RichText::new(t("贴合文字", "Snap Text")).size(11.5).color(p.text_secondary));
+                                        mac_toggle(ui, &mut state.redact_settings.snap_to_ocr, &p);
+
+                                        ui.add_space(4.0);
+                                        ui.label(egui::RichText::new(t("隐藏字长", "Hide Length")).size(11.5).color(p.text_secondary));
+                                        let mut jitter_on = state.redact_settings.length_jitter_px > 0;
+                                        if mac_toggle(ui, &mut jitter_on, &p).changed() {
+                                            state.redact_settings.length_jitter_px = if jitter_on { 48 } else { 0 };
+                                        }
+                                    });
+                                });
+                        } else {
+                            egui::Frame::new()
+                                .fill(p.pill_bg)
+                                .corner_radius(CornerRadius::same(10))
+                                .stroke(Stroke::new(0.8, p.pill_border))
+                                .shadow(Shadow {
+                                    offset: [0, 4],
+                                    blur: 14,
+                                    spread: 0,
+                                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 32),
+                                })
+                                .inner_margin(egui::Margin::symmetric(10, 5))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        for swatch in [
+                                            [239, 68, 68, 255],
+                                            [245, 158, 11, 255],
+                                            [40, 184, 88, 255],
+                                            [0, 122, 255, 255],
+                                            [139, 92, 246, 255],
+                                            [28, 28, 30, 255],
+                                        ] {
+                                            let (r, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+                                            let c = Color32::from_rgb(swatch[0], swatch[1], swatch[2]);
+                                            ui.painter().circle_filled(r.center(), 6.5, c);
+                                            if state.stroke_color == swatch {
+                                                ui.painter().circle_stroke(
+                                                    r.center(),
+                                                    8.3,
+                                                    Stroke::new(1.5, p.accent),
+                                                );
+                                            }
+                                            if resp.clicked() {
+                                                state.stroke_color = swatch;
+                                            }
+                                        }
+
+                                        toolbar_divider(ui, &p);
+
+                                        for (radius, w) in [(2.4, 2.0), (4.0, 3.5), (5.8, 6.5)] {
+                                            let (r, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+                                            let active = (state.stroke_width - w).abs() < 0.2;
+                                            if active {
+                                                ui.painter().rect_filled(
+                                                    r,
+                                                    CornerRadius::same(6),
+                                                    Color32::from_rgba_unmultiplied(0, 122, 255, 24),
+                                                );
+                                            }
+                                            ui.painter().circle_filled(
+                                                r.center(),
+                                                radius,
+                                                if active { p.accent } else { p.pill_icon },
+                                            );
+                                            if resp.clicked() {
+                                                state.stroke_width = w;
+                                            }
+                                        }
+                                    });
+                                });
+                        }
+                    });
+            }
             }
         }
 
@@ -3135,37 +3196,17 @@ pub fn show_capture_overlay(
             }
         }
 
-        // Compact Frosted Beautifier Popover (pure controls — toggle ON/OFF directly from toolbar icon!)
+        // Compact Frosted Beautifier Popover (anchored cleanly to pinned bar_pos — NEVER jumps!)
         if state.show_beautify_panel && state.beautify.enabled {
-            if let Some(sel) = state.selection {
-                let anchor_rect = live_beautify_rect.unwrap_or(sel);
+            if let Some(bar_pos) = active_toolbar_pos {
                 let panel_w = 336.0;
                 let panel_h = 186.0;
-                let (px, py) = if state.is_standalone_image {
-                    (20.0, (viewport_rect.bottom() - 294.0).max(60.0))
+                let px = (bar_pos.x + 280.0 - panel_w * 0.5)
+                    .clamp(14.0, (viewport_rect.right() - panel_w - 14.0).max(14.0));
+                let py = if state.is_standalone_image || bar_pos.y - panel_h - 10.0 >= 14.0 {
+                    (bar_pos.y - panel_h - 10.0).max(14.0)
                 } else {
-                    let cx = (anchor_rect.center().x - panel_w * 0.5)
-                        .clamp(14.0, (viewport_rect.right() - panel_w - 14.0).max(14.0));
-                    let below_bar = active_toolbar_y
-                        .map(|by| by + 48.0)
-                        .unwrap_or(anchor_rect.bottom() + 60.0);
-                    if below_bar + panel_h + 10.0 <= viewport_rect.bottom() {
-                        (cx, below_bar)
-                    } else if anchor_rect.top() - panel_h - 12.0 >= 14.0 {
-                        (cx, anchor_rect.top() - panel_h - 12.0)
-                    } else if anchor_rect.right() + panel_w + 18.0 <= viewport_rect.right() {
-                        (
-                            anchor_rect.right() + 12.0,
-                            anchor_rect.top().clamp(14.0, (viewport_rect.bottom() - panel_h - 14.0).max(14.0)),
-                        )
-                    } else if anchor_rect.left() - panel_w - 18.0 >= 14.0 {
-                        (
-                            anchor_rect.left() - panel_w - 12.0,
-                            anchor_rect.top().clamp(14.0, (viewport_rect.bottom() - panel_h - 14.0).max(14.0)),
-                        )
-                    } else {
-                        (cx, (viewport_rect.bottom() - panel_h - 14.0).max(14.0))
-                    }
+                    (bar_pos.y + 46.0).min((viewport_rect.bottom() - panel_h - 14.0).max(14.0))
                 };
                 egui::Area::new(egui::Id::unique("nullshot_beautify_popover"))
                     .fixed_pos(Pos2::new(px, py))
@@ -3335,18 +3376,17 @@ pub fn show_capture_overlay(
             }
         }
 
-        // Compact Frosted Watermark Popover inside Capture Overlay
+        // Compact Frosted Watermark Popover (anchored cleanly to pinned bar_pos — NEVER jumps!)
         if state.show_watermark_panel {
-            if let Some(sel) = state.selection {
+            if let Some(bar_pos) = active_toolbar_pos {
                 let panel_w = 372.0;
-                let (px, py) = if state.is_standalone_image {
-                    (20.0, (viewport_rect.bottom() - 346.0).max(60.0))
+                let panel_h = 260.0;
+                let px = (bar_pos.x + 260.0 - panel_w * 0.5)
+                    .clamp(14.0, (viewport_rect.right() - panel_w - 14.0).max(14.0));
+                let py = if state.is_standalone_image || bar_pos.y - panel_h - 10.0 >= 14.0 {
+                    (bar_pos.y - panel_h - 10.0).max(14.0)
                 } else {
-                    (
-                        (sel.center().x - panel_w * 0.5)
-                            .clamp(14.0, (viewport_rect.right() - panel_w - 14.0).max(14.0)),
-                        (sel.bottom() + 60.0).min(viewport_rect.bottom() - 256.0).max(60.0),
-                    )
+                    (bar_pos.y + 46.0).min((viewport_rect.bottom() - panel_h - 14.0).max(14.0))
                 };
                 egui::Area::new(egui::Id::unique("nullshot_wm_popover"))
                     .fixed_pos(Pos2::new(px, py))

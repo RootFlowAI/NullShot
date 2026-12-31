@@ -1348,34 +1348,21 @@ void ns_show_recording_done_panel(const char *file_path, const char *format_labe
     NSRect r = NSInsetRect(self.bounds, pad, pad);
     if (r.size.width < 4 || r.size.height < 4) return;
 
-    NSColor *green = [NSColor colorWithCalibratedRed:0.12 green:0.78 blue:0.46 alpha:0.95];
-    [green setStroke];
+    // Unified Apple Blue crisp selection frame matching standard screenshot overlay 1:1
+    NSColor *blue = [NSColor colorWithSRGBRed:0.0 green:0.478 blue:1.0 alpha:0.95];
+    [blue setStroke];
     NSBezierPath *outline = [NSBezierPath bezierPathWithRect:r];
-    outline.lineWidth = 2.0;
-    CGFloat dash[2] = {6.0, 4.0};
-    [outline setLineDash:dash count:2 phase:0.0];
+    outline.lineWidth = 1.8;
     [outline stroke];
 
-    // Corner brackets
-    CGFloat arm = MIN(16.0, MIN(r.size.width, r.size.height) * 0.25);
-    NSBezierPath *corners = [NSBezierPath bezierPath];
-    corners.lineWidth = 3.2;
-    [corners moveToPoint:NSMakePoint(NSMinX(r), NSMinY(r) + arm)];
-    [corners lineToPoint:NSMakePoint(NSMinX(r), NSMinY(r))];
-    [corners lineToPoint:NSMakePoint(NSMinX(r) + arm, NSMinY(r))];
-
-    [corners moveToPoint:NSMakePoint(NSMaxX(r) - arm, NSMinY(r))];
-    [corners lineToPoint:NSMakePoint(NSMaxX(r), NSMinY(r))];
-    [corners lineToPoint:NSMakePoint(NSMaxX(r), NSMinY(r) + arm)];
-
-    [corners moveToPoint:NSMakePoint(NSMinX(r), NSMaxY(r) - arm)];
-    [corners lineToPoint:NSMakePoint(NSMinX(r), NSMaxY(r))];
-    [corners lineToPoint:NSMakePoint(NSMinX(r) + arm, NSMaxY(r))];
-
-    [corners moveToPoint:NSMakePoint(NSMaxX(r) - arm, NSMaxY(r))];
-    [corners lineToPoint:NSMakePoint(NSMaxX(r), NSMaxY(r))];
-    [corners lineToPoint:NSMakePoint(NSMaxX(r), NSMaxY(r) - arm)];
-    [corners stroke];
+    // Subtle inner white hairline so the border stays crisp on dark apps too
+    NSRect inner = NSInsetRect(r, 1.0, 1.0);
+    if (inner.size.width > 4 && inner.size.height > 4) {
+        [[NSColor colorWithCalibratedWhite:1.0 alpha:0.45] setStroke];
+        NSBezierPath *hair = [NSBezierPath bezierPathWithRect:inner];
+        hair.lineWidth = 0.7;
+        [hair stroke];
+    }
 }
 @end
 
@@ -1450,8 +1437,8 @@ void ns_show_scroll_panels(
         framePanel.contentView = fv;
         [framePanel orderFrontRegardless];
 
-        // Interactive non-activating control bar (496x48) anchored cleanly at the bottom-left of the capture region!
-        CGFloat hudW = 496.0, hudH = 48.0;
+        // Unified adaptive Light/Dark macOS Frosted Pill Control Bar (matches standard capture toolbar 1:1!)
+        CGFloat hudW = 466.0, hudH = 42.0;
         NSScreen *targetScr = [NSScreen mainScreen] ?: [NSScreen screens].firstObject;
         NSPoint regionCenterAppKit = NSMakePoint(
             (CGFloat)global_x + (CGFloat)logical_w * 0.5,
@@ -1501,35 +1488,54 @@ void ns_show_scroll_panels(
             NSWindowCollectionBehaviorStationary |
             NSWindowCollectionBehaviorIgnoresCycle;
 
+        BOOL isDark = [[NSApp effectiveAppearance] bestMatchFromAppearancesWithNames:@[NSAppearanceNameDarkAqua, NSAppearanceNameAqua]] == NSAppearanceNameDarkAqua;
         NSVisualEffectView *bg = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, hudW, hudH)];
-        bg.material = NSVisualEffectMaterialHUDWindow;
+        bg.material = NSVisualEffectMaterialPopover;
         bg.blendingMode = NSVisualEffectBlendingModeBehindWindow;
         bg.state = NSVisualEffectStateActive;
-        bg.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
         bg.wantsLayer = YES;
-        bg.layer.cornerRadius = 12.0;
+        bg.layer.cornerRadius = 11.0;
         bg.layer.masksToBounds = YES;
-        bg.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.09 green:0.10 blue:0.13 alpha:0.90].CGColor;
-        bg.layer.borderWidth = 1.0;
-        bg.layer.borderColor = [NSColor colorWithCalibratedRed:0.12 green:0.78 blue:0.46 alpha:0.42].CGColor;
+        bg.layer.backgroundColor = isDark
+            ? [NSColor colorWithCalibratedRed:0.13 green:0.14 blue:0.16 alpha:0.88].CGColor
+            : [NSColor colorWithCalibratedRed:0.99 green:0.99 blue:1.00 alpha:0.92].CGColor;
+        bg.layer.borderWidth = 0.8;
+        bg.layer.borderColor = isDark
+            ? [NSColor colorWithCalibratedWhite:1.0 alpha:0.14].CGColor
+            : [NSColor colorWithCalibratedWhite:0.0 alpha:0.11].CGColor;
 
-        NSView *dot = [[NSView alloc] initWithFrame:NSMakeRect(14, 19, 10, 10)];
+        NSColor *accentBlue = [NSColor colorWithSRGBRed:0.0 green:0.478 blue:1.0 alpha:1.0];
+        NSColor *primaryTxt = isDark ? [NSColor whiteColor] : [NSColor colorWithCalibratedWhite:0.12 alpha:1.0];
+        NSColor *secondaryTxt = isDark ? [NSColor colorWithCalibratedWhite:0.68 alpha:1.0] : [NSColor colorWithCalibratedWhite:0.45 alpha:1.0];
+        NSColor *neutralBtnBg = isDark
+            ? [NSColor colorWithCalibratedWhite:1.0 alpha:0.10]
+            : [NSColor colorWithCalibratedWhite:0.0 alpha:0.06];
+
+        NSView *dot = [[NSView alloc] initWithFrame:NSMakeRect(13, 17, 8, 8)];
         dot.wantsLayer = YES;
-        dot.layer.cornerRadius = 5.0;
-        dot.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.12 green:0.78 blue:0.46 alpha:1.0].CGColor;
+        dot.layer.cornerRadius = 4.0;
+        dot.layer.backgroundColor = accentBlue.CGColor;
         [bg addSubview:dot];
 
         NSTextField *titleLbl = [NSTextField labelWithString:NS_T(@"滚动长截图采集中…", @"Scroll Capturing…")];
-        titleLbl.frame = NSMakeRect(32, 23, 218, 17);
-        titleLbl.font = [NSFont monospacedDigitSystemFontOfSize:12.0 weight:NSFontWeightSemibold];
-        titleLbl.textColor = [NSColor whiteColor];
+        titleLbl.frame = NSMakeRect(28, 20, 202, 16);
+        titleLbl.font = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightMedium];
+        titleLbl.textColor = primaryTxt;
         [bg addSubview:titleLbl];
 
-        NSTextField *subLbl = [NSTextField labelWithString:NS_T(@"向下滚动页面即可实时拼接", @"Scroll down slowly to stitch live")];
-        subLbl.frame = NSMakeRect(32, 6, 218, 15);
-        subLbl.font = [NSFont systemFontOfSize:10.5];
-        subLbl.textColor = [NSColor colorWithCalibratedWhite:0.72 alpha:1.0];
+        NSTextField *subLbl = [NSTextField labelWithString:NS_T(@"向下滚动即可自动拼接", @"Scroll down to stitch live")];
+        subLbl.frame = NSMakeRect(28, 5, 202, 14);
+        subLbl.font = [NSFont systemFontOfSize:10.0];
+        subLbl.textColor = secondaryTxt;
         [bg addSubview:subLbl];
+
+        // Subtle vertical divider matching toolbar_divider
+        NSView *div = [[NSView alloc] initWithFrame:NSMakeRect(236, 9, 1, 24)];
+        div.wantsLayer = YES;
+        div.layer.backgroundColor = isDark
+            ? [NSColor colorWithCalibratedWhite:1.0 alpha:0.12].CGColor
+            : [NSColor colorWithCalibratedWhite:0.0 alpha:0.10].CGColor;
+        [bg addSubview:div];
 
         NullShotScrollHudController *ctrl = [[NullShotScrollHudController alloc] init];
         ctrl.framePanel = framePanel;
@@ -1538,49 +1544,51 @@ void ns_show_scroll_panels(
         ctrl.subLabel = subLbl;
         ctrl.callback = on_action;
 
-        NullShotHudButton *autoBtn = [[NullShotHudButton alloc] initWithFrame:NSMakeRect(260, 10, 82, 28)];
+        NullShotHudButton *autoBtn = [[NullShotHudButton alloc] initWithFrame:NSMakeRect(246, 7, 82, 28)];
         autoBtn.bordered = NO;
         autoBtn.wantsLayer = YES;
         autoBtn.layer.cornerRadius = 7.0;
         autoBtn.layer.backgroundColor = auto_scroll
-            ? [NSColor colorWithCalibratedRed:0.06 green:0.44 blue:0.96 alpha:1.0].CGColor
-            : [NSColor colorWithCalibratedRed:0.22 green:0.23 blue:0.27 alpha:1.0].CGColor;
+            ? [NSColor colorWithSRGBRed:0.0 green:0.478 blue:1.0 alpha:0.14].CGColor
+            : neutralBtnBg.CGColor;
+        autoBtn.layer.borderWidth = auto_scroll ? 0.8 : 0.0;
+        autoBtn.layer.borderColor = [NSColor colorWithSRGBRed:0.0 green:0.478 blue:1.0 alpha:0.45].CGColor;
         autoBtn.attributedTitle = [[NSAttributedString alloc]
             initWithString:(auto_scroll ? NS_T(@"自动滚:开", @"Auto: On") : NS_T(@"自动滚:关", @"Auto: Off"))
                 attributes:@{
                     NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium],
-                    NSForegroundColorAttributeName: [NSColor whiteColor],
+                    NSForegroundColorAttributeName: auto_scroll ? accentBlue : primaryTxt,
                 }];
         autoBtn.target = ctrl;
         autoBtn.action = @selector(onToggleAuto:);
         [bg addSubview:autoBtn];
         ctrl.autoBtn = autoBtn;
 
-        NullShotHudButton *doneBtn = [[NullShotHudButton alloc] initWithFrame:NSMakeRect(348, 10, 70, 28)];
+        NullShotHudButton *doneBtn = [[NullShotHudButton alloc] initWithFrame:NSMakeRect(334, 7, 64, 28)];
         doneBtn.bordered = NO;
         doneBtn.wantsLayer = YES;
         doneBtn.layer.cornerRadius = 7.0;
-        doneBtn.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.10 green:0.72 blue:0.42 alpha:1.0].CGColor;
+        doneBtn.layer.backgroundColor = accentBlue.CGColor;
         doneBtn.attributedTitle = [[NSAttributedString alloc]
             initWithString:NS_T(@"完成", @"Done")
                 attributes:@{
-                    NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightSemibold],
+                    NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold],
                     NSForegroundColorAttributeName: [NSColor whiteColor],
                 }];
         doneBtn.target = ctrl;
         doneBtn.action = @selector(onFinish:);
         [bg addSubview:doneBtn];
 
-        NullShotHudButton *cancelBtn = [[NullShotHudButton alloc] initWithFrame:NSMakeRect(424, 10, 58, 28)];
+        NullShotHudButton *cancelBtn = [[NullShotHudButton alloc] initWithFrame:NSMakeRect(404, 7, 52, 28)];
         cancelBtn.bordered = NO;
         cancelBtn.wantsLayer = YES;
         cancelBtn.layer.cornerRadius = 7.0;
-        cancelBtn.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.24 green:0.24 blue:0.28 alpha:1.0].CGColor;
+        cancelBtn.layer.backgroundColor = neutralBtnBg.CGColor;
         cancelBtn.attributedTitle = [[NSAttributedString alloc]
             initWithString:NS_T(@"取消", @"Cancel")
                 attributes:@{
                     NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium],
-                    NSForegroundColorAttributeName: [NSColor colorWithCalibratedRed:1.0 green:0.55 blue:0.55 alpha:1.0],
+                    NSForegroundColorAttributeName: secondaryTxt,
                 }];
         cancelBtn.target = ctrl;
         cancelBtn.action = @selector(onCancel:);
@@ -1605,6 +1613,12 @@ void ns_update_scroll_panels(uint32_t width, uint32_t total_height, uint32_t fra
     NSString *stStr = status ? [NSString stringWithUTF8String:status] : @"";
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gScrollHudCtrl) return;
+        BOOL isDark = [[NSApp effectiveAppearance] bestMatchFromAppearancesWithNames:@[NSAppearanceNameDarkAqua, NSAppearanceNameAqua]] == NSAppearanceNameDarkAqua;
+        NSColor *accentBlue = [NSColor colorWithSRGBRed:0.0 green:0.478 blue:1.0 alpha:1.0];
+        NSColor *primaryTxt = isDark ? [NSColor whiteColor] : [NSColor colorWithCalibratedWhite:0.12 alpha:1.0];
+        NSColor *neutralBtnBg = isDark
+            ? [NSColor colorWithCalibratedWhite:1.0 alpha:0.10]
+            : [NSColor colorWithCalibratedWhite:0.0 alpha:0.06];
         // Track current HUD frame in CG top-left coordinates (even if user dragged the HUD)
         CGFloat primaryH = CGDisplayBounds(CGMainDisplayID()).size.height;
         NSRect hf = gScrollHudCtrl.hudPanel.frame;
@@ -1612,13 +1626,15 @@ void ns_update_scroll_panels(uint32_t width, uint32_t total_height, uint32_t fra
         gScrollHudCtrl.titleLabel.stringValue = [NSString stringWithFormat:NS_T(@"%u×%u px · 已拼 %u 段", @"%u×%u px · %u frames"), width, total_height, frames];
         gScrollHudCtrl.subLabel.stringValue = stStr;
         gScrollHudCtrl.autoBtn.layer.backgroundColor = auto_scroll
-            ? [NSColor colorWithCalibratedRed:0.06 green:0.44 blue:0.96 alpha:1.0].CGColor
-            : [NSColor colorWithCalibratedRed:0.22 green:0.23 blue:0.27 alpha:1.0].CGColor;
+            ? [NSColor colorWithSRGBRed:0.0 green:0.478 blue:1.0 alpha:0.14].CGColor
+            : neutralBtnBg.CGColor;
+        gScrollHudCtrl.autoBtn.layer.borderWidth = auto_scroll ? 0.8 : 0.0;
+        gScrollHudCtrl.autoBtn.layer.borderColor = [NSColor colorWithSRGBRed:0.0 green:0.478 blue:1.0 alpha:0.45].CGColor;
         gScrollHudCtrl.autoBtn.attributedTitle = [[NSAttributedString alloc]
             initWithString:(auto_scroll ? NS_T(@"自动滚:开", @"Auto: On") : NS_T(@"自动滚:关", @"Auto: Off"))
                 attributes:@{
                     NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium],
-                    NSForegroundColorAttributeName: [NSColor whiteColor],
+                    NSForegroundColorAttributeName: auto_scroll ? accentBlue : primaryTxt,
                 }];
     });
 }

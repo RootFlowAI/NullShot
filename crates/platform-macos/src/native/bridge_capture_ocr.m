@@ -313,6 +313,27 @@ char *ns_list_windows_json(void) {
     @autoreleasepool {
         NSMutableArray *arr = [NSMutableArray array];
         pid_t myPid = getpid();
+        pid_t frontPid = 0;
+        NSRunningApplication *frontApp = [[NSWorkspace sharedWorkspace] frontmostApplication];
+        if (frontApp) {
+            frontPid = frontApp.processIdentifier;
+        }
+
+        // Collect all active display bounds in CG screen space so we can reject ghost/offscreen floating overlays
+        // (e.g., ChatGPT's invisible layer=3 helper window at (665, -262, 1132x2137) that swallows clicks above WeChat!)
+        CGRect displayBounds[16];
+        int displayCount = 0;
+        for (NSScreen *screen in [NSScreen screens]) {
+            if (displayCount >= 16) break;
+            NSNumber *num = screen.deviceDescription[@"NSScreenNumber"];
+            if (!num) continue;
+            displayBounds[displayCount++] = CGDisplayBounds((CGDirectDisplayID)num.unsignedIntValue);
+        }
+        if (displayCount == 0) {
+            displayBounds[0] = CGDisplayBounds(CGMainDisplayID());
+            displayCount = 1;
+        }
+
         CFArrayRef list = CGWindowListCopyWindowInfo(
             kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
             kCGNullWindowID
@@ -346,6 +367,39 @@ char *ns_list_windows_json(void) {
             if ([owner isEqualToString:@"Window Server"]) continue;
             if ([owner isEqualToString:@"Dock"] && [title isEqualToString:@"Desktop Picture"]) continue;
             if ([owner isEqualToString:@"Dock"] && bounds.size.width > 1000 && bounds.size.height > 600) continue;
+
+            // Strictly filter invisible/phantom floating overlays (layer > 0) so background companion helpers
+            // (ChatGPT, Electron HUDs, invisible full-height panels) never block real windows beneath them!
+            if (layer > 0) {
+                CGRect bestDisp = displayBounds[0];
+                double bestArea = -1.0;
+                for (int i = 0; i < displayCount; i++) {
+                    CGRect inter = CGRectIntersection(bounds, displayBounds[i]);
+                    double a = CGRectIsNull(inter) ? 0.0 : (inter.size.width * inter.size.height);
+                    if (a > bestArea) {
+                        bestArea = a;
+                        bestDisp = displayBounds[i];
+                    }
+                }
+                // 1) No genuine popup/dropdown/menu is nearly fullscreen or taller/wider than the screen
+                if (bounds.size.width > bestDisp.size.width * 0.90 ||
+                    bounds.size.height > bestDisp.size.height * 0.90) {
+                    continue;
+                }
+                // 2) Reject phantom overlays sticking far outside display bounds (e.g. y = -262, h = 2137)
+                if (bounds.origin.y < bestDisp.origin.y - 40.0 ||
+                    CGRectGetMaxY(bounds) > CGRectGetMaxY(bestDisp) + 40.0 ||
+                    bounds.origin.x < bestDisp.origin.x - 40.0 ||
+                    CGRectGetMaxX(bounds) > CGRectGetMaxX(bestDisp) + 40.0) {
+                    continue;
+                }
+                // 3) Background app's untitled large floating panel (layer 1..24, not system menu 25/101)
+                //    is almost always an invisible companion/capture/overlay surface.
+                if (layer < 25 && ownerPid != frontPid && title.length == 0 &&
+                    (bounds.size.width > 360.0 || bounds.size.height > 360.0)) {
+                    continue;
+                }
+            }
 
             [arr addObject:@{
                 @"id": @(wid),
@@ -611,10 +665,16 @@ static bool ax_is_structural_container(AXUIElementRef elem, CGRect r) {
                  [role isEqualToString:@"AXSplitGroup"]) {
             keep = (r.size.width >= 150.0 && r.size.height >= 90.0);
         }
-        // Generic AXGroup (Electron / React / SwiftUI panels & cards): require substantial layout size
-        // so tiny icons, text rows, buttons, and wrapper divs are NEVER snapped!
-        else if ([role isEqualToString:@"AXGroup"] || [role isEqualToString:@"AXWindow"]) {
-            keep = (r.size.width >= 200.0 && r.size.height >= 120.0);
+        // Generic AXGroup / Qt & custom container roles (WeChat 4.x Qt, Electron, SwiftUI panels & cards):
+        // require substantial layout size so tiny icons, text rows, buttons, and wrapper divs are NEVER snapped!
+        else if ([role isEqualToString:@"AXGroup"] ||
+                 [role isEqualToString:@"AXWindow"] ||
+                 [role isEqualToString:@"AXUnknown"] ||
+                 [role isEqualToString:@"AXClient"] ||
+                 [role isEqualToString:@"AXLayoutArea"] ||
+                 [role isEqualToString:@"AXSection"] ||
+                 [role isEqualToString:@"AXTextArea"]) {
+            keep = (r.size.width >= 180.0 && r.size.height >= 110.0);
         }
     }
 

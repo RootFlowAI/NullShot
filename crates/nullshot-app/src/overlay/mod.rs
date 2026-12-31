@@ -217,6 +217,8 @@ pub struct CaptureOverlayState {
     capture_origin_rect: Option<Rect>,
     hovered_target: Option<SnapTarget>,
     last_snap_win_id: Option<u32>,
+    cached_visual_win_id: Option<u32>,
+    cached_visual_panes: Vec<Rect>,
     animated_snap_rect: Option<Rect>,
     last_ax_probe: Instant,
     last_ax_pos: Option<Pos2>,
@@ -353,6 +355,8 @@ pub fn show_capture_overlay(
                         state.loupe_rx = None;
                         state.hovered_target = None;
                         state.last_snap_win_id = None;
+                        state.cached_visual_win_id = None;
+                        state.cached_visual_panes.clear();
                         state.animated_snap_rect = None;
                         state.cached_ax_rects.clear();
                         state.last_ax_pos = None;
@@ -495,6 +499,14 @@ pub fn show_capture_overlay(
                     outcome = OverlayOutcome::Cancelled;
                     return;
                 }
+            }
+            // Right-click exits screenshot overlay cleanly (just like WeChat / Snipaste)
+            if !state.is_standalone_image
+                && !vp_ctx.egui_wants_keyboard_input()
+                && vp_ctx.input(|i| i.pointer.secondary_clicked())
+            {
+                outcome = OverlayOutcome::Cancelled;
+                return;
             }
             // Delete/Backspace removes the currently selected annotation!
             if let Some(sel_idx) = state.selected_annotation {

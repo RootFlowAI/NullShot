@@ -1,3 +1,4 @@
+use crate::i18n::t;
 use crate::icons::{IconKind, draw_icon};
 use crate::theme::overlay_palette;
 use core_engine::{Annotation, CaptureSession, export_clean_png};
@@ -102,7 +103,7 @@ pub fn show_pin_window(
             if let Some(prev) = pin.undo_snapshots.pop() {
                 pin.image = prev;
                 pin.texture = None;
-                pin.status_hint = Some("已撤销".into());
+                pin.status_hint = Some(t("已撤销", "Undone").into());
             }
         }
 
@@ -205,7 +206,7 @@ pub fn show_pin_window(
                             )));
                             pin.image = sess.render_flattened(false);
                             pin.texture = None;
-                            pin.status_hint = Some("已防 AI 打码".into());
+                            pin.status_hint = Some(t("已防 AI 打码", "Redacted").into());
                         }
                     }
                 }
@@ -297,7 +298,10 @@ pub fn show_pin_window(
                             ui,
                             IconKind::Brush,
                             pin.tool == PinTool::Draw,
-                            "在贴图上画笔标注（再次点击切回拖动）",
+                            t(
+                                "在贴图上画笔标注（再次点击切回拖动）",
+                                "Draw on pin (click again to move)",
+                            ),
                         ) {
                             pin.tool = if pin.tool == PinTool::Draw {
                                 PinTool::Move
@@ -309,7 +313,10 @@ pub fn show_pin_window(
                             ui,
                             IconKind::FakeMosaic,
                             pin.tool == PinTool::Redact,
-                            "在贴图上防 AI 打码（再次点击切回拖动）",
+                            t(
+                                "在贴图上防 AI 打码（再次点击切回拖动）",
+                                "Anti-AI redact on pin (click again to move)",
+                            ),
                         ) {
                             pin.tool = if pin.tool == PinTool::Redact {
                                 PinTool::Move
@@ -317,13 +324,18 @@ pub fn show_pin_window(
                                 PinTool::Redact
                             };
                         }
-                        if pin_micro_icon(ui, IconKind::Confirm, false, "复制贴图") {
+                        if pin_micro_icon(ui, IconKind::Confirm, false, t("复制贴图", "Copy pin")) {
                             if let Ok(png) = export_clean_png(&pin.image) {
                                 let _ = platform.copy_image_to_clipboard(&png);
-                                pin.status_hint = Some("已复制".into());
+                                pin.status_hint = Some(t("已复制", "Copied").into());
                             }
                         }
-                        if pin_micro_icon(ui, IconKind::Save, false, "保存贴图到下载目录") {
+                        if pin_micro_icon(
+                            ui,
+                            IconKind::Save,
+                            false,
+                            t("保存贴图到下载目录", "Save pin to folder"),
+                        ) {
                             if let Ok(png) = export_clean_png(&pin.image) {
                                 let _ = std::fs::create_dir_all(save_dir);
                                 let fname = format!(
@@ -332,17 +344,22 @@ pub fn show_pin_window(
                                 );
                                 let path = save_dir.join(fname);
                                 if std::fs::write(&path, png).is_ok() {
-                                    pin.status_hint = Some("已保存".into());
+                                    pin.status_hint = Some(t("已保存", "Saved").into());
                                 }
                             }
                         }
-                        if pin_micro_icon(ui, IconKind::Ocr, false, "OCR 提取文字") {
+                        if pin_micro_icon(
+                            ui,
+                            IconKind::Ocr,
+                            false,
+                            t("OCR 提取文字", "Extract text (OCR)"),
+                        ) {
                             if let Ok(blocks) = platform.recognize_text(&pin.image) {
                                 let text: String =
                                     blocks.into_iter().map(|b| b.text).collect::<Vec<_>>().join("\n");
                                 if !text.is_empty() {
                                     let _ = platform.copy_text_to_clipboard(&text);
-                                    pin.status_hint = Some("OCR 已复制".into());
+                                    pin.status_hint = Some(t("OCR 已复制", "OCR Copied").into());
                                 }
                             }
                         }
@@ -362,7 +379,7 @@ pub fn show_pin_window(
                             FontId::monospace(10.0),
                             overlay_palette::TEXT_LIGHT_PRIMARY,
                         );
-                        if resp.on_hover_text("切换透明度").clicked() {
+                        if resp.on_hover_text(t("切换透明度", "Cycle opacity")).clicked() {
                             pin.opacity = if pin.opacity > 0.85 {
                                 0.65
                             } else if pin.opacity > 0.5 {
@@ -383,19 +400,27 @@ pub fn show_pin_window(
                         ui.painter().text(
                             pt_r.center(),
                             egui::Align2::CENTER_CENTER,
-                            "穿透",
+                            t("穿透", "Pass"),
                             FontId::proportional(10.0),
                             overlay_palette::TEXT_LIGHT_SECONDARY,
                         );
                         if pt_resp
-                            .on_hover_text("开启鼠标穿透（可在底部「历史/控制台」或重启恢复）")
+                            .on_hover_text(t(
+                                "开启鼠标穿透（可在主界面或重启恢复）",
+                                "Enable click-through (restore from main window)",
+                            ))
                             .clicked()
                         {
                             pin.click_through = true;
                             pin.opacity = pin.opacity.min(0.65);
                             platform.set_pin_window_click_through(&title, true);
                         }
-                        if pin_micro_icon(ui, IconKind::Cancel, false, "关闭 (Esc / 双击)") {
+                        if pin_micro_icon(
+                            ui,
+                            IconKind::Cancel,
+                            false,
+                            t("关闭 (Esc / 双击)", "Close (Esc / Double-click)"),
+                        ) {
                             keep_open = false;
                         }
                     });

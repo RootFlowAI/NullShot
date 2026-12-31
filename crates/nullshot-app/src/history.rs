@@ -1,3 +1,4 @@
+use crate::i18n::t;
 use core_engine::export_clean_png;
 use platform_api::RgbaImage;
 use serde::{Deserialize, Serialize};
@@ -14,8 +15,8 @@ pub enum HistoryKind {
 impl HistoryKind {
     pub fn badge(self) -> &'static str {
         match self {
-            Self::Screenshot => "截图",
-            Self::ScrollCapture => "长图",
+            Self::Screenshot => t("截图", "Shot"),
+            Self::ScrollCapture => t("长图", "Scroll"),
             Self::RecordingMp4 => "MP4",
             Self::RecordingGif => "GIF",
         }

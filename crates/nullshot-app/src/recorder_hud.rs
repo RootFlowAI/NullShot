@@ -1,4 +1,5 @@
 use crate::icons::{IconKind, draw_icon};
+use crate::i18n::t;
 use crate::theme::overlay_palette;
 use egui::{
     Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2, ViewportBuilder,
@@ -202,7 +203,7 @@ pub fn show_recording_hud(
                         if ui
                             .add(
                                 egui::Button::new(
-                                    egui::RichText::new("停止")
+                                    egui::RichText::new(t("停止", "Stop"))
                                         .size(11.5)
                                         .strong()
                                         .color(Color32::WHITE),
@@ -214,7 +215,11 @@ pub fn show_recording_hud(
                         {
                             action = RecordHudAction::Stop;
                         }
-                        let pause_txt = if st.is_paused { "继续" } else { "暂停" };
+                        let pause_txt = if st.is_paused {
+                            t("继续", "Resume")
+                        } else {
+                            t("暂停", "Pause")
+                        };
                         if ui
                             .add(
                                 egui::Button::new(

@@ -1,4 +1,4 @@
-use crate::i18n::{Lang, tr};
+use crate::i18n::{Lang, t, tr};
 use global_hotkey::{
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
     hotkey::{Code, HotKey, Modifiers},
@@ -98,7 +98,7 @@ impl HotkeySlot {
     }
 
     pub fn title(self) -> &'static str {
-        self.title_l(Lang::Zh)
+        self.title_l(crate::i18n::current_lang())
     }
 
     pub fn command(self) -> AppCommand {
@@ -299,7 +299,7 @@ impl HotkeyConfig {
     pub fn label(&self, slot: HotkeySlot) -> String {
         self.get(slot)
             .map(HotkeySpec::display_label)
-            .unwrap_or_else(|| "未设置".into())
+            .unwrap_or_else(|| t("未设置", "Not Set").into())
     }
 
     pub fn label_or_empty(&self, slot: HotkeySlot) -> String {
@@ -591,33 +591,38 @@ impl TrayAndHotkeys {
         // 2. Native Apple-HIG menu bar menu (zero emojis, native right-aligned accelerators, clean Submenu)
         let menu = Menu::new();
         let m_capture = MenuItem::new(
-            "截取区域",
+            tr(lang, "截取区域", "Capture Area"),
             true,
             hotkeys.capture.as_ref().and_then(HotkeySpec::to_menu_accelerator),
         );
         let m_scroll = MenuItem::new(
-            "滚动长图",
+            tr(lang, "滚动长图", "Scrolling Capture"),
             true,
             hotkeys.scroll.as_ref().and_then(HotkeySpec::to_menu_accelerator),
         );
         let m_ocr = MenuItem::new(
-            "提取文字",
+            tr(lang, "提取文字", "Extract Text (OCR)"),
             true,
             hotkeys.ocr.as_ref().and_then(HotkeySpec::to_menu_accelerator),
         );
-        let m_delay3 = MenuItem::new("3 秒后截图", true, None);
-        let m_delay5 = MenuItem::new("5 秒后截图", true, None);
-        let sub_delay = Submenu::with_items("延时截图", true, &[&m_delay3, &m_delay5]).ok();
+        let m_delay3 = MenuItem::new(tr(lang, "3 秒后截图", "Capture in 3 Seconds"), true, None);
+        let m_delay5 = MenuItem::new(tr(lang, "5 秒后截图", "Capture in 5 Seconds"), true, None);
+        let sub_delay = Submenu::with_items(
+            tr(lang, "延时截图", "Delayed Capture"),
+            true,
+            &[&m_delay3, &m_delay5],
+        )
+        .ok();
 
         let m_rec_mp4 = MenuItem::new(
-            "录制视频",
+            tr(lang, "录制视频", "Record Video (MP4)"),
             true,
             hotkeys.record.as_ref().and_then(HotkeySpec::to_menu_accelerator),
         );
-        let m_rec_gif = MenuItem::new("录制 GIF", true, None);
+        let m_rec_gif = MenuItem::new(tr(lang, "录制 GIF", "Record GIF"), true, None);
         // Active recording controls (inserted cleanly at top ONLY while recording!)
-        let m_stop_rec = MenuItem::new("停止录制并保存", true, None);
-        let m_pause_rec = MenuItem::new("暂停录制", true, None);
+        let m_stop_rec = MenuItem::new(tr(lang, "停止录制并保存", "Stop Recording & Save"), true, None);
+        let m_pause_rec = MenuItem::new(tr(lang, "暂停录制", "Pause Recording"), true, None);
         let m_rec_sep = PredefinedMenuItem::separator();
 
         let m_pin_clip = MenuItem::new(
@@ -860,7 +865,12 @@ impl TrayAndHotkeys {
                 continue;
             };
             let Some(hk) = spec.to_global_hotkey() else {
-                errors.push(format!("{}: 不支持的按键 {}", slot.title(), spec.key));
+                errors.push(format!(
+                    "{}: {} {}",
+                    slot.title_l(self.lang),
+                    tr(self.lang, "不支持的按键", "Unsupported key"),
+                    spec.key
+                ));
                 continue;
             };
             match mgr.register(hk) {
@@ -871,9 +881,14 @@ impl TrayAndHotkeys {
                 Err(e) => {
                     warn!("Could not register global hotkey {:?}: {}", spec, e);
                     errors.push(format!(
-                        "{} ({}) 注册失败，可能与系统或其他应用冲突",
-                        slot.title(),
-                        spec.display_label()
+                        "{} ({}) {}",
+                        slot.title_l(self.lang),
+                        spec.display_label(),
+                        tr(
+                            self.lang,
+                            "注册失败，可能与系统或其他应用冲突",
+                            "failed to register (possible OS or app conflict)"
+                        )
                     ));
                 }
             }

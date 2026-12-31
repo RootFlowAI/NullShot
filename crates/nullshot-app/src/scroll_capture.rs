@@ -1,3 +1,4 @@
+use crate::i18n::t;
 use crate::icons::{IconKind, draw_icon};
 use crate::theme::overlay_palette;
 use core_stitch::{ScrollStitcher, StitchConfig, StitchEvent};
@@ -67,9 +68,9 @@ impl ActiveScrollSession {
             sticky_bottom: 0,
             frames_appended: 0,
             last_status: if auto_scroll {
-                "自动滚动采集中...".into()
+                t("自动滚动采集中...", "Auto-scrolling...").into()
             } else {
-                "向下滚动页面即可实时拼接".into()
+                t("向下滚动页面即可实时拼接", "Scroll down to stitch in real time").into()
             },
             finished_auto: false,
         }));
@@ -115,7 +116,12 @@ impl ActiveScrollSession {
                                 s.sticky_top = st;
                                 s.sticky_bottom = sb;
                                 s.frames_appended += 1;
-                                s.last_status = format!("+{}px · 匹配 {:.0}%", delta_y, confidence * 100.0);
+                                s.last_status = format!(
+                                    "+{}px · {} {:.0}%",
+                                    delta_y,
+                                    t("匹配", "Match"),
+                                    confidence * 100.0
+                                );
                             }
                         }
                         StitchEvent::NoMovement => {
@@ -124,7 +130,11 @@ impl ActiveScrollSession {
                                 if idle_ticks >= 6 {
                                     auto_c.store(false, Ordering::Relaxed);
                                     if let Ok(mut s) = stats_c.lock() {
-                                        s.last_status = "已到达底部，可点击完成".into();
+                                        s.last_status = t(
+                                            "已到达底部，可点击完成",
+                                            "Reached bottom — click Done",
+                                        )
+                                        .into();
                                         s.finished_auto = true;
                                     }
                                 }
@@ -132,13 +142,18 @@ impl ActiveScrollSession {
                         }
                         StitchEvent::ReachedLimit => {
                             if let Ok(mut s) = stats_c.lock() {
-                                s.last_status = "已达最大拼接高度".into();
+                                s.last_status =
+                                    t("已达最大拼接高度", "Reached max stitch height").into();
                             }
                             break;
                         }
                         StitchEvent::IgnoredLowConfidence { best_score } => {
                             if let Ok(mut s) = stats_c.lock() {
-                                s.last_status = format!("请略微放慢滚动速度 ({:.0}%)", best_score * 100.0);
+                                s.last_status = format!(
+                                    "{} ({:.0}%)",
+                                    t("请略微放慢滚动速度", "Scroll slightly slower"),
+                                    best_score * 100.0
+                                );
                             }
                         }
                     }
@@ -174,7 +189,13 @@ impl ActiveScrollSession {
         let s = self.stats.lock().unwrap().clone();
         let auto_on = self.auto_scroll_flag.load(Ordering::Relaxed);
         let status = if s.sticky_top > 0 || s.sticky_bottom > 0 {
-            format!("{} · 去固定栏 T:{} B:{}", s.last_status, s.sticky_top, s.sticky_bottom)
+            format!(
+                "{} · {} T:{} B:{}",
+                s.last_status,
+                t("去固定栏", "Sticky"),
+                s.sticky_top,
+                s.sticky_bottom
+            )
         } else {
             s.last_status
         };
@@ -257,15 +278,24 @@ pub fn show_scroll_hud(ctx: &egui::Context, session: &ActiveScrollSession) -> Sc
                     ui.spacing_mut().item_spacing.y = 1.0;
                     ui.label(
                         egui::RichText::new(format!(
-                            "{}×{} px · 已拼 {} 段",
-                            stats.width, stats.total_height, stats.frames_appended
+                            "{}×{} px · {} {}",
+                            stats.width,
+                            stats.total_height,
+                            t("已拼", "Stitched"),
+                            stats.frames_appended
                         ))
                         .color(overlay_palette::TEXT_LIGHT_PRIMARY)
                         .strong()
                         .size(12.5),
                     );
                     let sticky_txt = if stats.sticky_top > 0 || stats.sticky_bottom > 0 {
-                        format!("{} · 去固定栏 T:{} B:{}", stats.last_status, stats.sticky_top, stats.sticky_bottom)
+                        format!(
+                            "{} · {} T:{} B:{}",
+                            stats.last_status,
+                            t("去固定栏", "Sticky"),
+                            stats.sticky_top,
+                            stats.sticky_bottom
+                        )
                     } else {
                         stats.last_status.clone()
                     };
@@ -277,13 +307,17 @@ pub fn show_scroll_hud(ctx: &egui::Context, session: &ActiveScrollSession) -> Sc
                 });
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if hud_btn(ui, "取消", Color32::from_rgb(46, 46, 52), overlay_palette::APPLE_RED) {
+                    if hud_btn(ui, t("取消", "Cancel"), Color32::from_rgb(46, 46, 52), overlay_palette::APPLE_RED) {
                         action = ScrollHudAction::Cancel;
                     }
-                    if hud_btn(ui, "完成", overlay_palette::APPLE_GREEN, Color32::WHITE) {
+                    if hud_btn(ui, t("完成", "Done"), overlay_palette::APPLE_GREEN, Color32::WHITE) {
                         action = ScrollHudAction::Finish;
                     }
-                    let auto_lbl = if auto_on { "自动滚:开" } else { "自动滚:关" };
+                    let auto_lbl = if auto_on {
+                        t("自动滚:开", "Auto: On")
+                    } else {
+                        t("自动滚:关", "Auto: Off")
+                    };
                     if hud_btn(
                         ui,
                         auto_lbl,

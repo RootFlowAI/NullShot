@@ -481,4 +481,7 @@ pub trait PlatformBackend: Send + Sync {
     ) -> bool {
         false
     }
+
+    /// Synchronizes active UI language to native OS HUD panels (e.g. macOS NSPanels).
+    fn set_ui_language(&self, _is_english: bool) {}
 }

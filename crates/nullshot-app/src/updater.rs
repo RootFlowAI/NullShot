@@ -1,3 +1,4 @@
+use crate::i18n::t;
 use serde::Deserialize;
 use std::sync::mpsc;
 
@@ -46,7 +47,9 @@ fn check_once() -> UpdateCheckState {
         .output();
 
     let Ok(output) = out else {
-        return UpdateCheckState::Error("无法连接更新服务".into());
+        return UpdateCheckState::Error(
+            t("无法连接更新服务", "Unable to reach update server").into(),
+        );
     };
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -55,11 +58,15 @@ fn check_once() -> UpdateCheckState {
                 latest: format!("v{CURRENT_VERSION}"),
             };
         }
-        return UpdateCheckState::Error("检查更新失败，请稍后重试".into());
+        return UpdateCheckState::Error(
+            t("检查更新失败，请稍后重试", "Update check failed, please retry").into(),
+        );
     }
 
     let Ok(rel) = serde_json::from_slice::<GhRelease>(&output.stdout) else {
-        return UpdateCheckState::Error("更新响应解析失败".into());
+        return UpdateCheckState::Error(
+            t("更新响应解析失败", "Failed to parse release response").into(),
+        );
     };
 
     if is_newer(&rel.tag_name, CURRENT_VERSION) {

@@ -1,4 +1,7 @@
 use crate::config::{ImageExportFormat, expand_filename};
+use crate::i18n::{
+    Lang, beautify_bg_label, current_lang, t, watermark_preset_desc, watermark_preset_name,
+};
 use crate::icons::{IconKind, draw_icon, tool_icon_button, tool_labeled_button};
 use crate::theme::{Appearance, Palette, mac_slider, mac_toggle, overlay_palette};
 use core_engine::{Annotation, BeautifyBackground, BeautifySettings, CaptureSession, ToolKind};
@@ -386,7 +389,13 @@ impl CaptureOverlayState {
         session.beautify = s.beautify.clone();
         s.session = Some(session);
         s.is_standalone_image = true;
-        s.toast = Some("图片已载入编辑器，可标注 / 防 AI 打码 / 美化 / 水印 / 复制或保存".into());
+        s.toast = Some(
+            t(
+                "图片已载入编辑器，可标注 / 防 AI 打码 / 美化 / 水印 / 复制或保存",
+                "Image loaded in editor — annotate, redact, beautify, watermark, copy or save",
+            )
+            .into(),
+        );
         s
     }
 
@@ -446,7 +455,7 @@ impl CaptureOverlayState {
                 true
             }
             Err(e) => {
-                self.toast = Some(format!("区域抓图失败: {e}"));
+                self.toast = Some(format!("{}: {e}", t("区域抓图失败", "Region capture failed")));
                 false
             }
         }
@@ -665,18 +674,24 @@ impl CaptureOverlayState {
             self.show_ocr_panel = true;
             if auto_copy && !self.ocr_text_joined.is_empty() {
                 let _ = platform.copy_text_to_clipboard(&self.ocr_text_joined);
-                self.toast = Some(format!("OCR 已瞬时提取 {count} 行并复制到剪贴板"));
+                self.toast = Some(match current_lang() {
+                    Lang::Zh => format!("OCR 已提取 {count} 行并复制到剪贴板"),
+                    Lang::En => format!("Extracted {count} lines & copied to clipboard"),
+                });
             } else if self.ocr_text_joined.is_empty() {
-                self.toast = Some("选区内未识别到文字".into());
+                self.toast = Some(t("选区内未识别到文字", "No text detected in selection").into());
             } else {
-                self.toast = Some(format!("OCR 已瞬时提取 {count} 行文字"));
+                self.toast = Some(match current_lang() {
+                    Lang::Zh => format!("OCR 已提取 {count} 行文字"),
+                    Lang::En => format!("Extracted {count} lines of text"),
+                });
             }
             return;
         }
         // If speculative OCR is already running on ANE, attach to it instead of launching a 2nd job!
         if self.speculative_ocr_in_flight && self.ocr_rx.is_some() {
             self.pending_full_ocr_ui = Some(auto_copy);
-            self.busy_status = Some("正在离线提取文字…".into());
+            self.busy_status = Some(t("正在离线提取文字…", "Extracting text offline…").into());
             self.toast = None;
             return;
         }
@@ -692,7 +707,7 @@ impl CaptureOverlayState {
         let capture_gen = self.capture_gen;
         let (tx, rx) = mpsc::channel();
         self.ocr_rx = Some(rx);
-        self.busy_status = Some("正在离线提取文字…".into());
+        self.busy_status = Some(t("正在离线提取文字…", "Extracting text offline…").into());
         self.toast = None;
 
         thread::spawn(move || {
@@ -738,7 +753,7 @@ impl CaptureOverlayState {
         let (tx, rx) = mpsc::channel();
         self.ocr_rx = Some(rx);
         self.speculative_ocr_in_flight = false;
-        self.busy_status = Some("正在极速扫描敏感信息…".into());
+        self.busy_status = Some(t("正在极速扫描敏感信息…", "Scanning for sensitive data…").into());
         self.toast = None;
 
         thread::spawn(move || {
@@ -761,7 +776,7 @@ impl CaptureOverlayState {
             return;
         };
         if hits.is_empty() {
-            self.toast = Some("未检测到敏感信息".into());
+            self.toast = Some(t("未检测到敏感信息", "No sensitive information detected").into());
             return;
         }
         let count = hits.len();
@@ -785,7 +800,10 @@ impl CaptureOverlayState {
             .map(|(k, v)| format!("{v} {k}"))
             .collect::<Vec<_>>()
             .join(" · ");
-        self.toast = Some(format!("已销毁 {count} 处敏感信息（{breakdown}，⌘Z 可撤销）"));
+        self.toast = Some(match current_lang() {
+            Lang::Zh => format!("已销毁 {count} 处敏感信息（{breakdown}，⌘Z 可撤销）"),
+            Lang::En => format!("Redacted {count} sensitive items ({breakdown}, ⌘Z to undo)"),
+        });
     }
 
     fn poll_async_ocr(
@@ -837,11 +855,17 @@ impl CaptureOverlayState {
                     self.show_ocr_panel = true;
                     if do_copy && !self.ocr_text_joined.is_empty() {
                         let _ = platform.copy_text_to_clipboard(&self.ocr_text_joined);
-                        self.toast = Some(format!("OCR 已提取 {count} 行并复制到剪贴板"));
+                        self.toast = Some(match current_lang() {
+                            Lang::Zh => format!("OCR 已提取 {count} 行并复制到剪贴板"),
+                            Lang::En => format!("Extracted {count} lines & copied to clipboard"),
+                        });
                     } else if self.ocr_text_joined.is_empty() {
-                        self.toast = Some("选区内未识别到文字".into());
+                        self.toast = Some(t("选区内未识别到文字", "No text detected in selection").into());
                     } else {
-                        self.toast = Some(format!("OCR 已提取 {count} 行文字"));
+                        self.toast = Some(match current_lang() {
+                            Lang::Zh => format!("OCR 已提取 {count} 行文字"),
+                            Lang::En => format!("Extracted {count} lines of text"),
+                        });
                     }
                 }
             }
@@ -1028,12 +1052,14 @@ pub fn show_capture_overlay(
                                 state.redaction_patches.remove(&r.nonce);
                             }
                             state.selected_annotation = None;
-                            state.toast = Some("已删除选中标注（⌘Z 可撤销）".into());
+                            state.toast = Some(
+                                t("已删除选中标注（⌘Z 可撤销）", "Annotation deleted (⌘Z to undo)").into(),
+                            );
                         }
                     }
                 }
             }
-            // Eyedropper shortcuts during live selection: Shift toggles HEX/RGB, C copies color under cursor!
+            // Eyedropper shortcuts during live selection: R toggles HEX/RGB, C copies color under cursor!
             if state.session.is_none() && !state.record_setup_mode {
                 if vp_ctx.input(|i| i.key_pressed(egui::Key::C) && !i.modifiers.command && !i.modifiers.ctrl) {
                     if let Some(pos) = vp_ctx.input(|i| i.pointer.hover_pos()) {
@@ -1044,7 +1070,7 @@ pub fn show_capture_overlay(
                                 format!("#{:02X}{:02X}{:02X}", rgba[0], rgba[1], rgba[2])
                             };
                             if platform.copy_text_to_clipboard(&txt).is_ok() {
-                                state.toast = Some(format!("已复制色值 {txt}"));
+                                state.toast = Some(format!("{} {txt}", t("已复制色值", "Copied color")));
                             }
                         }
                     }
@@ -1078,7 +1104,8 @@ pub fn show_capture_overlay(
                             if platform.copy_image_to_clipboard(&png).is_ok() {
                                 outcome = OverlayOutcome::CopiedToClipboard {
                                     message: format!(
-                                        "已复制无痕净图 ({}×{} px)",
+                                        "{} ({}×{} px)",
+                                        t("已复制无痕净图", "Copied clean PNG"),
                                         flat.width, flat.height
                                     ),
                                     image: flat,
@@ -1983,11 +2010,11 @@ pub fn show_capture_overlay(
                                 if tool_labeled_button(
                                     ui,
                                     IconKind::Rect,
-                                    "截图",
+                                    t("截图", "Capture"),
                                     state.intent == CaptureIntent::Standard,
                                     None,
                                     &p,
-                                    "单击吸附窗口或拖拽框选区域截图",
+                                    t("单击吸附窗口或拖拽框选区域截图", "Click to snap a window or drag to select region"),
                                 )
                                 .clicked()
                                 {
@@ -1996,11 +2023,11 @@ pub fn show_capture_overlay(
                                 if tool_labeled_button(
                                     ui,
                                     IconKind::ScrollCapture,
-                                    "滚动截图",
+                                    t("滚动截图", "Scroll"),
                                     state.intent == CaptureIntent::ScrollCapture,
                                     None,
                                     &p,
-                                    "框选区域后直接开始实时滚动长图拼接",
+                                    t("框选区域后直接开始实时滚动长图拼接", "Select a region to start scrolling capture"),
                                 )
                                 .clicked()
                                 {
@@ -2009,11 +2036,11 @@ pub fn show_capture_overlay(
                                 if tool_labeled_button(
                                     ui,
                                     IconKind::Record,
-                                    "录屏",
+                                    t("录屏", "Record"),
                                     matches!(state.intent, CaptureIntent::Record(_)),
                                     Some(overlay_palette::APPLE_RED),
                                     &p,
-                                    "框选区域后直接开始硬件加速录屏",
+                                    t("框选区域后直接开始硬件加速录屏", "Select a region to start screen recording"),
                                 )
                                 .clicked()
                                 {
@@ -2022,11 +2049,11 @@ pub fn show_capture_overlay(
                                 if tool_labeled_button(
                                     ui,
                                     IconKind::Ocr,
-                                    "提取文本",
+                                    t("提取文本", "OCR"),
                                     state.intent == CaptureIntent::QuickOcr,
                                     None,
                                     &p,
-                                    "框选区域后立即离线 OCR 并复制",
+                                    t("框选区域后立即离线 OCR 并复制", "Select a region to extract & copy text offline"),
                                 )
                                 .clicked()
                                 {
@@ -2059,11 +2086,11 @@ pub fn show_capture_overlay(
                             ui.horizontal(|ui| {
                                 let resp = ui.add(
                                     egui::TextEdit::singleline(&mut state.pending_text)
-                                        .hint_text("输入标注文字，回车确认")
+                                        .hint_text(t("输入标注文字，回车确认", "Type annotation text, press Enter"))
                                         .desired_width(190.0),
                                 );
                                 resp.request_focus();
-                                if ui.button("确认").clicked()
+                                if ui.button(t("确认", "Done")).clicked()
                                     || ui.input(|i| i.key_pressed(egui::Key::Enter))
                                 {
                                     let txt = state.pending_text.trim().to_string();
@@ -2136,7 +2163,7 @@ pub fn show_capture_overlay(
 
                                 // 1. Prominent Full-Width "开始录制" Primary Button
                                 let start_btn = egui::Button::new(
-                                    egui::RichText::new("开始录制")
+                                    egui::RichText::new(t("开始录制", "Start Recording"))
                                         .size(14.5)
                                         .strong()
                                         .color(Color32::WHITE),
@@ -2144,7 +2171,11 @@ pub fn show_capture_overlay(
                                 .fill(Color32::from_rgb(16, 68, 214))
                                 .corner_radius(CornerRadius::same(8))
                                 .min_size(Vec2::new(card_w - 32.0, 38.0));
-                                if ui.add(start_btn).on_hover_text("开始录制当前选区 (Enter)").clicked() {
+                                if ui
+                                    .add(start_btn)
+                                    .on_hover_text(t("开始录制当前选区 (Enter)", "Start recording selected area (Enter)"))
+                                    .clicked()
+                                {
                                     let disp_x = (win_origin.x - state.display.logical_x) + sel.left();
                                     let disp_y = (win_origin.y - state.display.logical_y) + sel.top();
                                     outcome = OverlayOutcome::StartRecord {
@@ -2169,7 +2200,7 @@ pub fn show_capture_overlay(
                                 ui.horizontal(|ui| {
                                     ui.add_space(4.0);
                                     ui.label(
-                                        egui::RichText::new("选择格式")
+                                        egui::RichText::new(t("选择格式", "Format"))
                                             .size(12.5)
                                             .color(p.text_secondary),
                                     );
@@ -2222,7 +2253,7 @@ pub fn show_capture_overlay(
                                         ui.painter(),
                                         spk_r,
                                         IconKind::Speaker,
-                                        "扬声器",
+                                        t("扬声器", "Audio"),
                                         spk_on,
                                         false,
                                         spk_resp.hovered(),
@@ -2230,9 +2261,9 @@ pub fn show_capture_overlay(
                                     );
                                     if spk_resp
                                         .on_hover_text(if is_mp4 {
-                                            "开关系统音频录制（扬声器）"
+                                            t("开关系统音频录制（扬声器）", "Toggle system audio recording")
                                         } else {
-                                            "GIF 格式不支持音频，请切换到 MP4"
+                                            t("GIF 格式不支持音频，请切换到 MP4", "GIF does not support audio; switch to MP4")
                                         })
                                         .clicked()
                                         && is_mp4
@@ -2248,13 +2279,16 @@ pub fn show_capture_overlay(
                                         ui.painter(),
                                         mic_r,
                                         IconKind::Mic,
-                                        "麦克风",
+                                        t("麦克风", "Mic"),
                                         mic_on,
                                         true,
                                         mic_resp.hovered() || state.record_setup_menu == RecordSetupMenu::Microphone,
                                         &p,
                                     );
-                                    let mic_resp = mic_resp.on_hover_text("左键开关麦克风；点击右侧下拉箭头选择设备");
+                                    let mic_resp = mic_resp.on_hover_text(t(
+                                        "左键开关麦克风；点击右侧下拉箭头选择设备",
+                                        "Click to toggle mic; click chevron to choose device",
+                                    ));
                                     if mic_resp.clicked() && is_mp4 {
                                         let clicked_chevron = mic_resp
                                             .interact_pointer_pos()
@@ -2282,13 +2316,16 @@ pub fn show_capture_overlay(
                                         ui.painter(),
                                         cam_r,
                                         IconKind::Camera,
-                                        "摄像头",
+                                        t("摄像头", "Camera"),
                                         cam_on,
                                         true,
                                         cam_resp.hovered() || state.record_setup_menu == RecordSetupMenu::Camera,
                                         &p,
                                     );
-                                    let cam_resp = cam_resp.on_hover_text("左键开关圆形摄像头画中画；点击右侧箭头选择摄像头");
+                                    let cam_resp = cam_resp.on_hover_text(t(
+                                        "左键开关圆形摄像头画中画；点击右侧箭头选择摄像头",
+                                        "Click to toggle camera PiP; click chevron to choose camera",
+                                    ));
                                     if cam_resp.clicked() && is_mp4 {
                                         let clicked_chevron = cam_resp
                                             .interact_pointer_pos()
@@ -2317,13 +2354,19 @@ pub fn show_capture_overlay(
                                         ui.painter(),
                                         ms_r,
                                         IconKind::CursorClick,
-                                        "鼠标设置",
+                                        t("鼠标设置", "Mouse"),
                                         mouse_on,
                                         true,
                                         ms_resp.hovered() || state.record_setup_menu == RecordSetupMenu::Mouse,
                                         &p,
                                     );
-                                    if ms_resp.on_hover_text("配置录制时是否显示鼠标指针与点击光圈").clicked() {
+                                    if ms_resp
+                                        .on_hover_text(t(
+                                            "配置录制时是否显示鼠标指针与点击光圈",
+                                            "Configure cursor, click ripples, keystrokes & countdown",
+                                        ))
+                                        .clicked()
+                                    {
                                         state.record_setup_menu =
                                             if state.record_setup_menu == RecordSetupMenu::Mouse {
                                                 RecordSetupMenu::None
@@ -2368,7 +2411,7 @@ pub fn show_capture_overlay(
                                     match state.record_setup_menu {
                                         RecordSetupMenu::Microphone => {
                                             ui.horizontal(|ui| {
-                                                ui.label(egui::RichText::new("启用麦克风").size(12.0).color(p.text_primary));
+                                                ui.label(egui::RichText::new(t("启用麦克风", "Enable Microphone")).size(12.0).color(p.text_primary));
                                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                                     if mac_toggle(ui, &mut state.record_setup.capture_microphone, &p).changed()
                                                         && state.record_setup.capture_microphone
@@ -2379,7 +2422,7 @@ pub fn show_capture_overlay(
                                             });
                                             ui.separator();
                                             if state.available_mics.is_empty() {
-                                                ui.label(egui::RichText::new("未检测到麦克风设备").size(11.5).color(p.text_muted));
+                                                ui.label(egui::RichText::new(t("未检测到麦克风设备", "No microphone detected")).size(11.5).color(p.text_muted));
                                             } else {
                                                 for dev in &state.available_mics {
                                                     let selected = state.record_setup.microphone_device_id.as_deref()
@@ -2401,7 +2444,7 @@ pub fn show_capture_overlay(
                                         }
                                         RecordSetupMenu::Camera => {
                                             ui.horizontal(|ui| {
-                                                ui.label(egui::RichText::new("启用圆形画中画摄像头").size(12.0).color(p.text_primary));
+                                                ui.label(egui::RichText::new(t("启用圆形画中画摄像头", "Enable Camera PiP")).size(12.0).color(p.text_primary));
                                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                                     if mac_toggle(ui, &mut state.record_setup.capture_camera, &p).changed()
                                                         && state.record_setup.capture_camera
@@ -2412,8 +2455,8 @@ pub fn show_capture_overlay(
                                             });
                                             ui.separator();
                                             ui.horizontal(|ui| {
-                                                ui.label(egui::RichText::new("大小").size(11.5).color(p.text_secondary));
-                                                for (lbl, val) in [("小", 0.17f32), ("中", 0.24f32), ("大", 0.35f32)] {
+                                                ui.label(egui::RichText::new(t("大小", "Size")).size(11.5).color(p.text_secondary));
+                                                for (lbl, val) in [(t("小", "S"), 0.17f32), (t("中", "M"), 0.24f32), (t("大", "L"), 0.35f32)] {
                                                     let on = (state.record_setup.camera_pip_scale - val).abs() < 0.03;
                                                     let b = egui::Button::new(
                                                         egui::RichText::new(lbl)
@@ -2434,13 +2477,16 @@ pub fn show_capture_overlay(
                                                 state.record_setup.camera_pip_scale = pct as f32 / 100.0;
                                             });
                                             ui.label(
-                                                egui::RichText::new("录制中也可在圆圈上滚轮缩放 / 拖动位置")
-                                                    .size(10.0)
-                                                    .color(p.text_muted),
+                                                egui::RichText::new(t(
+                                                    "录制中也可在圆圈上滚轮缩放 / 拖动位置",
+                                                    "Scroll to resize or drag the bubble while recording",
+                                                ))
+                                                .size(10.0)
+                                                .color(p.text_muted),
                                             );
                                             ui.separator();
                                             if state.available_cameras.is_empty() {
-                                                ui.label(egui::RichText::new("未检测到摄像头设备").size(11.5).color(p.text_muted));
+                                                ui.label(egui::RichText::new(t("未检测到摄像头设备", "No camera detected")).size(11.5).color(p.text_muted));
                                             } else {
                                                 for dev in &state.available_cameras {
                                                     let selected = state.record_setup.camera_device_id.as_deref()
@@ -2462,29 +2508,29 @@ pub fn show_capture_overlay(
                                         }
                                         RecordSetupMenu::Mouse => {
                                             ui.horizontal(|ui| {
-                                                ui.label(egui::RichText::new("显示鼠标指针").size(12.0).color(p.text_primary));
+                                                ui.label(egui::RichText::new(t("显示鼠标指针", "Show Cursor")).size(12.0).color(p.text_primary));
                                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                                     mac_toggle(ui, &mut state.record_setup.show_cursor, &p);
                                                 });
                                             });
                                             ui.add_space(6.0);
                                             ui.horizontal(|ui| {
-                                                ui.label(egui::RichText::new("显示点击光圈动画").size(12.0).color(p.text_primary));
+                                                ui.label(egui::RichText::new(t("显示点击光圈动画", "Show Click Ripples")).size(12.0).color(p.text_primary));
                                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                                     mac_toggle(ui, &mut state.record_setup.show_mouse_clicks, &p);
                                                 });
                                             });
                                             ui.add_space(6.0);
                                             ui.horizontal(|ui| {
-                                                ui.label(egui::RichText::new("显示按键提示 (HUD)").size(12.0).color(p.text_primary));
+                                                ui.label(egui::RichText::new(t("显示按键提示 (HUD)", "Show Keystrokes (HUD)")).size(12.0).color(p.text_primary));
                                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                                     mac_toggle(ui, &mut state.record_setup.show_keystrokes, &p);
                                                 });
                                             });
                                             ui.separator();
                                             ui.horizontal(|ui| {
-                                                ui.label(egui::RichText::new("录前倒计时").size(11.5).color(p.text_secondary));
-                                                for (lbl, secs) in [("无", 0u8), ("3s", 3), ("5s", 5)] {
+                                                ui.label(egui::RichText::new(t("录前倒计时", "Countdown")).size(11.5).color(p.text_secondary));
+                                                for (lbl, secs) in [(t("无", "Off"), 0u8), ("3s", 3), ("5s", 5)] {
                                                     let on = state.record_setup.countdown_secs == secs;
                                                     let b = egui::Button::new(
                                                         egui::RichText::new(lbl)
@@ -2562,18 +2608,18 @@ pub fn show_capture_overlay(
                                         p.text_muted
                                     },
                                 );
-                                let _ = grip_resp.on_hover_text("拖拽移动工具栏");
+                                let _ = grip_resp.on_hover_text(t("拖拽移动工具栏", "Drag to move toolbar"));
 
                                 // Group 1: Annotations
                                 for (icon, tool, tip) in [
-                                    (IconKind::Rect, ToolKind::Rect, "矩形框"),
-                                    (IconKind::Ellipse, ToolKind::Ellipse, "圆形 / 椭圆"),
-                                    (IconKind::Line, ToolKind::Line, "直线"),
-                                    (IconKind::Arrow, ToolKind::Arrow, "箭头"),
-                                    (IconKind::Brush, ToolKind::Freehand, "画笔"),
-                                    (IconKind::Highlighter, ToolKind::Highlighter, "荧光笔（半透明高亮）"),
-                                    (IconKind::Text, ToolKind::Text, "文字标注"),
-                                    (IconKind::StepTag, ToolKind::StepTag, "序号标签"),
+                                    (IconKind::Rect, ToolKind::Rect, t("矩形框", "Rectangle")),
+                                    (IconKind::Ellipse, ToolKind::Ellipse, t("圆形 / 椭圆", "Ellipse")),
+                                    (IconKind::Line, ToolKind::Line, t("直线", "Line")),
+                                    (IconKind::Arrow, ToolKind::Arrow, t("箭头", "Arrow")),
+                                    (IconKind::Brush, ToolKind::Freehand, t("画笔", "Pen")),
+                                    (IconKind::Highlighter, ToolKind::Highlighter, t("荧光笔（半透明高亮）", "Highlighter")),
+                                    (IconKind::Text, ToolKind::Text, t("文字标注", "Text")),
+                                    (IconKind::StepTag, ToolKind::StepTag, t("序号标签", "Step Number")),
                                 ] {
                                     if tool_icon_button(ui, icon, state.active_tool == tool, true, &p, tip).clicked() {
                                         state.active_tool = if state.active_tool == tool {
@@ -2597,7 +2643,7 @@ pub fn show_capture_overlay(
                                     state.active_tool == ToolKind::FakeMosaic,
                                     true,
                                     &p,
-                                    "防 AI 伪马赛克（零互信息随机色块）",
+                                    t("防 AI 伪马赛克（零互信息随机色块）", "Anti-AI Fake Mosaic (zero mutual information)"),
                                 )
                                 .clicked()
                                 {
@@ -2610,7 +2656,7 @@ pub fn show_capture_overlay(
                                     state.active_tool == ToolKind::SmartErase,
                                     true,
                                     &p,
-                                    "防 AI 无痕擦除（外围背景色重构）",
+                                    t("防 AI 无痕擦除（外围背景色重构）", "Anti-AI Smart Erase (edge background fill)"),
                                 )
                                 .clicked()
                                 {
@@ -2626,7 +2672,7 @@ pub fn show_capture_overlay(
                                     ),
                                     true,
                                     &p,
-                                    "防 AI 硬遮盖 / 语义斜纹",
+                                    t("防 AI 硬遮盖 / 语义斜纹", "Anti-AI Solid / Hatched Mask"),
                                 )
                                 .clicked()
                                 {
@@ -2639,7 +2685,10 @@ pub fn show_capture_overlay(
                                     state.busy_status.is_some(),
                                     state.busy_status.is_none(),
                                     &p,
-                                    "一键极速扫描敏感信息并自动防 AI 打码 (Key/手机/邮箱/IP)",
+                                    t(
+                                        "一键极速扫描敏感信息并自动防 AI 打码 (Key/手机/邮箱/IP)",
+                                        "One-Click Auto-Redact Sensitive Info (Keys, Phones, Emails, IPs)",
+                                    ),
                                 )
                                 .clicked()
                                 {
@@ -2655,7 +2704,10 @@ pub fn show_capture_overlay(
                                     wm_active,
                                     true,
                                     &p,
-                                    "抗 AI 明暗双水印 / 局部盖印 / EXIF 底栏 / 隐形溯源",
+                                    t(
+                                        "抗 AI 明暗双水印 / 局部盖印 / EXIF 底栏 / 隐形溯源",
+                                        "Anti-AI Visible & Invisible Watermark",
+                                    ),
                                 )
                                 .clicked()
                                 {
@@ -2670,7 +2722,10 @@ pub fn show_capture_overlay(
                                     state.show_beautify_panel || state.beautify.enabled,
                                     true,
                                     &p,
-                                    "一键美化外壳（渐变背景 + 圆角 + 柔和阴影）",
+                                    t(
+                                        "一键美化外壳（渐变背景 + 圆角 + 柔和阴影）",
+                                        "Beautify Frame (Gradient Backdrop + Rounded Corners + Shadow)",
+                                    ),
                                 )
                                 .clicked()
                                 {
@@ -2680,7 +2735,7 @@ pub fn show_capture_overlay(
                                         state.beautify.enabled = true;
                                     }
                                 }
-                                if tool_icon_button(ui, IconKind::Pin, false, true, &p, "贴图到屏幕置顶 (Pin)").clicked() {
+                                if tool_icon_button(ui, IconKind::Pin, false, true, &p, t("贴图到屏幕置顶 (Pin)", "Pin on Screen")).clicked() {
                                     if let Some(img_rect) = img_rect_opt {
                                         let crop = state.current_crop_physical(img_rect);
                                         if let Some(session) = &mut state.session {
@@ -2696,7 +2751,7 @@ pub fn show_capture_overlay(
                                         }
                                     }
                                 }
-                                if tool_icon_button(ui, IconKind::QrCode, false, true, &p, "二维码 / 条码识别").clicked() {
+                                if tool_icon_button(ui, IconKind::QrCode, false, true, &p, t("二维码 / 条码识别", "Scan QR / Barcode")).clicked() {
                                     if let Some(session) = &state.session {
                                         match platform.detect_barcodes(&session.base_image) {
                                             Ok(codes) if !codes.is_empty() => {
@@ -2707,10 +2762,14 @@ pub fn show_capture_overlay(
                                                     .join("\n");
                                                 let _ = platform.copy_text_to_clipboard(&joined);
                                                 state.barcode_summary = Some(joined);
-                                                state.toast = Some("已识别二维码并复制到剪贴板".into());
+                                                state.toast = Some(
+                                                    t("已识别二维码并复制到剪贴板", "QR code decoded & copied to clipboard").into(),
+                                                );
                                             }
                                             _ => {
-                                                state.toast = Some("选区内未检测到二维码".into());
+                                                state.toast = Some(
+                                                    t("选区内未检测到二维码", "No QR / barcode found in selection").into(),
+                                                );
                                             }
                                         }
                                     }
@@ -2722,11 +2781,11 @@ pub fn show_capture_overlay(
                                 if tool_labeled_button(
                                     ui,
                                     IconKind::Ocr,
-                                    "提取文本",
+                                    t("提取文本", "OCR"),
                                     state.show_ocr_panel,
                                     None,
                                     &p,
-                                    "离线 OCR 文本提取 (Apple Vision)",
+                                    t("离线 OCR 文本提取 (Apple Vision)", "Offline OCR Text Extraction (Apple Vision)"),
                                 )
                                 .clicked()
                                 {
@@ -2740,11 +2799,11 @@ pub fn show_capture_overlay(
                                     if tool_labeled_button(
                                         ui,
                                         IconKind::ScrollCapture,
-                                        "滚动",
+                                        t("滚动", "Scroll"),
                                         false,
                                         None,
                                         &p,
-                                        "从当前选区开始实时滚动长截图",
+                                        t("从当前选区开始实时滚动长截图", "Start scrolling capture from selection"),
                                     )
                                     .clicked()
                                     {
@@ -2762,11 +2821,14 @@ pub fn show_capture_overlay(
                                     if tool_labeled_button(
                                         ui,
                                         IconKind::Record,
-                                        "录屏",
+                                        t("录屏", "Record"),
                                         false,
                                         Some(overlay_palette::APPLE_RED),
                                         &p,
-                                        "进入录屏准备面板（可配置 MP4/GIF、扬声器、麦克风、摄像头与鼠标）",
+                                        t(
+                                            "进入录屏准备面板（可配置 MP4/GIF、扬声器、麦克风、摄像头与鼠标）",
+                                            "Open recording setup (MP4/GIF, Audio, Mic, Camera, Mouse)",
+                                        ),
                                     )
                                     .clicked()
                                     {
@@ -2785,17 +2847,17 @@ pub fn show_capture_overlay(
                                 toolbar_divider(ui, &p);
 
                                 // Group 4: Undo, Redo, Save, Cancel, Confirm
-                                if tool_icon_button(ui, IconKind::Undo, false, can_undo, &p, "撤销 (⌘Z)").clicked() {
+                                if tool_icon_button(ui, IconKind::Undo, false, can_undo, &p, t("撤销 (⌘Z)", "Undo (⌘Z)")).clicked() {
                                     if let Some(session) = &mut state.session {
                                         session.undo();
                                     }
                                 }
-                                if tool_icon_button(ui, IconKind::Redo, false, can_redo, &p, "重做 (⌘⇧Z)").clicked() {
+                                if tool_icon_button(ui, IconKind::Redo, false, can_redo, &p, t("重做 (⌘⇧Z)", "Redo (⌘⇧Z)")).clicked() {
                                     if let Some(session) = &mut state.session {
                                         session.redo();
                                     }
                                 }
-                                if tool_icon_button(ui, IconKind::Save, false, true, &p, "保存无痕净图").clicked() {
+                                if tool_icon_button(ui, IconKind::Save, false, true, &p, t("保存无痕净图", "Save Clean Image")).clicked() {
                                     if let Some(img_rect) = img_rect_opt {
                                         let crop = state.current_crop_physical(img_rect);
                                         if let Some(session) = &mut state.session {
@@ -2828,10 +2890,10 @@ pub fn show_capture_overlay(
                                         }
                                     }
                                 }
-                                if tool_icon_button(ui, IconKind::Cancel, false, true, &p, "取消 (Esc)").clicked() {
+                                if tool_icon_button(ui, IconKind::Cancel, false, true, &p, t("取消 (Esc)", "Cancel (Esc)")).clicked() {
                                     outcome = OverlayOutcome::Cancelled;
                                 }
-                                if tool_icon_button(ui, IconKind::Confirm, false, true, &p, "复制无痕净图 (Enter)").clicked() {
+                                if tool_icon_button(ui, IconKind::Confirm, false, true, &p, t("复制无痕净图 (Enter)", "Copy Clean Image (Enter)")).clicked() {
                                     if let Some(img_rect) = img_rect_opt {
                                         let crop = state.current_crop_physical(img_rect);
                                         if let Some(session) = &mut state.session {
@@ -2841,7 +2903,8 @@ pub fn show_capture_overlay(
                                                 if platform.copy_image_to_clipboard(&png).is_ok() {
                                                     outcome = OverlayOutcome::CopiedToClipboard {
                                                         message: format!(
-                                                            "已复制无痕净图 ({}×{} px)",
+                                                            "{} ({}×{} px)",
+                                                            t("已复制无痕净图", "Copied clean PNG"),
                                                             flat.width, flat.height
                                                         ),
                                                         image: flat,
@@ -2872,11 +2935,11 @@ pub fn show_capture_overlay(
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 5.0;
                                     for (lbl, tool, mode) in [
-                                        ("伪马赛克", ToolKind::FakeMosaic, RedactionMode::FakeMosaic),
-                                        ("无痕擦除", ToolKind::SmartErase, RedactionMode::SmartErase),
-                                        ("伪磨砂", ToolKind::FrostedNoise, RedactionMode::FrostedNoise),
-                                        ("语义斜纹", ToolKind::SemanticMask, RedactionMode::SemanticMask),
-                                        ("纯色", ToolKind::SolidRedact, RedactionMode::SolidBlock),
+                                        (t("伪马赛克", "Fake Mosaic"), ToolKind::FakeMosaic, RedactionMode::FakeMosaic),
+                                        (t("无痕擦除", "Smart Erase"), ToolKind::SmartErase, RedactionMode::SmartErase),
+                                        (t("伪磨砂", "Frosted"), ToolKind::FrostedNoise, RedactionMode::FrostedNoise),
+                                        (t("语义斜纹", "Hatched"), ToolKind::SemanticMask, RedactionMode::SemanticMask),
+                                        (t("纯色", "Solid"), ToolKind::SolidRedact, RedactionMode::SolidBlock),
                                     ] {
                                         let active = state.active_tool == tool;
                                         if sub_pill_chip(ui, lbl, active, &p) {
@@ -2887,11 +2950,11 @@ pub fn show_capture_overlay(
 
                                     toolbar_divider(ui, &p);
 
-                                    ui.label(egui::RichText::new("防漏字").size(11.5).color(p.text_secondary));
+                                    ui.label(egui::RichText::new(t("防漏字", "Snap")).size(11.5).color(p.text_secondary));
                                     mac_toggle(ui, &mut state.redact_settings.snap_to_ocr, &p);
 
                                     ui.add_space(4.0);
-                                    ui.label(egui::RichText::new("长度扰动").size(11.5).color(p.text_secondary));
+                                    ui.label(egui::RichText::new(t("长度扰动", "Jitter")).size(11.5).color(p.text_secondary));
                                     let mut jitter_on = state.redact_settings.length_jitter_px > 0;
                                     if mac_toggle(ui, &mut jitter_on, &p).changed() {
                                         state.redact_settings.length_jitter_px = if jitter_on { 16 } else { 0 };
@@ -3028,14 +3091,14 @@ pub fn show_capture_overlay(
                                 ui.set_width(panel_w - 24.0);
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        egui::RichText::new("截图美化外壳")
+                                        egui::RichText::new(t("截图美化外壳", "Beautify Frame"))
                                             .size(12.5)
                                             .strong()
                                             .color(p.text_primary),
                                     );
                                     mac_toggle(ui, &mut state.beautify.enabled, &p);
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if ui.small_button("收起").clicked() {
+                                        if ui.small_button(t("收起", "Close")).clicked() {
                                             state.show_beautify_panel = false;
                                         }
                                     });
@@ -3045,7 +3108,7 @@ pub fn show_capture_overlay(
                                     ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
                                     for bg in BeautifyBackground::ALL {
                                         let active = state.beautify.background == bg;
-                                        if sub_pill_chip(ui, bg.label(), active, &p) {
+                                        if sub_pill_chip(ui, beautify_bg_label(bg), active, &p) {
                                             state.beautify.background = bg;
                                             state.beautify.enabled = true;
                                         }
@@ -3053,21 +3116,21 @@ pub fn show_capture_overlay(
                                 });
                                 ui.add_space(6.0);
                                 ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new("留白").size(11.5).color(p.text_secondary));
+                                    ui.label(egui::RichText::new(t("留白", "Padding")).size(11.5).color(p.text_secondary));
                                     let mut pad = state.beautify.padding_px as i32;
                                     mac_slider(ui, &mut pad, 16, 120, " px", &p);
                                     state.beautify.padding_px = pad.max(16) as u32;
                                 });
                                 ui.add_space(4.0);
                                 ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new("圆角").size(11.5).color(p.text_secondary));
+                                    ui.label(egui::RichText::new(t("圆角", "Radius")).size(11.5).color(p.text_secondary));
                                     let mut rad = state.beautify.corner_radius as i32;
                                     mac_slider(ui, &mut rad, 0, 32, " px", &p);
                                     state.beautify.corner_radius = rad.max(0) as u32;
                                 });
                                 ui.add_space(4.0);
                                 ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new("阴影").size(11.5).color(p.text_secondary));
+                                    ui.label(egui::RichText::new(t("阴影", "Shadow")).size(11.5).color(p.text_secondary));
                                     let mut sh = (state.beautify.shadow_strength * 100.0).round() as i32;
                                     mac_slider(ui, &mut sh, 0, 80, "%", &p);
                                     state.beautify.shadow_strength = sh as f32 / 100.0;
@@ -3103,36 +3166,42 @@ pub fn show_capture_overlay(
                                 ui.set_width(panel_w - 24.0);
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        egui::RichText::new("抗 AI 水印与隐形溯源")
+                                        egui::RichText::new(t("抗 AI 水印与隐形溯源", "Anti-AI Watermark & Trace"))
                                             .size(12.5)
                                             .strong()
                                             .color(p.text_primary),
                                     );
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if ui.small_button("收起").clicked() {
+                                        if ui.small_button(t("收起", "Close")).clicked() {
                                             state.show_watermark_panel = false;
                                         }
                                     });
                                 });
                                 ui.add_space(6.0);
 
-                                // Quick 5 presets
+                                // Quick 6 presets
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
                                     for preset in builtin_presets() {
                                         let active = state.watermark.active_preset_id == preset.id
                                             && (state.watermark.visible_enabled == preset.visible_enabled
                                                 && state.watermark.blind_enabled == preset.blind_enabled);
+                                        let pname = watermark_preset_name(&preset.id, &preset.name);
+                                        let pdesc = watermark_preset_desc(&preset.id, &preset.description);
                                         let btn = egui::Button::new(
-                                            egui::RichText::new(&preset.name)
+                                            egui::RichText::new(pname)
                                                 .size(11.0)
                                                 .color(if active { Color32::WHITE } else { p.text_primary }),
                                         )
                                         .fill(if active { p.accent } else { p.track_bg })
                                         .corner_radius(CornerRadius::same(6));
-                                        if ui.add(btn).on_hover_text(&preset.description).clicked() {
+                                        if ui.add(btn).on_hover_text(pdesc).clicked() {
                                             state.watermark.apply_preset(&preset);
-                                            state.toast = Some(format!("已应用水印预设：{}", preset.name));
+                                            state.toast = Some(format!(
+                                                "{}: {}",
+                                                t("已应用水印预设", "Applied watermark preset"),
+                                                pname
+                                            ));
                                         }
                                     }
                                 });
@@ -3140,28 +3209,45 @@ pub fn show_capture_overlay(
 
                                 // Visible & Blind dual switches
                                 ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new("明水印").size(11.5).color(p.text_secondary));
+                                    ui.label(egui::RichText::new(t("明水印", "Visible")).size(11.5).color(p.text_secondary));
                                     mac_toggle(ui, &mut state.watermark.visible_enabled, &p);
                                     ui.add_space(10.0);
-                                    ui.label(egui::RichText::new("暗水印(防泄密)").size(11.5).color(p.text_secondary));
+                                    ui.label(egui::RichText::new(t("暗水印(防泄密)", "Blind Trace")).size(11.5).color(p.text_secondary));
                                     mac_toggle(ui, &mut state.watermark.blind_enabled, &p);
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         let is_reg = state.active_tool == ToolKind::RegionWatermark;
                                         let btn = egui::Button::new(
-                                            egui::RichText::new(if is_reg { "框选盖印中" } else { "框选区域盖印" })
-                                                .size(11.0)
-                                                .color(if is_reg { Color32::WHITE } else { p.text_primary }),
+                                            egui::RichText::new(if is_reg {
+                                                t("框选盖印中", "Stamping…")
+                                            } else {
+                                                t("框选区域盖印", "Region Stamp")
+                                            })
+                                            .size(11.0)
+                                            .color(if is_reg { Color32::WHITE } else { p.text_primary }),
                                         )
                                         .fill(if is_reg { Color32::from_rgb(124, 58, 237) } else { p.track_bg })
                                         .corner_radius(CornerRadius::same(6));
-                                        if ui.add(btn).on_hover_text("直接在截图上拖框，只在局部区域（如证件/合同）盖印").clicked() {
+                                        if ui
+                                            .add(btn)
+                                            .on_hover_text(t(
+                                                "直接在截图上拖框，只在局部区域（如证件/合同）盖印",
+                                                "Drag on the image to stamp a local region only",
+                                            ))
+                                            .clicked()
+                                        {
                                             state.active_tool = if is_reg {
                                                 ToolKind::Select
                                             } else {
                                                 ToolKind::RegionWatermark
                                             };
                                             if state.active_tool == ToolKind::RegionWatermark {
-                                                state.toast = Some("在截图上拖拽框选即可局部盖印（⌘Z 可撤销）".into());
+                                                state.toast = Some(
+                                                    t(
+                                                        "在截图上拖拽框选即可局部盖印（⌘Z 可撤销）",
+                                                        "Drag a rectangle on the image to stamp locally (⌘Z to undo)",
+                                                    )
+                                                    .into(),
+                                                );
                                             }
                                         }
                                     });
@@ -3171,10 +3257,10 @@ pub fn show_capture_overlay(
                                 // Style selector
                                 ui.horizontal(|ui| {
                                     for (label, style) in [
-                                        ("文字平铺", WatermarkStyle::AntiAiTiled),
-                                        ("PNG 图片", WatermarkStyle::ImageWatermark),
-                                        ("角标", WatermarkStyle::CornerStamp),
-                                        ("EXIF 底栏", WatermarkStyle::FooterFrame),
+                                        (t("文字平铺", "Tiled"), WatermarkStyle::AntiAiTiled),
+                                        (t("PNG 图片", "PNG"), WatermarkStyle::ImageWatermark),
+                                        (t("角标", "Corner"), WatermarkStyle::CornerStamp),
+                                        (t("EXIF 底栏", "EXIF Bar"), WatermarkStyle::FooterFrame),
                                     ] {
                                         let on = state.watermark.style == style;
                                         let b = egui::Button::new(
@@ -3191,7 +3277,14 @@ pub fn show_capture_overlay(
                                     }
                                     if state.watermark.style == WatermarkStyle::FooterFrame {
                                         let is_dark = state.watermark.footer_theme == FooterTheme::Dark;
-                                        if ui.small_button(if is_dark { "深色栏" } else { "浅色栏" }).clicked() {
+                                        if ui
+                                            .small_button(if is_dark {
+                                                t("深色栏", "Dark")
+                                            } else {
+                                                t("浅色栏", "Light")
+                                            })
+                                            .clicked()
+                                        {
                                             state.watermark.footer_theme = if is_dark {
                                                 FooterTheme::Light
                                             } else {
@@ -3200,7 +3293,14 @@ pub fn show_capture_overlay(
                                         }
                                     } else if state.watermark.style == WatermarkStyle::ImageWatermark {
                                         let is_tiled = state.watermark.image_layout == ImageWatermarkLayout::Tiled;
-                                        if ui.small_button(if is_tiled { "平铺" } else { "单图" }).clicked() {
+                                        if ui
+                                            .small_button(if is_tiled {
+                                                t("平铺", "Tiled")
+                                            } else {
+                                                t("单图", "Single")
+                                            })
+                                            .clicked()
+                                        {
                                             state.watermark.image_layout = if is_tiled {
                                                 ImageWatermarkLayout::Single
                                             } else {
@@ -3214,15 +3314,15 @@ pub fn show_capture_overlay(
                                 // Inline text template OR PNG image scale row
                                 if state.watermark.style == WatermarkStyle::ImageWatermark {
                                     ui.horizontal(|ui| {
-                                        ui.label(egui::RichText::new("大小").size(11.5).color(p.text_secondary));
+                                        ui.label(egui::RichText::new(t("大小", "Scale")).size(11.5).color(p.text_secondary));
                                         let mut sc = (state.watermark.logo_scale * 100.0).round() as i32;
                                         mac_slider(ui, &mut sc, 25, 250, "%", &p);
                                         state.watermark.logo_scale = sc as f32 / 100.0;
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            if ui.small_button("上传 PNG…").clicked() {
+                                            if ui.small_button(t("上传 PNG…", "Upload PNG…")).clicked() {
                                                 if let Some(path) = rfd::FileDialog::new()
-                                                    .set_title("选择 PNG 水印图片")
-                                                    .add_filter("PNG / 图片", &["png", "jpg", "jpeg"])
+                                                    .set_title(t("选择 PNG 水印图片", "Select PNG Watermark Image"))
+                                                    .add_filter(t("PNG / 图片", "PNG / Image"), &["png", "jpg", "jpeg"])
                                                     .pick_file()
                                                 {
                                                     state.watermark.logo_path = Some(path);
@@ -3233,27 +3333,30 @@ pub fn show_capture_overlay(
                                     });
                                 } else {
                                     ui.horizontal(|ui| {
-                                        ui.label(egui::RichText::new("文案").size(11.5).color(p.text_secondary));
+                                        ui.label(egui::RichText::new(t("文案", "Text")).size(11.5).color(p.text_secondary));
                                         ui.add(
                                             egui::TextEdit::singleline(&mut state.watermark.text_template)
                                                 .desired_width(292.0)
-                                                .hint_text("支持 {{user}} {{date}} {{time}} {{window}} {{id}}"),
+                                                .hint_text(t(
+                                                    "支持 {{user}} {{date}} {{time}} {{window}} {{id}}",
+                                                    "Vars: {{user}} {{date}} {{time}} {{window}} {{id}}",
+                                                )),
                                         );
                                     });
                                 }
                                 ui.add_space(5.0);
                                 ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new("透明度").size(11.5).color(p.text_secondary));
+                                    ui.label(egui::RichText::new(t("透明度", "Opacity")).size(11.5).color(p.text_secondary));
                                     let mut pct = (state.watermark.opacity * 100.0).round() as i32;
                                     mac_slider(ui, &mut pct, 8, 100, "%", &p);
                                     state.watermark.opacity = pct as f32 / 100.0;
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         if state.watermark.style != WatermarkStyle::ImageWatermark
-                                            && ui.small_button("上传 PNG…").clicked()
+                                            && ui.small_button(t("上传 PNG…", "Upload PNG…")).clicked()
                                         {
                                             if let Some(path) = rfd::FileDialog::new()
-                                                .set_title("选择 PNG 水印图片")
-                                                .add_filter("PNG / 图片", &["png", "jpg", "jpeg"])
+                                                .set_title(t("选择 PNG 水印图片", "Select PNG Watermark Image"))
+                                                .add_filter(t("PNG / 图片", "PNG / Image"), &["png", "jpg", "jpeg"])
                                                 .pick_file()
                                             {
                                                 state.watermark.logo_path = Some(path);
@@ -3271,24 +3374,24 @@ pub fn show_capture_overlay(
         // OCR Floating Result Drawer
         if state.show_ocr_panel {
             let line_count = state.session.as_ref().map_or(0, |s| s.ocr_blocks.len());
-            egui::Window::new("离线 OCR 文本提取")
+            egui::Window::new(t("离线 OCR 文本提取", "Offline OCR Text"))
                 .default_pos(Pos2::new(28.0, 48.0))
                 .default_size(Vec2::new(360.0, 280.0))
                 .collapsible(false)
                 .show(&vp_ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!("Apple Vision · 共 {line_count} 行"))
-                                .size(12.0)
-                                .color(p.text_secondary),
-                        );
+                        let ocr_sub = match current_lang() {
+                            Lang::Zh => format!("Apple Vision · 共 {line_count} 行"),
+                            Lang::En => format!("Apple Vision · {line_count} lines"),
+                        };
+                        ui.label(egui::RichText::new(ocr_sub).size(12.0).color(p.text_secondary));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("关闭").clicked() {
+                            if ui.button(t("关闭", "Close")).clicked() {
                                 state.show_ocr_panel = false;
                             }
-                            if ui.button("复制全部").clicked() {
+                            if ui.button(t("复制全部", "Copy All")).clicked() {
                                 let _ = platform.copy_text_to_clipboard(&state.ocr_text_joined);
-                                state.toast = Some("已复制全部 OCR 文本".into());
+                                state.toast = Some(t("已复制全部 OCR 文本", "Copied all OCR text").into());
                             }
                         });
                     });
@@ -3691,7 +3794,12 @@ fn draw_pixel_loupe(
     painter.text(
         Pos2::new(card.left() + 8.0, info_y + 20.0),
         egui::Align2::LEFT_TOP,
-        format!("({},{})  C复制 · R切换", disp_x.round() as i32, disp_y.round() as i32),
+        format!(
+            "({},{})  {}",
+            disp_x.round() as i32,
+            disp_y.round() as i32,
+            t("C复制 · R切换", "C Copy · R Mode")
+        ),
         FontId::proportional(9.5),
         Color32::from_rgb(168, 176, 192),
     );

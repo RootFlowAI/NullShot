@@ -3,7 +3,10 @@ use crate::config::{
     open_folder_in_file_manager, reveal_file_in_file_manager,
 };
 use crate::history::{HistoryKind, HistoryStore, load_rgba_from_file};
-use crate::i18n::{Lang, LanguagePreference, resolve_lang, tr};
+use crate::i18n::{
+    Lang, LanguagePreference, resolve_lang, set_lang, t, tr, watermark_preset_desc,
+    watermark_preset_name,
+};
 use crate::icons::{IconKind, draw_icon};
 use crate::overlay::{
     CaptureIntent, CaptureOverlayState, OverlayOutcome, RecordSetupSettings, RedactionUiSettings,
@@ -148,6 +151,8 @@ impl NullShotApp {
         let appearance = resolve_appearance(appearance_pref, &cc.egui_ctx);
         let language_pref = cfg.language_enum();
         let lang = resolve_lang(language_pref);
+        set_lang(lang);
+        platform.set_ui_language(lang == Lang::En);
         apply_global_style(&cc.egui_ctx, appearance);
         let tray_hotkeys = TrayAndHotkeys::init(cc.egui_ctx.clone(), &cfg.hotkeys, lang);
 
@@ -235,7 +240,12 @@ impl NullShotApp {
                 countdown_secs: cfg.record_countdown_secs,
             },
             save_dir: cfg.save_dir,
-            last_message: "就绪 · 关闭窗口后自动常驻菜单栏".into(),
+            last_message: tr(
+                lang,
+                "就绪 · 关闭窗口后自动常驻菜单栏",
+                "Ready · Stays in menu bar when closed",
+            )
+            .into(),
             recent_outputs: Vec::new(),
             preview_cache_key: None,
             preview_tex: None,
@@ -374,10 +384,10 @@ impl NullShotApp {
     fn begin_hotkey_recording(&mut self, slot: HotkeySlot) {
         self.recording_hotkey = Some(slot);
         self.tray_hotkeys.suspend_hotkeys();
-        self.last_message = format!(
-            "请按下「{}」的新快捷键（Esc 取消 · Backspace 清除）",
-            slot.title()
-        );
+        self.last_message = match self.lang {
+            Lang::Zh => format!("请按下「{}」的新快捷键（Esc 取消 · Backspace 清除）", slot.title()),
+            Lang::En => format!("Press new shortcut for \"{}\" (Esc to cancel · Backspace to clear)", slot.title()),
+        };
     }
 
     fn cancel_hotkey_recording(&mut self) {
@@ -398,7 +408,7 @@ impl NullShotApp {
             HotkeyCaptureEvent::None => {}
             HotkeyCaptureEvent::Cancel => {
                 self.cancel_hotkey_recording();
-                self.last_message = "已取消修改快捷键".into();
+                self.last_message = t("已取消修改快捷键", "Shortcut editing cancelled").into();
             }
             HotkeyCaptureEvent::Clear => {
                 self.recording_hotkey = None;
@@ -406,14 +416,20 @@ impl NullShotApp {
                 let errs = self.tray_hotkeys.apply_hotkeys(&self.hotkeys);
                 self.persist_config();
                 self.last_message = if errs.is_empty() {
-                    format!("已清除「{}」的全局快捷键", slot.title())
+                    match self.lang {
+                        Lang::Zh => format!("已清除「{}」的全局快捷键", slot.title()),
+                        Lang::En => format!("Cleared shortcut for \"{}\"", slot.title()),
+                    }
                 } else {
-                    errs.join("；")
+                    errs.join(t("；", "; "))
                 };
             }
             HotkeyCaptureEvent::NeedsModifier => {
-                self.last_message =
-                    "全局快捷键需搭配 ⌘ / ⌃ / ⌥ 修饰键，或直接使用 F1–F12 功能键".into();
+                self.last_message = t(
+                    "全局快捷键需搭配 ⌘ / ⌃ / ⌥ 修饰键，或直接使用 F1–F12 功能键",
+                    "Global shortcuts require ⌘ / ⌃ / ⌥ modifier, or use F1–F12 directly",
+                )
+                .into();
             }
             HotkeyCaptureEvent::Captured(spec) => {
                 self.recording_hotkey = None;
@@ -422,16 +438,27 @@ impl NullShotApp {
                 let errs = self.tray_hotkeys.apply_hotkeys(&self.hotkeys);
                 self.persist_config();
                 if !errs.is_empty() {
-                    self.last_message = errs.join("；");
+                    self.last_message = errs.join(t("；", "; "));
                 } else if let Some(prev) = displaced {
-                    self.last_message = format!(
-                        "已将「{}」快捷键设为 {}（原「{}」已清空）",
-                        slot.title(),
-                        label,
-                        prev.title()
-                    );
+                    self.last_message = match self.lang {
+                        Lang::Zh => format!(
+                            "已将「{}」快捷键设为 {}（原「{}」已清空）",
+                            slot.title(),
+                            label,
+                            prev.title()
+                        ),
+                        Lang::En => format!(
+                            "Shortcut for \"{}\" set to {} (cleared from \"{}\")",
+                            slot.title(),
+                            label,
+                            prev.title()
+                        ),
+                    };
                 } else {
-                    self.last_message = format!("已将「{}」快捷键设为 {}", slot.title(), label);
+                    self.last_message = match self.lang {
+                        Lang::Zh => format!("已将「{}」快捷键设为 {}", slot.title(), label),
+                        Lang::En => format!("Shortcut for \"{}\" set to {}", slot.title(), label),
+                    };
                 }
             }
         }
@@ -477,7 +504,7 @@ impl NullShotApp {
 
     fn start_delayed_capture(&mut self, ctx: &egui::Context, secs: u8) {
         let Some(disp) = self.active_display() else {
-            self.last_message = "未检测到可用显示器".into();
+            self.last_message = t("未检测到可用显示器", "No active display detected").into();
             return;
         };
         let fire_at = Instant::now() + Duration::from_secs(secs.max(1) as u64);
@@ -487,13 +514,16 @@ impl NullShotApp {
             disp.logical_width,
             disp.logical_height,
             secs.max(1),
-            "即将截图",
+            t("即将截图", "Capture"),
         );
         self.pending_countdown = Some(PendingCountdown::DelayedCapture {
             fire_at,
             display: disp,
         });
-        self.last_message = format!("延时 {secs} 秒后自动截图…");
+        self.last_message = match self.lang {
+            Lang::Zh => format!("延时 {secs} 秒后自动截图…"),
+            Lang::En => format!("Capturing in {secs}s…"),
+        };
         ctx.request_repaint_after(Duration::from_millis(120));
     }
 
@@ -515,7 +545,10 @@ impl NullShotApp {
                 let id = self.next_pin_id;
                 self.next_pin_id += 1;
                 self.pins.push(PinWindow::new(id, img, pos));
-                self.push_history(format!("已从剪贴板贴图 #{id}"));
+                self.push_history(match self.lang {
+                    Lang::Zh => format!("已从剪贴板贴图 #{id}"),
+                    Lang::En => format!("Pinned from clipboard #{id}"),
+                });
                 self.platform.enhance_overlay_windows();
                 if !self.hub_visible {
                     ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
@@ -523,7 +556,7 @@ impl NullShotApp {
                 ctx.request_repaint();
             }
             Err(_) => {
-                self.last_message = "剪贴板中没有可贴图的图片".into();
+                self.last_message = t("剪贴板中没有可贴图的图片", "No image in clipboard to pin").into();
             }
         }
     }
@@ -687,13 +720,22 @@ impl NullShotApp {
                 }
                 self.tray_hotkeys.set_recording_state(true, false);
                 self.last_message = if has_wm {
-                    format!("正在录制 {:?}（已实时叠加防泄密水印）...", format)
+                    match self.lang {
+                        Lang::Zh => format!("正在录制 {:?}（已实时叠加防泄密水印）…", format),
+                        Lang::En => format!("Recording {:?} (live watermark active)…", format),
+                    }
                 } else {
-                    format!("正在录制 {:?}...", format)
+                    match self.lang {
+                        Lang::Zh => format!("正在录制 {:?}…", format),
+                        Lang::En => format!("Recording {:?}…", format),
+                    }
                 };
             }
             Err(e) => {
-                self.last_message = format!("启动录屏失败: {e}");
+                self.last_message = match self.lang {
+                    Lang::Zh => format!("启动录屏失败: {e}"),
+                    Lang::En => format!("Failed to start recording: {e}"),
+                };
             }
         }
     }
@@ -716,7 +758,7 @@ impl NullShotApp {
                         display.logical_width,
                         display.logical_height,
                         rem,
-                        "即将截图",
+                        t("即将截图", "Capture"),
                     );
                     self.pending_countdown = Some(PendingCountdown::DelayedCapture { fire_at, display });
                     ctx.request_repaint_after(Duration::from_millis(120));
@@ -741,7 +783,7 @@ impl NullShotApp {
                         logical_w,
                         logical_h,
                         rem,
-                        "即将录屏",
+                        t("即将录屏", "Recording"),
                     );
                     self.pending_countdown = Some(PendingCountdown::DelayedRecord {
                         fire_at,
@@ -765,15 +807,20 @@ impl NullShotApp {
                 self.close_child_viewport(ctx, scroll.viewport_id);
             }
             if let Some(stitched) = scroll.finish_and_take() {
-                let summary = format!("长图 ({}×{} px)", stitched.width, stitched.height);
+                let summary = format!("{} ({}×{} px)", t("长图", "Scroll"), stitched.width, stitched.height);
                 self.history.record_image(
                     HistoryKind::ScrollCapture,
                     &stitched,
                     None,
-                    summary.clone(),
+                    summary,
                     self.max_history_items,
                 );
-                self.push_history(format!("长图完成 ({}×{} px)", stitched.width, stitched.height));
+                self.push_history(format!(
+                    "{} ({}×{} px)",
+                    t("长图完成", "Scroll capture complete"),
+                    stitched.width,
+                    stitched.height
+                ));
                 self.open_image_in_editor(ctx, stitched);
             }
         }
@@ -787,7 +834,7 @@ impl NullShotApp {
                 self.close_child_viewport(ctx, scroll.viewport_id);
             }
             scroll.cancel();
-            self.last_message = "已取消滚动截图".into();
+            self.last_message = t("已取消滚动截图", "Scroll capture cancelled").into();
         }
     }
 
@@ -804,11 +851,15 @@ impl NullShotApp {
         }
         if !self.platform.check_screen_permission() {
             self.platform.request_screen_permission();
-            self.last_message = "请在系统设置中授予 NullShot 屏幕录制权限".into();
+            self.last_message = t(
+                "请在系统设置中授予 NullShot 屏幕录制权限",
+                "Please grant Screen Recording permission to NullShot in System Settings",
+            )
+            .into();
             return;
         }
         let Some(target_display) = self.active_display() else {
-            self.last_message = "未检测到可用显示器".into();
+            self.last_message = t("未检测到可用显示器", "No active display detected").into();
             return;
         };
         let target_disp_id = target_display.id;
@@ -876,16 +927,17 @@ impl NullShotApp {
                         RecordingFormat::Gif => HistoryKind::RecordingGif,
                     };
                     let summary = format!(
-                        "{:?} 录屏 ({}s)",
+                        "{:?} {} ({}s)",
                         hud.format,
+                        t("录屏", "Recording"),
                         (st_before.elapsed_ms / 1000).max(1)
                     );
                     self.history
                         .record_video(kind, path.clone(), summary, self.max_history_items);
-                    self.push_history(format!("录屏已保存: {}", path.display()));
+                    self.push_history(format!("{}: {}", t("录屏已保存", "Recording saved"), path.display()));
                 }
                 Err(e) => {
-                    self.last_message = format!("停止录屏失败: {e}");
+                    self.last_message = format!("{}: {e}", t("停止录屏失败", "Failed to stop recording"));
                 }
             }
         }
@@ -984,7 +1036,7 @@ impl NullShotApp {
                 }
                 OverlayOutcome::Cancelled => {
                     self.close_child_viewport(ctx, vp_id);
-                    self.last_message = "已取消截图".into();
+                    self.last_message = t("已取消截图", "Capture cancelled").into();
                 }
                 OverlayOutcome::CopiedToClipboard { message, image } => {
                     self.close_child_viewport(ctx, vp_id);
@@ -1004,10 +1056,10 @@ impl NullShotApp {
                         HistoryKind::Screenshot,
                         &image,
                         Some(&pbuf),
-                        format!("已保存 ({}×{} px)", image.width, image.height),
+                        format!("{} ({}×{} px)", t("已保存", "Saved"), image.width, image.height),
                         self.max_history_items,
                     );
-                    self.push_history(format!("已保存: {path}"));
+                    self.push_history(format!("{}: {path}", t("已保存", "Saved")));
                 }
                 OverlayOutcome::PinImage { image, pos } => {
                     self.close_child_viewport(ctx, vp_id);
@@ -1017,11 +1069,11 @@ impl NullShotApp {
                         HistoryKind::Screenshot,
                         &image,
                         None,
-                        format!("贴图 #{id} ({}×{} px)", image.width, image.height),
+                        format!("{} #{id} ({}×{} px)", t("贴图", "Pin"), image.width, image.height),
                         self.max_history_items,
                     );
                     self.pins.push(PinWindow::new(id, image, pos));
-                    self.push_history(format!("已贴图 #{id}"));
+                    self.push_history(format!("{} #{id}", t("已贴图", "Pinned")));
                     self.platform.enhance_overlay_windows();
                 }
                 OverlayOutcome::StartScroll {
@@ -1071,13 +1123,13 @@ impl NullShotApp {
                         Ok(s) => {
                             let native = s.native_mode;
                             self.scroll_session = Some(s);
-                            self.last_message = "滚动截图采集中...".into();
+                            self.last_message = t("滚动截图采集中…", "Scroll capturing…").into();
                             if !native {
                                 self.platform.enhance_overlay_windows();
                             }
                         }
                         Err(e) => {
-                            self.last_message = format!("滚动截图启动失败: {e}");
+                            self.last_message = format!("{}: {e}", t("滚动截图启动失败", "Failed to start scroll capture"));
                         }
                     }
                 }
@@ -1124,7 +1176,7 @@ impl NullShotApp {
                             logical_w,
                             logical_h,
                             secs,
-                            "即将录屏",
+                            t("即将录屏", "Recording"),
                         );
                         self.pending_countdown = Some(PendingCountdown::DelayedRecord {
                             fire_at: Instant::now() + Duration::from_secs(secs as u64),
@@ -1134,7 +1186,10 @@ impl NullShotApp {
                             logical_h,
                             req,
                         });
-                        self.last_message = format!("{secs} 秒后开始录屏…");
+                        self.last_message = match self.lang {
+                            Lang::Zh => format!("{secs} 秒后开始录屏…"),
+                            Lang::En => format!("Recording starts in {secs}s…"),
+                        };
                         ctx.request_repaint_after(Duration::from_millis(120));
                     } else {
                         self.start_recording_now(ctx, req);
@@ -1173,7 +1228,7 @@ impl NullShotApp {
                     ScrollHudAction::Cancel => {
                         self.close_child_viewport(ctx, vp_id);
                         scroll.cancel();
-                        self.last_message = "已取消滚动截图".into();
+                        self.last_message = t("已取消滚动截图", "Scroll capture cancelled").into();
                     }
                     ScrollHudAction::Finish => {
                         self.close_child_viewport(ctx, vp_id);
@@ -1182,12 +1237,14 @@ impl NullShotApp {
                                 HistoryKind::ScrollCapture,
                                 &stitched,
                                 None,
-                                format!("长图 ({}×{} px)", stitched.width, stitched.height),
+                                format!("{} ({}×{} px)", t("长图", "Scroll"), stitched.width, stitched.height),
                                 self.max_history_items,
                             );
                             self.push_history(format!(
-                                "长图完成 ({}×{} px)",
-                                stitched.width, stitched.height
+                                "{} ({}×{} px)",
+                                t("长图完成", "Scroll capture complete"),
+                                stitched.width,
+                                stitched.height
                             ));
                             self.open_image_in_editor(ctx, stitched);
                         }
@@ -1233,16 +1290,17 @@ impl NullShotApp {
                         RecordingFormat::Gif => HistoryKind::RecordingGif,
                     };
                     let summary = format!(
-                        "{:?} 录屏 ({}s)",
+                        "{:?} {} ({}s)",
                         hud.format,
+                        t("录屏", "Recording"),
                         (st_before.elapsed_ms / 1000).max(1)
                     );
                     self.history
                         .record_video(kind, path.clone(), summary, self.max_history_items);
-                    self.push_history(format!("录屏已保存: {}", path.display()));
+                    self.push_history(format!("{}: {}", t("录屏已保存", "Recording saved"), path.display()));
                             }
                             Err(e) => {
-                                self.last_message = format!("停止录屏失败: {e}");
+                                self.last_message = format!("{}: {e}", t("停止录屏失败", "Failed to stop recording"));
                             }
                         }
                     }
@@ -1465,9 +1523,9 @@ impl eframe::App for NullShotApp {
                         }
                         draw_icon(ui.painter(), theme_r, IconKind::SunMoon, p.text_secondary);
                         let tip = match self.appearance_pref {
-                            AppearancePreference::System => "外观：跟随系统（点击切换）",
-                            AppearancePreference::Light => "外观：浅色（点击切换）",
-                            AppearancePreference::Dark => "外观：深色（点击切换）",
+                            AppearancePreference::System => tr(l, "外观：跟随系统（点击切换）", "Appearance: System (click to cycle)"),
+                            AppearancePreference::Light => tr(l, "外观：浅色（点击切换）", "Appearance: Light (click to cycle)"),
+                            AppearancePreference::Dark => tr(l, "外观：深色（点击切换）", "Appearance: Dark (click to cycle)"),
                         };
                         if theme_resp.on_hover_text(tip).clicked() {
                             self.appearance_pref = match self.appearance_pref {
@@ -1562,17 +1620,18 @@ impl eframe::App for NullShotApp {
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 let rec_hk = self.hotkeys.label(HotkeySlot::Record);
+                                let banner_msg = match self.lang {
+                                    Lang::Zh => format!("● 正在录屏中（按 {rec_hk} 或点右侧按钮随时停止并保存）"),
+                                    Lang::En => format!("● Recording in progress (press {rec_hk} or click Stop to save)"),
+                                };
                                 ui.label(
-                                    egui::RichText::new(format!(
-                                        "● 正在录屏中（按 {} 或点右侧按钮随时停止并保存）",
-                                        rec_hk
-                                    ))
-                                    .size(12.0)
-                                    .strong()
-                                    .color(Color32::from_rgb(235, 64, 52)),
+                                    egui::RichText::new(banner_msg)
+                                        .size(12.0)
+                                        .strong()
+                                        .color(Color32::from_rgb(235, 64, 52)),
                                 );
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.button("停止录屏").clicked() {
+                                    if ui.button(t("停止录屏", "Stop")).clicked() {
                                         self.stop_active_recording(&ctx);
                                     }
                                 });
@@ -1591,12 +1650,15 @@ impl eframe::App for NullShotApp {
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    egui::RichText::new("需要授予 macOS 屏幕录制权限才能截屏与录屏")
-                                        .size(12.0)
-                                        .color(p.amber),
+                                    egui::RichText::new(t(
+                                        "需要授予 macOS 屏幕录制权限才能截屏与录屏",
+                                        "Screen Recording permission is required to capture and record",
+                                    ))
+                                    .size(12.0)
+                                    .color(p.amber),
                                 );
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.button("去授权").clicked() {
+                                    if ui.button(t("去授权", "Grant")).clicked() {
                                         self.platform.request_screen_permission();
                                     }
                                 });
@@ -1630,12 +1692,15 @@ impl eframe::App for NullShotApp {
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    egui::RichText::new("当前有贴图处于鼠标穿透模式")
-                                        .size(12.0)
-                                        .color(p.accent),
+                                    egui::RichText::new(t(
+                                        "当前有贴图处于鼠标穿透模式",
+                                        "One or more pinned images are in click-through mode",
+                                    ))
+                                    .size(12.0)
+                                    .color(p.accent),
                                 );
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.button("恢复可交互").clicked() {
+                                    if ui.button(t("恢复可交互", "Restore Interactive")).clicked() {
                                         for pin in &mut self.pins {
                                             if pin.click_through {
                                                 pin.click_through = false;
@@ -1644,7 +1709,11 @@ impl eframe::App for NullShotApp {
                                                     .set_pin_window_click_through(&pin.title(), false);
                                             }
                                         }
-                                        self.last_message = "已恢复全部穿透贴图的可交互状态".into();
+                                        self.last_message = t(
+                                            "已恢复全部穿透贴图的可交互状态",
+                                            "Restored interactivity for all click-through pins",
+                                        )
+                                        .into();
                                     }
                                 });
                             });
@@ -1674,28 +1743,27 @@ impl eframe::App for NullShotApp {
 
 impl NullShotApp {
     fn render_history_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette) {
+        let l = self.lang;
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label(
-                    egui::RichText::new("捕获历史")
+                    egui::RichText::new(tr(l, "捕获历史", "Capture History"))
                         .size(17.0)
                         .strong()
                         .color(p.text_primary),
                 );
-                ui.label(
-                    egui::RichText::new(format!(
-                        "共 {} 条本地记录 · 重启自动保留，支持重复制、二次标注编辑与一键贴图",
-                        self.history.entries.len()
-                    ))
-                    .size(11.5)
-                    .color(p.text_secondary),
-                );
+                let count = self.history.entries.len();
+                let sub = match l {
+                    Lang::Zh => format!("共 {count} 条本地记录 · 重启自动保留，支持重复制、二次标注编辑与一键贴图"),
+                    Lang::En => format!("{count} local items · Persisted across restarts; copy, re-edit, pin, or drag out"),
+                };
+                ui.label(egui::RichText::new(sub).size(11.5).color(p.text_secondary));
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if !self.history.entries.is_empty() && ui.small_button("清空历史").clicked() {
+                if !self.history.entries.is_empty() && ui.small_button(tr(l, "清空历史", "Clear All")).clicked() {
                     self.history.clear_all();
                     self.history_thumbs.clear();
-                    self.last_message = "已清空历史记录".into();
+                    self.last_message = tr(l, "已清空历史记录", "Capture history cleared").into();
                 }
             });
         });
@@ -1706,16 +1774,20 @@ impl NullShotApp {
                 ui.add_space(34.0);
                 ui.vertical_centered(|ui| {
                     ui.label(
-                        egui::RichText::new("暂无捕获历史")
+                        egui::RichText::new(tr(l, "暂无捕获历史", "No Capture History Yet"))
                             .size(14.0)
                             .strong()
                             .color(p.text_secondary),
                     );
                     ui.add_space(4.0);
                     ui.label(
-                        egui::RichText::new("每次截图、滚动长图或录屏后，都会自动保存在这里方便随时取用")
-                            .size(11.5)
-                            .color(p.text_muted),
+                        egui::RichText::new(tr(
+                            l,
+                            "每次截图、滚动长图或录屏后，都会自动保存在这里方便随时取用",
+                            "Every screenshot, scrolling capture, and recording is saved here for instant reuse",
+                        ))
+                        .size(11.5)
+                        .color(p.text_muted),
                     );
                 });
                 ui.add_space(34.0);
@@ -1843,23 +1915,23 @@ impl NullShotApp {
 
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
-                                if ui.small_button("删").clicked() {
+                                if ui.small_button(tr(l, "删", "Del")).clicked() {
                                     to_delete = Some(entry.id.clone());
                                 }
-                                if ui.small_button("访达").clicked() {
+                                if ui.small_button(tr(l, "访达", "Reveal")).clicked() {
                                     to_reveal = Some(entry.file_path.clone());
                                 }
                                 if is_img {
-                                    if ui.small_button("贴图").clicked() {
+                                    if ui.small_button(tr(l, "贴图", "Pin")).clicked() {
                                         to_pin = Some(entry.file_path.clone());
                                     }
-                                    if ui.small_button("编辑").clicked() {
+                                    if ui.small_button(tr(l, "编辑", "Edit")).clicked() {
                                         to_edit = Some(entry.file_path.clone());
                                     }
-                                    if ui.small_button("复制").clicked() {
+                                    if ui.small_button(tr(l, "复制", "Copy")).clicked() {
                                         to_copy_img = Some(entry.file_path.clone());
                                     }
-                                } else if ui.small_button("复制").clicked() {
+                                } else if ui.small_button(tr(l, "复制", "Copy")).clicked() {
                                     to_copy_file = Some(entry.file_path.clone());
                                 }
                             });
@@ -1876,22 +1948,27 @@ impl NullShotApp {
             }) {
                 Ok(png) => {
                     if self.platform.copy_image_to_clipboard(&png).is_ok() {
-                        self.last_message = "已从历史记录复制无痕净图到剪贴板".into();
+                        self.last_message = tr(
+                            l,
+                            "已从历史记录复制无痕净图到剪贴板",
+                            "Copied clean PNG from history to clipboard",
+                        )
+                        .into();
                     }
                 }
-                Err(e) => self.last_message = format!("复制失败: {e}"),
+                Err(e) => self.last_message = format!("{}: {e}", tr(l, "复制失败", "Copy failed")),
             }
         }
         if let Some(p_file) = to_copy_file {
             match self.platform.copy_file_to_clipboard(&p_file) {
-                Ok(()) => self.last_message = "已复制录屏文件到剪贴板".into(),
-                Err(e) => self.last_message = format!("复制失败: {e}"),
+                Ok(()) => self.last_message = tr(l, "已复制录屏文件到剪贴板", "Copied recording file to clipboard").into(),
+                Err(e) => self.last_message = format!("{}: {e}", tr(l, "复制失败", "Copy failed")),
             }
         }
         if let Some(p_edit) = to_edit {
             match load_rgba_from_file(&p_edit) {
                 Ok(img) => self.open_image_in_editor(ctx, img),
-                Err(e) => self.last_message = format!("打开历史图片失败: {e}"),
+                Err(e) => self.last_message = format!("{}: {e}", tr(l, "打开历史图片失败", "Failed to open history image")),
             }
         }
         if let Some(p_pin) = to_pin {
@@ -1901,9 +1978,12 @@ impl NullShotApp {
                     self.next_pin_id += 1;
                     self.pins.push(PinWindow::new(id, img, Pos2::new(220.0, 160.0)));
                     self.platform.enhance_overlay_windows();
-                    self.last_message = format!("已从历史记录贴图 #{id}");
+                    self.last_message = match l {
+                        Lang::Zh => format!("已从历史记录贴图 #{id}"),
+                        Lang::En => format!("Pinned from history #{id}"),
+                    };
                 }
-                Err(e) => self.last_message = format!("贴图失败: {e}"),
+                Err(e) => self.last_message = format!("{}: {e}", tr(l, "贴图失败", "Pin failed")),
             }
         }
         if let Some(p_drag) = to_drag_out {
@@ -1922,24 +2002,29 @@ impl NullShotApp {
         if let Some(id) = to_delete {
             self.history.remove_by_id(&id);
             self.history_thumbs.remove(&id);
-            self.last_message = "已删除该条历史记录".into();
+            self.last_message = tr(l, "已删除该条历史记录", "History item deleted").into();
         }
     }
 
     fn render_redaction_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette) {
         self.ensure_redaction_preview(ctx);
+        let l = self.lang;
 
         ui.label(
-            egui::RichText::new("防 AI 不可逆打码")
+            egui::RichText::new(tr(l, "防 AI 不可逆打码", "Anti-AI Irreversible Redaction"))
                 .size(17.0)
                 .strong()
                 .color(p.text_primary),
         );
         ui.add_space(2.0);
         ui.label(
-            egui::RichText::new("彻底销毁原像素（互信息为 0），导出自动剥离全部图片元数据。")
-                .size(11.5)
-                .color(p.text_secondary),
+            egui::RichText::new(tr(
+                l,
+                "彻底销毁原像素（互信息为 0），导出自动剥离全部图片元数据。",
+                "Zero mutual information with source pixels. All image metadata is stripped on export.",
+            ))
+            .size(11.5)
+            .color(p.text_secondary),
         );
         ui.add_space(14.0);
 
@@ -1961,7 +2046,7 @@ impl NullShotApp {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
-                        egui::RichText::new("实时效果预览")
+                        egui::RichText::new(tr(l, "实时效果预览", "Live Preview"))
                             .size(10.5)
                             .color(p.text_muted),
                     );
@@ -1974,11 +2059,11 @@ impl NullShotApp {
                 ui,
                 &mut self.default_redact.mode,
                 &[
-                    ("伪马赛克", RedactionMode::FakeMosaic),
-                    ("无痕擦除", RedactionMode::SmartErase),
-                    ("伪磨砂", RedactionMode::FrostedNoise),
-                    ("语义斜纹", RedactionMode::SemanticMask),
-                    ("纯色", RedactionMode::SolidBlock),
+                    (tr(l, "伪马赛克", "Fake Mosaic"), RedactionMode::FakeMosaic),
+                    (tr(l, "无痕擦除", "Smart Erase"), RedactionMode::SmartErase),
+                    (tr(l, "伪磨砂", "Frosted"), RedactionMode::FrostedNoise),
+                    (tr(l, "语义斜纹", "Hatched"), RedactionMode::SemanticMask),
+                    (tr(l, "纯色", "Solid"), RedactionMode::SolidBlock),
                 ],
                 p,
                 true,
@@ -1994,25 +2079,45 @@ impl NullShotApp {
         inset_group(ui, p, |ui| {
             setting_row(
                 ui,
-                "OCR 边界防漏字",
-                Some("开启后仅局部对齐单行上下沿，防止露出字母笔画"),
+                tr(l, "OCR 边界防漏字", "OCR Edge Snap"),
+                Some(tr(
+                    l,
+                    "开启后仅局部对齐单行上下沿，防止露出字母笔画",
+                    "Snaps vertically to single-line text bounds to prevent ascender/descender leaks",
+                )),
                 p,
                 |ui| {
                     mac_toggle(ui, &mut self.default_redact.snap_to_ocr, p);
                 },
             );
             inset_divider(ui, p);
-            setting_row(ui, "安全外扩边距", Some("自动向外多覆写少量像素"), p, |ui| {
-                mac_slider(ui, &mut self.default_redact.safe_padding_px, 0, 10, " px", p);
-            });
+            setting_row(
+                ui,
+                tr(l, "安全外扩边距", "Safety Padding"),
+                Some(tr(l, "自动向外多覆写少量像素", "Expands redaction bounds outward by extra pixels")),
+                p,
+                |ui| {
+                    mac_slider(ui, &mut self.default_redact.safe_padding_px, 0, 10, " px", p);
+                },
+            );
             inset_divider(ui, p);
-            setting_row(ui, "长度随机扰动", Some("向右随机延伸，防止 AI 通过块长推断字数"), p, |ui| {
-                let mut jitter = self.default_redact.length_jitter_px as i32;
-                mac_slider(ui, &mut jitter, 0, 36, " px", p);
-                self.default_redact.length_jitter_px = jitter.max(0) as u32;
-            });
+            setting_row(
+                ui,
+                tr(l, "长度随机扰动", "Length Jitter"),
+                Some(tr(
+                    l,
+                    "向右随机延伸，防止 AI 通过块长推断字数",
+                    "Randomly extends right edge to hide character-length side channels",
+                )),
+                p,
+                |ui| {
+                    let mut jitter = self.default_redact.length_jitter_px as i32;
+                    mac_slider(ui, &mut jitter, 0, 36, " px", p);
+                    self.default_redact.length_jitter_px = jitter.max(0) as u32;
+                },
+            );
             inset_divider(ui, p);
-            setting_row(ui, "伪马赛克颗粒", None, p, |ui| {
+            setting_row(ui, tr(l, "伪马赛克颗粒", "Fake Mosaic Block Size"), None, p, |ui| {
                 let mut block = self.default_redact.block_size as i32;
                 mac_slider(ui, &mut block, 8, 28, " px", p);
                 self.default_redact.block_size = block.max(6) as u32;
@@ -2029,6 +2134,7 @@ impl NullShotApp {
             js.hash(&mut h);
         }
         (self.appearance == Appearance::Dark).hash(&mut h);
+        (self.lang == Lang::En).hash(&mut h);
         (logical_w as u32).hash(&mut h);
         ((ppp * 100.0).round() as u32).hash(&mut h);
         let key = h.finish();
@@ -2049,7 +2155,12 @@ impl NullShotApp {
         prep.push_annotation(core_engine::Annotation::Text {
             x: 16.0 * ppp,
             y: 22.0 * ppp,
-            content: "Confidential Spec\n合同编号 #2026-NS".into(),
+            content: tr(
+                self.lang,
+                "Confidential Spec\n合同编号 #2026-NS",
+                "Confidential Spec\nDoc ID #2026-NS",
+            )
+            .into(),
             color: [42, 48, 62, 255],
             font_size: 15.0 * ppp,
         });
@@ -2101,7 +2212,10 @@ impl NullShotApp {
         self.forensic_busy = true;
         self.forensic_last_file = Some(file_name.clone());
         self.forensic_result = None;
-        self.last_message = format!("正在解码暗水印：{file_name}…");
+        self.last_message = match self.lang {
+            Lang::Zh => format!("正在解码暗水印：{file_name}…"),
+            Lang::En => format!("Decoding blind watermark: {file_name}…"),
+        };
 
         std::thread::spawn(move || {
             let t0 = Instant::now();
@@ -2128,20 +2242,27 @@ impl NullShotApp {
                 self.forensic_last_ms = msg.elapsed_ms;
                 match &msg.result {
                     Ok(Some(res)) => {
-                        self.last_message = format!(
-                            "暗水印验真成功：{}（置信度 {:.0}%）",
-                            res.text,
-                            res.confidence * 100.0
-                        );
+                        self.last_message = match self.lang {
+                            Lang::Zh => format!(
+                                "暗水印验真成功：{}（置信度 {:.0}%）",
+                                res.text,
+                                res.confidence * 100.0
+                            ),
+                            Lang::En => format!(
+                                "Blind watermark verified: {} ({:.0}% confidence)",
+                                res.text,
+                                res.confidence * 100.0
+                            ),
+                        };
                     }
                     Ok(None) => {
-                        self.last_message = format!(
-                            "未在 {} 中检测到匹配当前密钥的暗水印",
-                            msg.file_name
-                        );
+                        self.last_message = match self.lang {
+                            Lang::Zh => format!("未在 {} 中检测到匹配当前密钥的暗水印", msg.file_name),
+                            Lang::En => format!("No matching blind watermark found in {}", msg.file_name),
+                        };
                     }
                     Err(e) => {
-                        self.last_message = format!("暗水印解码失败：{e}");
+                        self.last_message = format!("{}: {e}", t("暗水印解码失败", "Blind watermark decode failed"));
                     }
                 }
                 self.forensic_result = Some(msg.result);
@@ -2157,21 +2278,26 @@ impl NullShotApp {
     }
 
     fn render_watermark_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette) {
+        let l = self.lang;
         let preview_w = (ui.available_width() - 28.0).clamp(260.0, 640.0);
         self.ensure_watermark_preview(ctx, preview_w);
         let mut changed = false;
 
         ui.label(
-            egui::RichText::new("抗 AI 水印与隐形溯源")
+            egui::RichText::new(tr(l, "抗 AI 水印与隐形溯源", "Anti-AI Watermark & Forensic Trace"))
                 .size(17.0)
                 .strong()
                 .color(p.text_primary),
         );
         ui.add_space(2.0);
         ui.label(
-            egui::RichText::new("明水印抗 AI 去除（自适应反色 + 微扰动）· 暗水印 2D-DCT 抗微信压缩/裁剪溯源。")
-                .size(11.5)
-                .color(p.text_secondary),
+            egui::RichText::new(tr(
+                l,
+                "明水印抗 AI 去除（自适应反色 + 微扰动）· 暗水印 2D-DCT 抗微信压缩/裁剪溯源。",
+                "Visible anti-AI watermark (adaptive contrast + micro-jitter) · Invisible 2D-DCT forensic trace.",
+            ))
+            .size(11.5)
+            .color(p.text_secondary),
         );
         ui.add_space(10.0);
 
@@ -2179,7 +2305,7 @@ impl NullShotApp {
             .auto_shrink([false, false])
             .max_height((ui.available_height() - 24.0).max(160.0))
             .show(ui, |ui| {
-                // 1. Live dual-tone preview + 5 one-click scenario presets
+                // 1. Live dual-tone preview + 6 one-click scenario presets
                 inset_group(ui, p, |ui| {
                     ui.add_space(8.0);
                     if let Some((tex, pw, ph)) = &self.wm_preview_tex {
@@ -2204,14 +2330,16 @@ impl NullShotApp {
                         ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                         for preset in builtin_presets() {
                             let active = self.watermark.active_preset_id == preset.id;
+                            let name = watermark_preset_name(&preset.id, &preset.name);
+                            let desc = watermark_preset_desc(&preset.id, &preset.description);
                             let btn = egui::Button::new(
-                                egui::RichText::new(&preset.name)
+                                egui::RichText::new(name)
                                     .size(11.5)
                                     .color(if active { Color32::WHITE } else { p.text_primary }),
                             )
                             .fill(if active { p.accent } else { p.track_bg })
                             .corner_radius(CornerRadius::same(6));
-                            if ui.add(btn).on_hover_text(&preset.description).clicked() {
+                            if ui.add(btn).on_hover_text(desc).clicked() {
                                 self.watermark.apply_preset(&preset);
                                 self.watermark.auto_visible_on_capture = preset.visible_enabled;
                                 changed = true;
@@ -2227,8 +2355,12 @@ impl NullShotApp {
                 inset_group(ui, p, |ui| {
                     setting_row(
                         ui,
-                        "截图默认开启明水印",
-                        Some("关闭时仅在截图工具栏按需开启；开启后每次截图自动叠加"),
+                        tr(l, "截图默认开启明水印", "Auto-Apply Visible Watermark"),
+                        Some(tr(
+                            l,
+                            "关闭时仅在截图工具栏按需开启；开启后每次截图自动叠加",
+                            "When off, enable per-shot from the overlay toolbar; when on, applies to every screenshot",
+                        )),
                         p,
                         |ui| {
                             if mac_toggle(ui, &mut self.watermark.auto_visible_on_capture, p).changed() {
@@ -2240,8 +2372,12 @@ impl NullShotApp {
                     inset_divider(ui, p);
                     setting_row(
                         ui,
-                        "所有截图静默嵌入暗水印",
-                        Some("肉眼不可见，抗微信压缩与任意裁剪，随时可溯源"),
+                        tr(l, "所有截图静默嵌入暗水印", "Silent Blind Watermark on Every Shot"),
+                        Some(tr(
+                            l,
+                            "肉眼不可见，抗微信压缩与任意裁剪，随时可溯源",
+                            "Invisible to the eye, survives JPEG re-compression and cropping for forensic tracing",
+                        )),
                         p,
                         |ui| {
                             if mac_toggle(ui, &mut self.watermark.blind_enabled, p).changed() {
@@ -2252,8 +2388,12 @@ impl NullShotApp {
                     inset_divider(ui, p);
                     setting_row(
                         ui,
-                        "录屏实时叠加水印",
-                        Some("硬件 MP4 / GIF 录屏时 60fps 同步烧录可见防泄密水印"),
+                        tr(l, "录屏实时叠加水印", "Live Watermark on Screen Recording"),
+                        Some(tr(
+                            l,
+                            "硬件 MP4 / GIF 录屏时 60fps 同步烧录可见防泄密水印",
+                            "Burns visible anti-leak watermark into hardware MP4 / GIF recordings at 60fps",
+                        )),
                         p,
                         |ui| {
                             if mac_toggle(ui, &mut self.watermark.record_watermark_enabled, p).changed() {
@@ -2272,11 +2412,11 @@ impl NullShotApp {
                         ui,
                         &mut self.watermark.style,
                         &[
-                            ("抗 AI 平铺", WatermarkStyle::AntiAiTiled),
-                            ("PNG 图片", WatermarkStyle::ImageWatermark),
-                            ("角标", WatermarkStyle::CornerStamp),
-                            ("底部 EXIF 栏", WatermarkStyle::FooterFrame),
-                            ("区域盖印", WatermarkStyle::RegionStamp),
+                            (tr(l, "抗 AI 平铺", "Anti-AI Tiled"), WatermarkStyle::AntiAiTiled),
+                            (tr(l, "PNG 图片", "PNG Image"), WatermarkStyle::ImageWatermark),
+                            (tr(l, "角标", "Corner"), WatermarkStyle::CornerStamp),
+                            (tr(l, "底部 EXIF 栏", "EXIF Footer"), WatermarkStyle::FooterFrame),
+                            (tr(l, "区域盖印", "Region"), WatermarkStyle::RegionStamp),
                         ],
                         p,
                         true,
@@ -2289,8 +2429,12 @@ impl NullShotApp {
                     if self.watermark.style != WatermarkStyle::ImageWatermark {
                         setting_row(
                             ui,
-                            "明水印文案模板",
-                            Some("支持 {{user}} {{date}} {{time}} {{window}} {{id}} {{size}}"),
+                            tr(l, "明水印文案模板", "Watermark Text Template"),
+                            Some(tr(
+                                l,
+                                "支持 {{user}} {{date}} {{time}} {{window}} {{id}} {{size}}",
+                                "Variables: {{user}} {{date}} {{time}} {{window}} {{id}} {{size}}",
+                            )),
                             p,
                             |ui| {
                                 if ui
@@ -2313,13 +2457,24 @@ impl NullShotApp {
                                 .logo_path
                                 .as_deref()
                                 .map(display_short_path)
-                                .unwrap_or_else(|| "未选择（请上传透明底 PNG Logo / 签名 / 印章）".into());
-                            setting_row(ui, "水印 PNG 图片", Some(&img_desc), p, |ui| {
+                                .unwrap_or_else(|| {
+                                    tr(
+                                        l,
+                                        "未选择（请上传透明底 PNG Logo / 签名 / 印章）",
+                                        "None selected (choose a transparent PNG logo or stamp)",
+                                    )
+                                    .into()
+                                });
+                            setting_row(ui, tr(l, "水印 PNG 图片", "Watermark PNG Image"), Some(&img_desc), p, |ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
-                                if ui.button("上传 PNG…").clicked() {
+                                if ui.button(tr(l, "上传 PNG…", "Upload PNG…")).clicked() {
                                     if let Some(path) = rfd::FileDialog::new()
-                                        .set_title("选择 PNG 水印图片（推荐透明背景）")
-                                        .add_filter("PNG / 图片", &["png", "jpg", "jpeg"])
+                                        .set_title(tr(
+                                            l,
+                                            "选择 PNG 水印图片（推荐透明背景）",
+                                            "Select PNG Watermark Image (transparent background recommended)",
+                                        ))
+                                        .add_filter(tr(l, "PNG / 图片", "PNG / Image"), &["png", "jpg", "jpeg"])
                                         .pick_file()
                                     {
                                         self.watermark.logo_path = Some(path);
@@ -2327,7 +2482,9 @@ impl NullShotApp {
                                         changed = true;
                                     }
                                 }
-                                if self.watermark.logo_path.is_some() && ui.button("清除").clicked() {
+                                if self.watermark.logo_path.is_some()
+                                    && ui.button(tr(l, "清除", "Clear")).clicked()
+                                {
                                     self.watermark.logo_path = None;
                                     changed = true;
                                 }
@@ -2335,16 +2492,20 @@ impl NullShotApp {
                             inset_divider(ui, p);
                             setting_row(
                                 ui,
-                                "图片排布方式",
-                                Some("满屏平铺防盗图；单图模式适合品牌 Logo 或电子印章"),
+                                tr(l, "图片排布方式", "Image Layout"),
+                                Some(tr(
+                                    l,
+                                    "满屏平铺防盗图；单图模式适合品牌 Logo 或电子印章",
+                                    "Tiled fills the frame; Single works great for brand logos or stamps",
+                                )),
                                 p,
                                 |ui| {
                                     if segmented_control(
                                         ui,
                                         &mut self.watermark.image_layout,
                                         &[
-                                            ("满屏斜向平铺", ImageWatermarkLayout::Tiled),
-                                            ("单图印章", ImageWatermarkLayout::Single),
+                                            (tr(l, "满屏斜向平铺", "Diagonal Tiled"), ImageWatermarkLayout::Tiled),
+                                            (tr(l, "单图印章", "Single Stamp"), ImageWatermarkLayout::Single),
                                         ],
                                         p,
                                         false,
@@ -2354,7 +2515,7 @@ impl NullShotApp {
                                 },
                             );
                             inset_divider(ui, p);
-                            setting_row(ui, "图片大小", None, p, |ui| {
+                            setting_row(ui, tr(l, "图片大小", "Image Scale"), None, p, |ui| {
                                 let mut sc = (self.watermark.logo_scale * 100.0).round() as i32;
                                 let old = sc;
                                 mac_slider(ui, &mut sc, 25, 250, "%", p);
@@ -2364,7 +2525,7 @@ impl NullShotApp {
                                 }
                             });
                             inset_divider(ui, p);
-                            setting_row(ui, "透明度", None, p, |ui| {
+                            setting_row(ui, tr(l, "透明度", "Opacity"), None, p, |ui| {
                                 let mut pct = (self.watermark.opacity * 100.0).round() as i32;
                                 let old = pct;
                                 mac_slider(ui, &mut pct, 6, 100, "%", p);
@@ -2374,7 +2535,7 @@ impl NullShotApp {
                                 }
                             });
                             inset_divider(ui, p);
-                            setting_row(ui, "旋转角度", None, p, |ui| {
+                            setting_row(ui, tr(l, "旋转角度", "Rotation"), None, p, |ui| {
                                 let mut ang = self.watermark.angle_deg.round() as i32;
                                 let old = ang;
                                 mac_slider(ui, &mut ang, -60, 60, "°", p);
@@ -2386,20 +2547,30 @@ impl NullShotApp {
                             match self.watermark.image_layout {
                                 ImageWatermarkLayout::Tiled => {
                                     inset_divider(ui, p);
-                                    setting_row(ui, "平铺间距", Some("数值越小越密集"), p, |ui| {
-                                        let mut sp = (self.watermark.tile_spacing * 100.0).round() as i32;
-                                        let old = sp;
-                                        mac_slider(ui, &mut sp, 60, 200, "%", p);
-                                        if sp != old {
-                                            self.watermark.tile_spacing = sp as f32 / 100.0;
-                                            changed = true;
-                                        }
-                                    });
+                                    setting_row(
+                                        ui,
+                                        tr(l, "平铺间距", "Tile Spacing"),
+                                        Some(tr(l, "数值越小越密集", "Lower values produce denser tiling")),
+                                        p,
+                                        |ui| {
+                                            let mut sp = (self.watermark.tile_spacing * 100.0).round() as i32;
+                                            let old = sp;
+                                            mac_slider(ui, &mut sp, 60, 200, "%", p);
+                                            if sp != old {
+                                                self.watermark.tile_spacing = sp as f32 / 100.0;
+                                                changed = true;
+                                            }
+                                        },
+                                    );
                                     inset_divider(ui, p);
                                     setting_row(
                                         ui,
-                                        "抗 AI 微随机扰动",
-                                        Some("每个 PNG 单元轻微抖动角度/缩放/色偏，防 AI 批量去水印"),
+                                        tr(l, "抗 AI 微随机扰动", "Anti-AI Micro-Jitter"),
+                                        Some(tr(
+                                            l,
+                                            "每个 PNG 单元轻微抖动角度/缩放/色偏，防 AI 批量去水印",
+                                            "Subtly randomizes angle, scale, and tint per tile to defeat AI removal",
+                                        )),
                                         p,
                                         |ui| {
                                             if mac_toggle(ui, &mut self.watermark.anti_ai_jitter, p).changed() {
@@ -2410,16 +2581,16 @@ impl NullShotApp {
                                 }
                                 ImageWatermarkLayout::Single => {
                                     inset_divider(ui, p);
-                                    setting_row(ui, "锚点位置", None, p, |ui| {
+                                    setting_row(ui, tr(l, "锚点位置", "Anchor Position"), None, p, |ui| {
                                         if segmented_control(
                                             ui,
                                             &mut self.watermark.anchor,
                                             &[
-                                                ("左上", WatermarkAnchor::TopLeft),
-                                                ("右上", WatermarkAnchor::TopRight),
-                                                ("左下", WatermarkAnchor::BottomLeft),
-                                                ("右下", WatermarkAnchor::BottomRight),
-                                                ("居中", WatermarkAnchor::Center),
+                                                (tr(l, "左上", "TL"), WatermarkAnchor::TopLeft),
+                                                (tr(l, "右上", "TR"), WatermarkAnchor::TopRight),
+                                                (tr(l, "左下", "BL"), WatermarkAnchor::BottomLeft),
+                                                (tr(l, "右下", "BR"), WatermarkAnchor::BottomRight),
+                                                (tr(l, "居中", "Center"), WatermarkAnchor::Center),
                                             ],
                                             p,
                                             false,
@@ -2432,7 +2603,7 @@ impl NullShotApp {
                         }
                         WatermarkStyle::AntiAiTiled | WatermarkStyle::RegionStamp => {
                             inset_divider(ui, p);
-                            setting_row(ui, "透明度", None, p, |ui| {
+                            setting_row(ui, tr(l, "透明度", "Opacity"), None, p, |ui| {
                                 let mut pct = (self.watermark.opacity * 100.0).round() as i32;
                                 let old = pct;
                                 mac_slider(ui, &mut pct, 6, 85, "%", p);
@@ -2442,7 +2613,7 @@ impl NullShotApp {
                                 }
                             });
                             inset_divider(ui, p);
-                            setting_row(ui, "字号与倾斜角", None, p, |ui| {
+                            setting_row(ui, tr(l, "字号大小", "Font Size"), None, p, |ui| {
                                 let mut fs = self.watermark.font_size.round() as i32;
                                 let old_fs = fs;
                                 mac_slider(ui, &mut fs, 12, 42, " px", p);
@@ -2452,7 +2623,7 @@ impl NullShotApp {
                                 }
                             });
                             inset_divider(ui, p);
-                            setting_row(ui, "倾斜角度", None, p, |ui| {
+                            setting_row(ui, tr(l, "倾斜角度", "Angle"), None, p, |ui| {
                                 let mut ang = self.watermark.angle_deg.round() as i32;
                                 let old_ang = ang;
                                 mac_slider(ui, &mut ang, -55, 55, "°", p);
@@ -2462,20 +2633,30 @@ impl NullShotApp {
                                 }
                             });
                             inset_divider(ui, p);
-                            setting_row(ui, "平铺间距", Some("数值越小越密集"), p, |ui| {
-                                let mut sp = (self.watermark.tile_spacing * 100.0).round() as i32;
-                                let old_sp = sp;
-                                mac_slider(ui, &mut sp, 60, 180, "%", p);
-                                if sp != old_sp {
-                                    self.watermark.tile_spacing = sp as f32 / 100.0;
-                                    changed = true;
-                                }
-                            });
+                            setting_row(
+                                ui,
+                                tr(l, "平铺间距", "Tile Spacing"),
+                                Some(tr(l, "数值越小越密集", "Lower values produce denser tiling")),
+                                p,
+                                |ui| {
+                                    let mut sp = (self.watermark.tile_spacing * 100.0).round() as i32;
+                                    let old_sp = sp;
+                                    mac_slider(ui, &mut sp, 60, 180, "%", p);
+                                    if sp != old_sp {
+                                        self.watermark.tile_spacing = sp as f32 / 100.0;
+                                        changed = true;
+                                    }
+                                },
+                            );
                             inset_divider(ui, p);
                             setting_row(
                                 ui,
-                                "自适应局部反色",
-                                Some("自动按底图明暗切换深/浅色字，防阈值一刀切"),
+                                tr(l, "自适应局部反色", "Adaptive Contrast"),
+                                Some(tr(
+                                    l,
+                                    "自动按底图明暗切换深/浅色字，防阈值一刀切",
+                                    "Switches text light/dark per local background brightness",
+                                )),
                                 p,
                                 |ui| {
                                     if mac_toggle(ui, &mut self.watermark.adaptive_contrast, p).changed() {
@@ -2486,8 +2667,12 @@ impl NullShotApp {
                             inset_divider(ui, p);
                             setting_row(
                                 ui,
-                                "抗 AI 微随机扰动",
-                                Some("随机微抖角度、字号与像素色偏，打破 AI 周期去水印先验"),
+                                tr(l, "抗 AI 微随机扰动", "Anti-AI Micro-Jitter"),
+                                Some(tr(
+                                    l,
+                                    "随机微抖角度、字号与像素色偏，打破 AI 周期去水印先验",
+                                    "Randomizes angle, size, and color offset to break AI removal priors",
+                                )),
                                 p,
                                 |ui| {
                                     if mac_toggle(ui, &mut self.watermark.anti_ai_jitter, p).changed() {
@@ -2498,13 +2683,13 @@ impl NullShotApp {
                         }
                         WatermarkStyle::CornerStamp => {
                             inset_divider(ui, p);
-                            setting_row(ui, "角标样式", None, p, |ui| {
+                            setting_row(ui, tr(l, "角标样式", "Badge Style"), None, p, |ui| {
                                 if segmented_control(
                                     ui,
                                     &mut self.watermark.badge_style,
                                     &[
-                                        ("毛玻璃胶囊", WatermarkBadgeStyle::FrostedPill),
-                                        ("极简纯字", WatermarkBadgeStyle::Minimal),
+                                        (tr(l, "毛玻璃胶囊", "Frosted Pill"), WatermarkBadgeStyle::FrostedPill),
+                                        (tr(l, "极简纯字", "Minimal"), WatermarkBadgeStyle::Minimal),
                                     ],
                                     p,
                                     false,
@@ -2513,16 +2698,16 @@ impl NullShotApp {
                                 }
                             });
                             inset_divider(ui, p);
-                            setting_row(ui, "锚点位置", None, p, |ui| {
+                            setting_row(ui, tr(l, "锚点位置", "Anchor Position"), None, p, |ui| {
                                 if segmented_control(
                                     ui,
                                     &mut self.watermark.anchor,
                                     &[
-                                        ("左上", WatermarkAnchor::TopLeft),
-                                        ("右上", WatermarkAnchor::TopRight),
-                                        ("左下", WatermarkAnchor::BottomLeft),
-                                        ("右下", WatermarkAnchor::BottomRight),
-                                        ("居中", WatermarkAnchor::Center),
+                                        (tr(l, "左上", "TL"), WatermarkAnchor::TopLeft),
+                                        (tr(l, "右上", "TR"), WatermarkAnchor::TopRight),
+                                        (tr(l, "左下", "BL"), WatermarkAnchor::BottomLeft),
+                                        (tr(l, "右下", "BR"), WatermarkAnchor::BottomRight),
+                                        (tr(l, "居中", "Center"), WatermarkAnchor::Center),
                                     ],
                                     p,
                                     false,
@@ -2531,7 +2716,7 @@ impl NullShotApp {
                                 }
                             });
                             inset_divider(ui, p);
-                            setting_row(ui, "不透明度", None, p, |ui| {
+                            setting_row(ui, tr(l, "不透明度", "Opacity"), None, p, |ui| {
                                 let mut pct = (self.watermark.opacity * 100.0).round() as i32;
                                 let old = pct;
                                 mac_slider(ui, &mut pct, 20, 100, "%", p);
@@ -2543,19 +2728,28 @@ impl NullShotApp {
                         }
                         WatermarkStyle::FooterFrame => {
                             inset_divider(ui, p);
-                            setting_row(ui, "签名栏配色", Some("在截图外底部延展，零遮挡正文"), p, |ui| {
-                                if segmented_control(
-                                    ui,
-                                    &mut self.watermark.footer_theme,
-                                    &[("浅色纸感", FooterTheme::Light), ("深色暗黑", FooterTheme::Dark)],
-                                    p,
-                                    false,
-                                ) {
-                                    changed = true;
-                                }
-                            });
+                            setting_row(
+                                ui,
+                                tr(l, "签名栏配色", "Footer Theme"),
+                                Some(tr(l, "在截图外底部延展，零遮挡正文", "Appends cleanly below the image with zero overlap")),
+                                p,
+                                |ui| {
+                                    if segmented_control(
+                                        ui,
+                                        &mut self.watermark.footer_theme,
+                                        &[
+                                            (tr(l, "浅色纸感", "Light"), FooterTheme::Light),
+                                            (tr(l, "深色暗黑", "Dark"), FooterTheme::Dark),
+                                        ],
+                                        p,
+                                        false,
+                                    ) {
+                                        changed = true;
+                                    }
+                                },
+                            );
                             inset_divider(ui, p);
-                            setting_row(ui, "右侧 EXIF 信息", None, p, |ui| {
+                            setting_row(ui, tr(l, "右侧 EXIF 信息", "Right EXIF Metadata"), None, p, |ui| {
                                 if ui
                                     .add(
                                         egui::TextEdit::singleline(
@@ -2582,20 +2776,24 @@ impl NullShotApp {
                             .logo_path
                             .as_deref()
                             .map(display_short_path)
-                            .unwrap_or_else(|| "未选择（支持透明 PNG / JPG）".into());
-                        setting_row(ui, "自定义 Logo", Some(&logo_desc), p, |ui| {
+                            .unwrap_or_else(|| {
+                                tr(l, "未选择（支持透明 PNG / JPG）", "None selected (PNG / JPG)").into()
+                            });
+                        setting_row(ui, tr(l, "自定义 Logo", "Custom Logo"), Some(&logo_desc), p, |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            if ui.button("选择图片…").clicked() {
+                            if ui.button(tr(l, "选择图片…", "Choose…")).clicked() {
                                 if let Some(path) = rfd::FileDialog::new()
-                                    .set_title("选择水印 Logo（推荐透明 PNG）")
-                                    .add_filter("图片", &["png", "jpg", "jpeg"])
+                                    .set_title(tr(l, "选择水印 Logo（推荐透明 PNG）", "Select Watermark Logo (transparent PNG recommended)"))
+                                    .add_filter(tr(l, "图片", "Image"), &["png", "jpg", "jpeg"])
                                     .pick_file()
                                 {
                                     self.watermark.logo_path = Some(path);
                                     changed = true;
                                 }
                             }
-                            if self.watermark.logo_path.is_some() && ui.button("清除").clicked() {
+                            if self.watermark.logo_path.is_some()
+                                && ui.button(tr(l, "清除", "Clear")).clicked()
+                            {
                                 self.watermark.logo_path = None;
                                 changed = true;
                             }
@@ -2609,13 +2807,21 @@ impl NullShotApp {
                 inset_group(ui, p, |ui| {
                     let preview_ctx = WatermarkContext::new("NullShot", 1280, 720, 2.0);
                     let expanded = expand_template(&self.watermark.blind_text_template, &preview_ctx);
-                    let byte_sub = format!(
-                        "预览: {} ({}/{} 字节，超出自动截断)",
-                        expanded,
-                        expanded.len(),
-                        MAX_BLIND_PAYLOAD_BYTES
-                    );
-                    setting_row(ui, "暗水印溯源信息", Some(&byte_sub), p, |ui| {
+                    let byte_sub = match l {
+                        Lang::Zh => format!(
+                            "预览: {} ({}/{} 字节，超出自动截断)",
+                            expanded,
+                            expanded.len(),
+                            MAX_BLIND_PAYLOAD_BYTES
+                        ),
+                        Lang::En => format!(
+                            "Preview: {} ({}/{} bytes max)",
+                            expanded,
+                            expanded.len(),
+                            MAX_BLIND_PAYLOAD_BYTES
+                        ),
+                    };
+                    setting_row(ui, tr(l, "暗水印溯源信息", "Blind Trace Payload"), Some(&byte_sub), p, |ui| {
                         if ui
                             .add(
                                 egui::TextEdit::singleline(&mut self.watermark.blind_text_template)
@@ -2629,8 +2835,12 @@ impl NullShotApp {
                     inset_divider(ui, p);
                     setting_row(
                         ui,
-                        "专属溯源密钥",
-                        Some("解码与防伪造必需，未知密钥无法读取或伪造"),
+                        tr(l, "专属溯源密钥", "Secret Trace Key"),
+                        Some(tr(
+                            l,
+                            "解码与防伪造必需，未知密钥无法读取或伪造",
+                            "Required for decoding and verification; unreadable without the exact key",
+                        )),
                         p,
                         |ui| {
                             if ui
@@ -2647,8 +2857,12 @@ impl NullShotApp {
                     inset_divider(ui, p);
                     setting_row(
                         ui,
-                        "暗水印抗压缩强度",
-                        Some("推荐 18（肉眼无感 + 抗微信压缩）；越高抗破坏越强"),
+                        tr(l, "暗水印抗压缩强度", "Blind Embed Strength"),
+                        Some(tr(
+                            l,
+                            "推荐 18（肉眼无感 + 抗微信压缩）；越高抗破坏越强",
+                            "18 recommended (invisible + JPEG-resilient); higher is more robust",
+                        )),
                         p,
                         |ui| {
                             let mut st = self.watermark.blind_strength.round() as i32;
@@ -2665,19 +2879,23 @@ impl NullShotApp {
                     // Forensic Decoder drop/pick action row
                     setting_row(
                         ui,
-                        "暗水印验真解码器",
-                        Some("支持直接把 PNG / JPG 图片拖进本窗口，或点击选图一键溯源"),
+                        tr(l, "暗水印验真解码器", "Forensic Blind Decoder"),
+                        Some(tr(
+                            l,
+                            "支持直接把 PNG / JPG 图片拖进本窗口，或点击选图一键溯源",
+                            "Drag & drop any PNG/JPG onto this window, or pick a file to verify",
+                        )),
                         p,
                         |ui| {
                             let btn_label = if self.forensic_busy {
-                                "正在解码…"
+                                tr(l, "正在解码…", "Decoding…")
                             } else {
-                                "选择图片验真…"
+                                tr(l, "选择图片验真…", "Verify Image…")
                             };
                             if ui.add_enabled(!self.forensic_busy, egui::Button::new(btn_label)).clicked() {
                                 if let Some(path) = rfd::FileDialog::new()
-                                    .set_title("选择要提取暗水印的图片")
-                                    .add_filter("图片", &["png", "jpg", "jpeg"])
+                                    .set_title(tr(l, "选择要提取暗水印的图片", "Select Image to Decode Blind Watermark"))
+                                    .add_filter(tr(l, "图片", "Image"), &["png", "jpg", "jpeg"])
                                     .pick_file()
                                 {
                                     self.start_forensic_decode(ctx, path);
@@ -2700,24 +2918,34 @@ impl NullShotApp {
                                         ui.horizontal(|ui| {
                                             ui.vertical(|ui| {
                                                 ui.label(
-                                                    egui::RichText::new(format!("溯源命中：{}", found.text))
-                                                        .size(12.5)
-                                                        .strong()
-                                                        .color(p.text_primary),
-                                                );
-                                                ui.label(
                                                     egui::RichText::new(format!(
-                                                        "校验通过 · 置信度 {:.0}%",
-                                                        found.confidence * 100.0
+                                                        "{}: {}",
+                                                        tr(l, "溯源命中", "Verified Trace"),
+                                                        found.text
                                                     ))
-                                                    .size(10.5)
-                                                    .color(p.text_secondary),
+                                                    .size(12.5)
+                                                    .strong()
+                                                    .color(p.text_primary),
+                                                );
+                                                let conf_msg = match l {
+                                                    Lang::Zh => format!("校验通过 · 置信度 {:.0}%", found.confidence * 100.0),
+                                                    Lang::En => format!("Verified · {:.0}% confidence", found.confidence * 100.0),
+                                                };
+                                                ui.label(
+                                                    egui::RichText::new(conf_msg)
+                                                        .size(10.5)
+                                                        .color(p.text_secondary),
                                                 );
                                             });
                                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                if ui.small_button("复制").clicked() {
+                                                if ui.small_button(tr(l, "复制", "Copy")).clicked() {
                                                     let _ = self.platform.copy_text_to_clipboard(&found.text);
-                                                    self.last_message = "已复制暗水印溯源信息".into();
+                                                    self.last_message = tr(
+                                                        l,
+                                                        "已复制暗水印溯源信息",
+                                                        "Copied trace payload to clipboard",
+                                                    )
+                                                    .into();
                                                 }
                                             });
                                         });
@@ -2725,16 +2953,18 @@ impl NullShotApp {
                             }
                             Ok(None) => {
                                 ui.label(
-                                    egui::RichText::new(
+                                    egui::RichText::new(tr(
+                                        l,
                                         "未检测到匹配当前密钥的暗水印，请确认密钥是否一致",
-                                    )
+                                        "No blind watermark matched the current secret key",
+                                    ))
                                     .size(11.5)
                                     .color(p.amber),
                                 );
                             }
                             Err(e) => {
                                 ui.label(
-                                    egui::RichText::new(format!("解码出错：{e}"))
+                                    egui::RichText::new(format!("{}: {e}", tr(l, "解码出错", "Decode error")))
                                         .size(11.5)
                                         .color(Color32::from_rgb(239, 68, 68)),
                                 );
@@ -2753,34 +2983,45 @@ impl NullShotApp {
     }
 
     fn render_recording_tab(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let l = self.lang;
         ui.label(
-            egui::RichText::new("录屏与滚动截图")
+            egui::RichText::new(tr(l, "录屏与滚动截图", "Recording & Scroll Capture"))
                 .size(17.0)
                 .strong()
                 .color(p.text_primary),
         );
         ui.add_space(2.0);
         ui.label(
-            egui::RichText::new("ScreenCaptureKit + VideoToolbox 硬件直写，支持在录屏前划定防 AI 实时遮挡区。")
-                .size(11.5)
-                .color(p.text_secondary),
+            egui::RichText::new(tr(
+                l,
+                "ScreenCaptureKit + VideoToolbox 硬件直写，支持在录屏前划定防 AI 实时遮挡区。",
+                "Hardware-accelerated ScreenCaptureKit + VideoToolbox capture with live anti-AI redaction zones.",
+            ))
+            .size(11.5)
+            .color(p.text_secondary),
         );
         ui.add_space(14.0);
 
         inset_group(ui, p, |ui| {
-            setting_row(ui, "默认输出格式", Some("MP4 走硬件编码，GIF 适合短动图分享"), p, |ui| {
-                if segmented_control(
-                    ui,
-                    &mut self.record_setup.format,
-                    &[("MP4 (H.264)", RecordingFormat::Mp4), ("GIF", RecordingFormat::Gif)],
-                    p,
-                    false,
-                ) {
-                    self.persist_config();
-                }
-            });
+            setting_row(
+                ui,
+                tr(l, "默认输出格式", "Default Format"),
+                Some(tr(l, "MP4 走硬件编码，GIF 适合短动图分享", "Hardware H.264 MP4 or lightweight GIF")),
+                p,
+                |ui| {
+                    if segmented_control(
+                        ui,
+                        &mut self.record_setup.format,
+                        &[("MP4 (H.264)", RecordingFormat::Mp4), ("GIF", RecordingFormat::Gif)],
+                        p,
+                        false,
+                    ) {
+                        self.persist_config();
+                    }
+                },
+            );
             inset_divider(ui, p);
-            setting_row(ui, "录制帧率", None, p, |ui| {
+            setting_row(ui, tr(l, "录制帧率", "Frame Rate"), None, p, |ui| {
                 if segmented_control(
                     ui,
                     &mut self.record_fps,
@@ -2792,68 +3033,118 @@ impl NullShotApp {
                 }
             });
             inset_divider(ui, p);
-            setting_row(ui, "默认录制系统音频（扬声器）", Some("同步采集桌面应用声音（仅 MP4）"), p, |ui| {
-                if mac_toggle(ui, &mut self.record_setup.capture_system_audio, p).changed() {
-                    self.persist_config();
-                }
-            });
-            inset_divider(ui, p);
-            setting_row(ui, "默认录制麦克风", Some("支持在录屏准备面板随时切换具体麦克风设备"), p, |ui| {
-                if mac_toggle(ui, &mut self.record_setup.capture_microphone, p).changed() {
-                    self.persist_config();
-                }
-            });
-            inset_divider(ui, p);
-            setting_row(ui, "默认开启摄像头画中画", Some("录制中可在圆形自拍窗上滚轮缩放或拖动位置"), p, |ui| {
-                ui.horizontal(|ui| {
-                    let mut pct = (self.record_setup.camera_pip_scale * 100.0).round() as i32;
-                    let old = pct;
-                    mac_slider(ui, &mut pct, 14, 48, "%", p);
-                    if pct != old {
-                        self.record_setup.camera_pip_scale = pct as f32 / 100.0;
+            setting_row(
+                ui,
+                tr(l, "默认录制系统音频（扬声器）", "Record System Audio"),
+                Some(tr(l, "同步采集桌面应用声音（仅 MP4）", "Captures desktop audio (MP4 only)")),
+                p,
+                |ui| {
+                    if mac_toggle(ui, &mut self.record_setup.capture_system_audio, p).changed() {
                         self.persist_config();
                     }
-                    if mac_toggle(ui, &mut self.record_setup.capture_camera, p).changed() {
-                        self.persist_config();
-                    }
-                });
-            });
-            inset_divider(ui, p);
-            setting_row(ui, "显示鼠标指针 / 点击光圈 / 按键提示", Some("支持原生点击光圈与实时按键 HUD 烧录"), p, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("指针").size(11.5).color(p.text_secondary));
-                    if mac_toggle(ui, &mut self.record_setup.show_cursor, p).changed() {
-                        self.persist_config();
-                    }
-                    ui.add_space(6.0);
-                    ui.label(egui::RichText::new("光圈").size(11.5).color(p.text_secondary));
-                    if mac_toggle(ui, &mut self.record_setup.show_mouse_clicks, p).changed() {
-                        self.persist_config();
-                    }
-                    ui.add_space(6.0);
-                    ui.label(egui::RichText::new("按键").size(11.5).color(p.text_secondary));
-                    if mac_toggle(ui, &mut self.record_setup.show_keystrokes, p).changed() {
-                        self.persist_config();
-                    }
-                });
-            });
-            inset_divider(ui, p);
-            setting_row(ui, "录制前倒计时", Some("点击「开始录制」后等待 3-2-1 再正式开录"), p, |ui| {
-                if segmented_control(
-                    ui,
-                    &mut self.record_setup.countdown_secs,
-                    &[("关闭", 0u8), ("3 秒", 3), ("5 秒", 5)],
-                    p,
-                    false,
-                ) {
-                    self.persist_config();
-                }
-            });
+                },
+            );
             inset_divider(ui, p);
             setting_row(
                 ui,
-                "录屏实时叠加水印",
-                Some("将「水印与溯源」中配置的可见水印 60fps 硬件直写进 MP4 / GIF"),
+                tr(l, "默认录制麦克风", "Record Microphone"),
+                Some(tr(
+                    l,
+                    "支持在录屏准备面板随时切换具体麦克风设备",
+                    "Switch specific microphone input anytime in the pre-record panel",
+                )),
+                p,
+                |ui| {
+                    if mac_toggle(ui, &mut self.record_setup.capture_microphone, p).changed() {
+                        self.persist_config();
+                    }
+                },
+            );
+            inset_divider(ui, p);
+            setting_row(
+                ui,
+                tr(l, "默认开启摄像头画中画", "Camera Picture-in-Picture"),
+                Some(tr(
+                    l,
+                    "录制中可在圆形自拍窗上滚轮缩放或拖动位置",
+                    "Scroll to resize or drag the circular selfie overlay while recording",
+                )),
+                p,
+                |ui| {
+                    ui.horizontal(|ui| {
+                        let mut pct = (self.record_setup.camera_pip_scale * 100.0).round() as i32;
+                        let old = pct;
+                        mac_slider(ui, &mut pct, 14, 48, "%", p);
+                        if pct != old {
+                            self.record_setup.camera_pip_scale = pct as f32 / 100.0;
+                            self.persist_config();
+                        }
+                        if mac_toggle(ui, &mut self.record_setup.capture_camera, p).changed() {
+                            self.persist_config();
+                        }
+                    });
+                },
+            );
+            inset_divider(ui, p);
+            setting_row(
+                ui,
+                tr(l, "显示鼠标指针 / 点击光圈 / 按键提示", "Cursor / Click Rings / Keystrokes"),
+                Some(tr(
+                    l,
+                    "支持原生点击光圈与实时按键 HUD 烧录",
+                    "Burns cursor, click ripples, and live keystroke HUD directly into video",
+                )),
+                p,
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(tr(l, "指针", "Cursor")).size(11.5).color(p.text_secondary));
+                        if mac_toggle(ui, &mut self.record_setup.show_cursor, p).changed() {
+                            self.persist_config();
+                        }
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(tr(l, "光圈", "Clicks")).size(11.5).color(p.text_secondary));
+                        if mac_toggle(ui, &mut self.record_setup.show_mouse_clicks, p).changed() {
+                            self.persist_config();
+                        }
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(tr(l, "按键", "Keys")).size(11.5).color(p.text_secondary));
+                        if mac_toggle(ui, &mut self.record_setup.show_keystrokes, p).changed() {
+                            self.persist_config();
+                        }
+                    });
+                },
+            );
+            inset_divider(ui, p);
+            setting_row(
+                ui,
+                tr(l, "录制前倒计时", "Pre-Record Countdown"),
+                Some(tr(
+                    l,
+                    "点击「开始录制」后等待 3-2-1 再正式开录",
+                    "Shows a 3-2-1 countdown before recording begins",
+                )),
+                p,
+                |ui| {
+                    if segmented_control(
+                        ui,
+                        &mut self.record_setup.countdown_secs,
+                        &[(tr(l, "关闭", "Off"), 0u8), (tr(l, "3 秒", "3s"), 3), (tr(l, "5 秒", "5s"), 5)],
+                        p,
+                        false,
+                    ) {
+                        self.persist_config();
+                    }
+                },
+            );
+            inset_divider(ui, p);
+            setting_row(
+                ui,
+                tr(l, "录屏实时叠加水印", "Live Recording Watermark"),
+                Some(tr(
+                    l,
+                    "将「水印与溯源」中配置的可见水印 60fps 硬件直写进 MP4 / GIF",
+                    "Overlays your configured visible watermark into MP4 / GIF at 60fps",
+                )),
                 p,
                 |ui| {
                     if mac_toggle(ui, &mut self.watermark.record_watermark_enabled, p).changed() {
@@ -2900,22 +3191,22 @@ impl NullShotApp {
                 // 1. Global Customizable Shortcuts
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("全局快捷键")
+                        egui::RichText::new(tr(l, "全局快捷键", "Global Shortcuts"))
                             .size(11.5)
                             .strong()
                             .color(p.text_secondary),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let is_default = self.hotkeys == HotkeyConfig::default();
-                        if !is_default && ui.small_button("恢复默认").clicked() {
+                        if !is_default && ui.small_button(tr(l, "恢复默认", "Reset Defaults")).clicked() {
                             self.recording_hotkey = None;
                             self.hotkeys = HotkeyConfig::default();
                             let errs = self.tray_hotkeys.apply_hotkeys(&self.hotkeys);
                             self.persist_config();
                             self.last_message = if errs.is_empty() {
-                                "已恢复默认全局快捷键".into()
+                                tr(l, "已恢复默认全局快捷键", "Global shortcuts reset to defaults").into()
                             } else {
-                                errs.join("；")
+                                errs.join(tr(l, "；", "; "))
                             };
                         }
                     });
@@ -2929,7 +3220,7 @@ impl NullShotApp {
                         let is_recording = self.recording_hotkey == Some(slot);
                         let bound = self.hotkeys.get(slot).is_some();
                         let label = if is_recording {
-                            "请按下快捷键…".to_string()
+                            tr(l, "请按下快捷键…", "Press keys…").to_string()
                         } else {
                             self.hotkeys.label(slot)
                         };
@@ -2952,14 +3243,20 @@ impl NullShotApp {
                                         p.text_muted
                                     },
                                 );
-                                if clr_resp.on_hover_text("清除此快捷键").clicked() {
+                                if clr_resp
+                                    .on_hover_text(tr(l, "清除此快捷键", "Clear shortcut"))
+                                    .clicked()
+                                {
                                     self.hotkeys.set(slot, None);
                                     let errs = self.tray_hotkeys.apply_hotkeys(&self.hotkeys);
                                     self.persist_config();
                                     self.last_message = if errs.is_empty() {
-                                        format!("已清除「{}」的全局快捷键", slot.title())
+                                        match l {
+                                            Lang::Zh => format!("已清除「{}」的全局快捷键", slot.title()),
+                                            Lang::En => format!("Cleared shortcut for \"{}\"", slot.title()),
+                                        }
                                     } else {
-                                        errs.join("；")
+                                        errs.join(tr(l, "；", "; "))
                                     };
                                 }
                             }
@@ -3001,14 +3298,22 @@ impl NullShotApp {
                                 txt_col,
                             );
                             let tip = if is_recording {
-                                "按下组合键即可生效 · Esc 取消 · Backspace 清除"
+                                tr(
+                                    l,
+                                    "按下组合键即可生效 · Esc 取消 · Backspace 清除",
+                                    "Press key combo · Esc to cancel · Backspace to clear",
+                                )
                             } else {
-                                "点击自定义快捷键（支持 ⌘/⌃/⌥ 组合键或 F1–F12）"
+                                tr(
+                                    l,
+                                    "点击自定义快捷键（支持 ⌘/⌃/⌥ 组合键或 F1–F12）",
+                                    "Click to customize (⌘/⌃/⌥ combos or F1–F12)",
+                                )
                             };
                             if resp.on_hover_text(tip).clicked() {
                                 if is_recording {
                                     self.cancel_hotkey_recording();
-                                    self.last_message = "已取消修改快捷键".into();
+                                    self.last_message = tr(l, "已取消修改快捷键", "Shortcut editing cancelled").into();
                                 } else {
                                     self.begin_hotkey_recording(slot);
                                 }
@@ -3023,8 +3328,12 @@ impl NullShotApp {
                 inset_group(ui, p, |ui| {
                     setting_row(
                         ui,
-                        "开机自动启动",
-                        Some("登录 macOS 后自动后台就绪（支持系统登录项管理）"),
+                        tr(l, "开机自动启动", "Launch at Login"),
+                        Some(tr(
+                            l,
+                            "登录 macOS 后自动后台就绪（支持系统登录项管理）",
+                            "Starts silently in the background when you log in to macOS",
+                        )),
                         p,
                         |ui| {
                             let mut on = self.launch_at_login;
@@ -3033,13 +3342,16 @@ impl NullShotApp {
                                     Ok(()) => {
                                         self.launch_at_login = on;
                                         self.last_message = if on {
-                                            "已开启开机自动启动".into()
+                                            tr(l, "已开启开机自动启动", "Launch at login enabled").into()
                                         } else {
-                                            "已关闭开机自动启动".into()
+                                            tr(l, "已关闭开机自动启动", "Launch at login disabled").into()
                                         };
                                     }
                                     Err(e) => {
-                                        self.last_message = format!("设置开机自启失败: {e}");
+                                        self.last_message = format!(
+                                            "{}: {e}",
+                                            tr(l, "设置开机自启失败", "Failed to update launch at login")
+                                        );
                                     }
                                 }
                             }
@@ -3048,8 +3360,12 @@ impl NullShotApp {
                     inset_divider(ui, p);
                     setting_row(
                         ui,
-                        "启动时静默常驻菜单栏",
-                        Some("开启后启动不弹主窗口、不占程序坞，随时按快捷键截图"),
+                        tr(l, "启动时静默常驻菜单栏", "Start Minimized to Menu Bar"),
+                        Some(tr(
+                            l,
+                            "开启后启动不弹主窗口、不占程序坞，随时按快捷键截图",
+                            "Starts without opening the Hub window or Dock icon",
+                        )),
                         p,
                         |ui| {
                             if mac_toggle(ui, &mut self.start_minimized, p).changed() {
@@ -3060,14 +3376,21 @@ impl NullShotApp {
                     inset_divider(ui, p);
                     setting_row(
                         ui,
-                        "关闭主窗口 (×) 时",
-                        Some("收起到菜单栏时自动从程序坞和 ⌘+Tab 隐藏，不再占位"),
+                        tr(l, "关闭主窗口 (×) 时", "When Closing Hub Window (×)"),
+                        Some(tr(
+                            l,
+                            "收起到菜单栏时自动从程序坞和 ⌘+Tab 隐藏，不再占位",
+                            "Hiding to menu bar removes the app from Dock and ⌘+Tab",
+                        )),
                         p,
                         |ui| {
                             if segmented_control(
                                 ui,
                                 &mut self.close_to_tray,
-                                &[("收起到菜单栏", true), ("直接退出", false)],
+                                &[
+                                    (tr(l, "收起到菜单栏", "Hide to Menu Bar"), true),
+                                    (tr(l, "直接退出", "Quit App"), false),
+                                ],
                                 p,
                                 false,
                             ) {
@@ -3076,47 +3399,60 @@ impl NullShotApp {
                         },
                     );
                     inset_divider(ui, p);
-                    setting_row(ui, "默认保存位置", Some(&short_dir), p, |ui| {
+                    setting_row(ui, tr(l, "默认保存位置", "Default Save Folder"), Some(&short_dir), p, |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        if ui.button("选择文件夹…").clicked() {
+                        if ui.button(tr(l, "选择文件夹…", "Choose…")).clicked() {
                             if let Some(folder) = rfd::FileDialog::new()
-                                .set_title("选择 NullShot 默认保存文件夹")
+                                .set_title(tr(l, "选择 NullShot 默认保存文件夹", "Choose Default Save Folder"))
                                 .set_directory(&self.save_dir)
                                 .pick_folder()
                             {
                                 self.save_dir = folder;
                                 self.persist_config();
                                 self.last_message = format!(
-                                    "默认保存位置已更新为 {}",
+                                    "{} {}",
+                                    tr(l, "默认保存位置已更新为", "Save folder set to"),
                                     display_short_path(&self.save_dir)
                                 );
                             }
                         }
-                        if ui.button("打开").clicked() {
+                        if ui.button(tr(l, "打开", "Open")).clicked() {
                             open_folder_in_file_manager(&self.save_dir);
                         }
                         if is_custom_dir
                             && ui
-                                .button("默认")
-                                .on_hover_text("恢复为 ~/Downloads")
+                                .button(tr(l, "默认", "Default"))
+                                .on_hover_text(tr(l, "恢复为 ~/Downloads", "Reset to ~/Downloads"))
                                 .clicked()
                         {
                             self.save_dir = default_dl.clone();
                             self.persist_config();
-                            self.last_message = "已恢复默认保存位置为 ~/Downloads".into();
+                            self.last_message = tr(
+                                l,
+                                "已恢复默认保存位置为 ~/Downloads",
+                                "Save folder reset to ~/Downloads",
+                            )
+                            .into();
                         }
                     });
                     inset_divider(ui, p);
                     setting_row(
                         ui,
-                        "截图导出格式",
-                        Some("无元数据纯净导出；JPEG 可显著减小体积"),
+                        tr(l, "截图导出格式", "Screenshot Format"),
+                        Some(tr(
+                            l,
+                            "无元数据纯净导出；JPEG 可显著减小体积",
+                            "Zero-metadata export; JPEG produces much smaller files",
+                        )),
                         p,
                         |ui| {
                             if segmented_control(
                                 ui,
                                 &mut self.export_format,
-                                &[("PNG 无损", ImageExportFormat::Png), ("JPEG 轻量化", ImageExportFormat::Jpeg)],
+                                &[
+                                    (tr(l, "PNG 无损", "PNG Lossless"), ImageExportFormat::Png),
+                                    (tr(l, "JPEG 轻量化", "JPEG Compact"), ImageExportFormat::Jpeg),
+                                ],
                                 p,
                                 false,
                             ) {
@@ -3126,7 +3462,7 @@ impl NullShotApp {
                     );
                     if self.export_format == ImageExportFormat::Jpeg {
                         inset_divider(ui, p);
-                        setting_row(ui, "JPEG 压缩质量", None, p, |ui| {
+                        setting_row(ui, tr(l, "JPEG 压缩质量", "JPEG Quality"), None, p, |ui| {
                             let mut q = self.jpeg_quality as i32;
                             let old = q;
                             mac_slider(ui, &mut q, 60, 100, "%", p);
@@ -3139,8 +3475,8 @@ impl NullShotApp {
                     inset_divider(ui, p);
                     setting_row(
                         ui,
-                        "文件命名模板",
-                        Some("支持变量 {date} {time} {ts}"),
+                        tr(l, "文件命名模板", "Filename Template"),
+                        Some(tr(l, "支持变量 {date} {time} {ts}", "Variables: {date} {time} {ts}")),
                         p,
                         |ui| {
                             if ui
@@ -3179,7 +3515,15 @@ impl NullShotApp {
                             ) {
                                 self.language_pref = pref;
                                 self.lang = resolve_lang(pref);
+                                set_lang(self.lang);
+                                self.platform.set_ui_language(self.lang == Lang::En);
                                 self.tray_hotkeys.apply_language(self.lang);
+                                self.last_message = tr(
+                                    self.lang,
+                                    "已切换界面语言为简体中文",
+                                    "Language switched to English",
+                                )
+                                .into();
                                 self.persist_config();
                             }
                         },
@@ -3250,9 +3594,9 @@ impl NullShotApp {
                             ui,
                             &mut pref,
                             &[
-                                ("跟随系统", AppearancePreference::System),
-                                ("浅色", AppearancePreference::Light),
-                                ("深色", AppearancePreference::Dark),
+                                (tr(l, "跟随系统", "System"), AppearancePreference::System),
+                                (tr(l, "浅色", "Light"), AppearancePreference::Light),
+                                (tr(l, "深色", "Dark"), AppearancePreference::Dark),
                             ],
                             p,
                             false,
@@ -3266,7 +3610,7 @@ impl NullShotApp {
 
                 ui.add_space(12.0);
                 ui.label(
-                    egui::RichText::new("系统权限状态")
+                    egui::RichText::new(tr(l, "系统权限状态", "System Permissions"))
                         .size(11.5)
                         .strong()
                         .color(p.text_secondary),
@@ -3276,41 +3620,59 @@ impl NullShotApp {
                 let has_mic = self.platform.check_microphone_permission();
                 let has_cam = self.platform.check_camera_permission();
                 inset_group(ui, p, |ui| {
-                    setting_row(ui, "屏幕录制权限", Some("截图、滚动拼接与硬件录屏必需"), p, |ui| {
-                        if has_perm {
-                            ui.label(egui::RichText::new("已授权").size(12.0).color(p.green));
-                        } else if ui.button("去授权").clicked() {
-                            self.platform.request_screen_permission();
-                        }
-                    });
-                    inset_divider(ui, p);
-                    setting_row(ui, "辅助功能权限", Some("自动滚屏、UI 控件精准吸附与全局按键提示"), p, |ui| {
-                        if has_ax {
-                            ui.label(egui::RichText::new("已授权").size(12.0).color(p.green));
-                        } else if ui.button("去授权").clicked() {
-                            self.platform.request_accessibility_permission();
-                        }
-                    });
-                    inset_divider(ui, p);
-                    setting_row(ui, "麦克风 / 摄像头权限", Some("录屏解说与圆形自拍画中画按需启用"), p, |ui| {
-                        ui.horizontal(|ui| {
-                            if has_mic {
-                                ui.label(egui::RichText::new("麦✓").size(11.5).color(p.green));
-                            } else if ui.small_button("授权麦").clicked() {
-                                self.platform.request_microphone_permission();
+                    setting_row(
+                        ui,
+                        tr(l, "屏幕录制权限", "Screen Recording"),
+                        Some(tr(l, "截图、滚动拼接与硬件录屏必需", "Required for screenshots, scroll capture, and recording")),
+                        p,
+                        |ui| {
+                            if has_perm {
+                                ui.label(egui::RichText::new(tr(l, "已授权", "Granted")).size(12.0).color(p.green));
+                            } else if ui.button(tr(l, "去授权", "Grant")).clicked() {
+                                self.platform.request_screen_permission();
                             }
-                            if has_cam {
-                                ui.label(egui::RichText::new("摄✓").size(11.5).color(p.green));
-                            } else if ui.small_button("授权摄").clicked() {
-                                self.platform.request_camera_permission();
+                        },
+                    );
+                    inset_divider(ui, p);
+                    setting_row(
+                        ui,
+                        tr(l, "辅助功能权限", "Accessibility"),
+                        Some(tr(l, "自动滚屏、UI 控件精准吸附与全局按键提示", "Used for auto-scroll, UI element snapping, and keystroke HUD")),
+                        p,
+                        |ui| {
+                            if has_ax {
+                                ui.label(egui::RichText::new(tr(l, "已授权", "Granted")).size(12.0).color(p.green));
+                            } else if ui.button(tr(l, "去授权", "Grant")).clicked() {
+                                self.platform.request_accessibility_permission();
                             }
-                        });
-                    });
+                        },
+                    );
+                    inset_divider(ui, p);
+                    setting_row(
+                        ui,
+                        tr(l, "麦克风 / 摄像头权限", "Microphone & Camera"),
+                        Some(tr(l, "录屏解说与圆形自拍画中画按需启用", "Optional, used for narration and camera PiP recording")),
+                        p,
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                if has_mic {
+                                    ui.label(egui::RichText::new(tr(l, "麦✓", "Mic ✓")).size(11.5).color(p.green));
+                                } else if ui.small_button(tr(l, "授权麦", "Allow Mic")).clicked() {
+                                    self.platform.request_microphone_permission();
+                                }
+                                if has_cam {
+                                    ui.label(egui::RichText::new(tr(l, "摄✓", "Cam ✓")).size(11.5).color(p.green));
+                                } else if ui.small_button(tr(l, "授权摄", "Allow Cam")).clicked() {
+                                    self.platform.request_camera_permission();
+                                }
+                            });
+                        },
+                    );
                 });
 
                 if !self.recent_outputs.is_empty() {
                     ui.add_space(12.0);
-                    ui.label(egui::RichText::new("最近操作").size(11.5).color(p.text_muted));
+                    ui.label(egui::RichText::new(tr(l, "最近操作", "Recent Activity")).size(11.5).color(p.text_muted));
                     ui.add_space(4.0);
                     inset_group(ui, p, |ui| {
                         for (i, item) in self.recent_outputs.iter().enumerate() {

@@ -214,6 +214,7 @@ mod ffi {
             format_label: *const c_char,
             elapsed_ms: u64,
         );
+        pub fn ns_set_ui_language(is_english: bool);
     }
 }
 
@@ -754,6 +755,10 @@ impl PlatformBackend for MacOsPlatform {
 
     fn set_dock_icon_visible(&self, visible: bool) {
         unsafe { ffi::ns_set_dock_icon_visible(visible) };
+    }
+
+    fn set_ui_language(&self, is_english: bool) {
+        unsafe { ffi::ns_set_ui_language(is_english) };
     }
 
     fn is_launch_at_login(&self) -> bool {

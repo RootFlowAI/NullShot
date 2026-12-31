@@ -2858,6 +2858,13 @@ void ns_hide_recording_panels(void) {
     });
 }
 
+static BOOL gNullShotIsEnglish = NO;
+#define NS_T(zh, en) (gNullShotIsEnglish ? (en) : (zh))
+
+void ns_set_ui_language(bool is_english) {
+    gNullShotIsEnglish = is_english ? YES : NO;
+}
+
 void ns_show_recording_panels(
     float global_x,
     float global_y,
@@ -2898,7 +2905,7 @@ void ns_show_recording_panels(
             [suffix appendFormat:@" · 🛡%u", live_redaction_count];
         }
         if (has_watermark) {
-            [suffix appendString:@" · 水印"];
+            [suffix appendString:NS_T(@" · 水印", @" · WM")];
         }
         ctrl.badgeSuffix = suffix;
 
@@ -3005,7 +3012,7 @@ void ns_show_recording_panels(
         pauseBtn.layer.cornerRadius = 7.0;
         pauseBtn.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.22 green:0.23 blue:0.27 alpha:1.0].CGColor;
         pauseBtn.attributedTitle = [[NSAttributedString alloc]
-            initWithString:@"暂停"
+            initWithString:NS_T(@"暂停", @"Pause")
                 attributes:@{
                     NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium],
                     NSForegroundColorAttributeName: [NSColor whiteColor],
@@ -3022,7 +3029,7 @@ void ns_show_recording_panels(
         stopBtn.layer.cornerRadius = 7.0;
         stopBtn.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.92 green:0.25 blue:0.20 alpha:1.0].CGColor;
         stopBtn.attributedTitle = [[NSAttributedString alloc]
-            initWithString:@"停止"
+            initWithString:NS_T(@"停止", @"Stop")
                 attributes:@{
                     NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightSemibold],
                     NSForegroundColorAttributeName: [NSColor whiteColor],
@@ -3065,7 +3072,7 @@ void ns_update_recording_panels(uint64_t elapsed_ms, uint64_t frames_written, bo
             ? [NSColor colorWithCalibratedRed:0.96 green:0.62 blue:0.04 alpha:1.0].CGColor
             : [NSColor colorWithCalibratedRed:0.96 green:0.26 blue:0.21 alpha:1.0].CGColor;
         gRecHudCtrl.pauseBtn.attributedTitle = [[NSAttributedString alloc]
-            initWithString:(is_paused ? @"继续" : @"暂停")
+            initWithString:(is_paused ? NS_T(@"继续", @"Resume") : NS_T(@"暂停", @"Pause"))
                 attributes:@{
                     NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium],
                     NSForegroundColorAttributeName: [NSColor whiteColor],
@@ -3163,7 +3170,7 @@ static NullShotRecDoneController *gRecDoneCtrl = nil;
             self.trimEndSlider.doubleValue = en;
         }
     }
-    self.trimRangeLabel.stringValue = [NSString stringWithFormat:@"保留 %.1fs – %.1fs（共 %.1fs）", st, en, MAX(0.0, en - st)];
+    self.trimRangeLabel.stringValue = [NSString stringWithFormat:NS_T(@"保留 %.1fs – %.1fs（共 %.1fs）", @"Keep %.1fs – %.1fs (%.1fs)"), st, en, MAX(0.0, en - st)];
 }
 
 - (void)onApplyTrim:(id)sender {
@@ -3175,7 +3182,7 @@ static NullShotRecDoneController *gRecDoneCtrl = nil;
 
     self.btnApplyTrim.enabled = NO;
     self.btnApplyTrim.attributedTitle = [[NSAttributedString alloc]
-        initWithString:@"裁剪中…"
+        initWithString:NS_T(@"裁剪中…", @"Trimming…")
             attributes:@{
                 NSFontAttributeName: [NSFont systemFontOfSize:11.0 weight:NSFontWeightSemibold],
                 NSForegroundColorAttributeName: [NSColor whiteColor],
@@ -3208,25 +3215,25 @@ static NullShotRecDoneController *gRecDoneCtrl = nil;
                 self.trimStartSlider.doubleValue = 0.0;
                 self.trimEndSlider.maxValue = newDur;
                 self.trimEndSlider.doubleValue = newDur;
-                self.trimRangeLabel.stringValue = [NSString stringWithFormat:@"已无损裁剪为 %.1fs ✓", newDur];
+                self.trimRangeLabel.stringValue = [NSString stringWithFormat:NS_T(@"已无损裁剪为 %.1fs ✓", @"Trimmed losslessly to %.1fs ✓"), newDur];
                 NSDictionary *attrs = [fm attributesOfItemAtPath:srcPath error:nil];
                 unsigned long long bytes = [attrs fileSize];
                 NSString *sizeStr = (bytes >= 1024 * 1024)
                     ? [NSString stringWithFormat:@"%.1f MB", (double)bytes / (1024.0 * 1024.0)]
                     : [NSString stringWithFormat:@"%.0f KB", MAX(1.0, (double)bytes / 1024.0)];
                 uint64_t secs = (uint64_t)llround(newDur);
-                self.subLabel.stringValue = [NSString stringWithFormat:@"%02llu:%02llu · %@ · 已裁剪保存", secs / 60, secs % 60, sizeStr];
+                self.subLabel.stringValue = [NSString stringWithFormat:NS_T(@"%02llu:%02llu · %@ · 已裁剪保存", @"%02llu:%02llu · %@ · Trimmed"), secs / 60, secs % 60, sizeStr];
                 self.btnApplyTrim.attributedTitle = [[NSAttributedString alloc]
-                    initWithString:@"应用裁剪"
+                    initWithString:NS_T(@"应用裁剪", @"Apply Trim")
                         attributes:@{
                             NSFontAttributeName: [NSFont systemFontOfSize:11.0 weight:NSFontWeightSemibold],
                             NSForegroundColorAttributeName: [NSColor whiteColor],
                         }];
             } else {
                 [[NSFileManager defaultManager] removeItemAtPath:tmpPath error:nil];
-                self.trimRangeLabel.stringValue = @"裁剪失败（视频过短或格式受限）";
+                self.trimRangeLabel.stringValue = NS_T(@"裁剪失败（视频过短或格式受限）", @"Trim failed (clip too short or unsupported)");
                 self.btnApplyTrim.attributedTitle = [[NSAttributedString alloc]
-                    initWithString:@"重试裁剪"
+                    initWithString:NS_T(@"重试裁剪", @"Retry Trim")
                         attributes:@{
                             NSFontAttributeName: [NSFont systemFontOfSize:11.0 weight:NSFontWeightSemibold],
                             NSForegroundColorAttributeName: [NSColor whiteColor],
@@ -3242,7 +3249,7 @@ static NullShotRecDoneController *gRecDoneCtrl = nil;
     if (ns_copy_file_to_clipboard([self.filePath UTF8String])) {
         self.btnCopy.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.10 green:0.72 blue:0.42 alpha:1.0].CGColor;
         self.btnCopy.attributedTitle = [[NSAttributedString alloc]
-            initWithString:@"已复制 ✓"
+            initWithString:NS_T(@"已复制 ✓", @"Copied ✓")
                 attributes:@{
                     NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightSemibold],
                     NSForegroundColorAttributeName: [NSColor whiteColor],
@@ -3265,7 +3272,7 @@ static NullShotRecDoneController *gRecDoneCtrl = nil;
     [NSApp activateIgnoringOtherApps:YES];
 
     NSSavePanel *sp = [NSSavePanel savePanel];
-    sp.title = @"保存录屏文件";
+    sp.title = NS_T(@"保存录屏文件", @"Save Recording");
     sp.nameFieldStringValue = fileName;
     if (ext.length > 0) {
         UTType *ut = [UTType typeWithFilenameExtension:ext];
@@ -3416,13 +3423,13 @@ void ns_show_recording_done_panel(const char *file_path, const char *format_labe
         [headerBox addSubview:thumbView];
 
         // Title & metadata
-        NSTextField *titleLbl = [NSTextField labelWithString:[NSString stringWithFormat:@"%@ 录制完成", fmtStr]];
+        NSTextField *titleLbl = [NSTextField labelWithString:[NSString stringWithFormat:NS_T(@"%@ 录制完成", @"%@ Recording Saved"), fmtStr]];
         titleLbl.frame = NSMakeRect(120, 72, 210, 20);
         titleLbl.font = [NSFont systemFontOfSize:13.5 weight:NSFontWeightSemibold];
         titleLbl.textColor = [NSColor whiteColor];
         [headerBox addSubview:titleLbl];
 
-        NSTextField *subLbl = [NSTextField labelWithString:[NSString stringWithFormat:@"%@ · %@ · 已存至保存目录", durStr, sizeStr]];
+        NSTextField *subLbl = [NSTextField labelWithString:[NSString stringWithFormat:NS_T(@"%@ · %@ · 已存至保存目录", @"%@ · %@ · Saved"), durStr, sizeStr]];
         subLbl.frame = NSMakeRect(120, 52, cardW - 140, 16);
         subLbl.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightRegular];
         subLbl.textColor = [NSColor colorWithCalibratedWhite:0.74 alpha:1.0];
@@ -3454,7 +3461,7 @@ void ns_show_recording_done_panel(const char *file_path, const char *format_labe
         copyBtn.layer.cornerRadius = 7.0;
         copyBtn.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.06 green:0.44 blue:0.96 alpha:1.0].CGColor;
         copyBtn.attributedTitle = [[NSAttributedString alloc]
-            initWithString:@"复制"
+            initWithString:NS_T(@"复制", @"Copy")
                 attributes:@{
                     NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightSemibold],
                     NSForegroundColorAttributeName: [NSColor whiteColor],
@@ -3471,7 +3478,7 @@ void ns_show_recording_done_panel(const char *file_path, const char *format_labe
         saveBtn.layer.cornerRadius = 7.0;
         saveBtn.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.22 green:0.23 blue:0.27 alpha:1.0].CGColor;
         saveBtn.attributedTitle = [[NSAttributedString alloc]
-            initWithString:@"另存为"
+            initWithString:NS_T(@"另存为", @"Save As")
                 attributes:@{
                     NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium],
                     NSForegroundColorAttributeName: [NSColor whiteColor],
@@ -3488,7 +3495,7 @@ void ns_show_recording_done_panel(const char *file_path, const char *format_labe
             trimBtn.layer.cornerRadius = 7.0;
             trimBtn.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.22 green:0.23 blue:0.27 alpha:1.0].CGColor;
             trimBtn.attributedTitle = [[NSAttributedString alloc]
-                initWithString:@"裁剪"
+                initWithString:NS_T(@"裁剪", @"Trim")
                     attributes:@{
                         NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium],
                         NSForegroundColorAttributeName: [NSColor whiteColor],
@@ -3505,7 +3512,7 @@ void ns_show_recording_done_panel(const char *file_path, const char *format_labe
         finderBtn.layer.cornerRadius = 7.0;
         finderBtn.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.22 green:0.23 blue:0.27 alpha:1.0].CGColor;
         finderBtn.attributedTitle = [[NSAttributedString alloc]
-            initWithString:@"访达"
+            initWithString:NS_T(@"访达", @"Finder")
                 attributes:@{
                     NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium],
                     NSForegroundColorAttributeName: [NSColor whiteColor],
@@ -3520,7 +3527,7 @@ void ns_show_recording_done_panel(const char *file_path, const char *format_labe
         delBtn.layer.cornerRadius = 7.0;
         delBtn.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.42 green:0.16 blue:0.16 alpha:0.90].CGColor;
         delBtn.attributedTitle = [[NSAttributedString alloc]
-            initWithString:@"删"
+            initWithString:NS_T(@"删", @"Del")
                 attributes:@{
                     NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium],
                     NSForegroundColorAttributeName: [NSColor colorWithCalibratedRed:1.0 green:0.65 blue:0.65 alpha:1.0],
@@ -3535,7 +3542,7 @@ void ns_show_recording_done_panel(const char *file_path, const char *format_labe
             drawer.autoresizingMask = NSViewWidthSizable | NSViewMaxYMargin;
             drawer.hidden = YES;
 
-            NSTextField *rangeLbl = [NSTextField labelWithString:[NSString stringWithFormat:@"保留 0.0s – %.1fs（无损掐头去尾）", totalSec]];
+            NSTextField *rangeLbl = [NSTextField labelWithString:[NSString stringWithFormat:NS_T(@"保留 0.0s – %.1fs（无损掐头去尾）", @"Keep 0.0s – %.1fs (Lossless Trim)"), totalSec]];
             rangeLbl.frame = NSMakeRect(0, 44, cardW - 110, 16);
             rangeLbl.font = [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightMedium];
             rangeLbl.textColor = [NSColor colorWithCalibratedWhite:0.82 alpha:1.0];
@@ -3548,7 +3555,7 @@ void ns_show_recording_done_panel(const char *file_path, const char *format_labe
             applyBtn.layer.cornerRadius = 6.0;
             applyBtn.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.12 green:0.68 blue:0.42 alpha:1.0].CGColor;
             applyBtn.attributedTitle = [[NSAttributedString alloc]
-                initWithString:@"应用裁剪"
+                initWithString:NS_T(@"应用裁剪", @"Apply Trim")
                     attributes:@{
                         NSFontAttributeName: [NSFont systemFontOfSize:11.0 weight:NSFontWeightSemibold],
                         NSForegroundColorAttributeName: [NSColor whiteColor],
@@ -3558,7 +3565,7 @@ void ns_show_recording_done_panel(const char *file_path, const char *format_labe
             [drawer addSubview:applyBtn];
             ctrl.btnApplyTrim = applyBtn;
 
-            NSTextField *sLbl = [NSTextField labelWithString:@"起"];
+            NSTextField *sLbl = [NSTextField labelWithString:NS_T(@"起", @"In")];
             sLbl.frame = NSMakeRect(0, 22, 18, 16);
             sLbl.font = [NSFont systemFontOfSize:10.5];
             sLbl.textColor = [NSColor colorWithCalibratedWhite:0.65 alpha:1.0];
@@ -3570,7 +3577,7 @@ void ns_show_recording_done_panel(const char *file_path, const char *format_labe
             [drawer addSubview:sSl];
             ctrl.trimStartSlider = sSl;
 
-            NSTextField *eLbl = [NSTextField labelWithString:@"止"];
+            NSTextField *eLbl = [NSTextField labelWithString:NS_T(@"止", @"Out")];
             eLbl.frame = NSMakeRect(0, 2, 18, 16);
             eLbl.font = [NSFont systemFontOfSize:10.5];
             eLbl.textColor = [NSColor colorWithCalibratedWhite:0.65 alpha:1.0];
@@ -3759,13 +3766,13 @@ void ns_show_scroll_panels(
         dot.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.12 green:0.78 blue:0.46 alpha:1.0].CGColor;
         [bg addSubview:dot];
 
-        NSTextField *titleLbl = [NSTextField labelWithString:@"滚动长截图采集中…"];
+        NSTextField *titleLbl = [NSTextField labelWithString:NS_T(@"滚动长截图采集中…", @"Scroll Capturing…")];
         titleLbl.frame = NSMakeRect(32, 23, 218, 17);
         titleLbl.font = [NSFont monospacedDigitSystemFontOfSize:12.0 weight:NSFontWeightSemibold];
         titleLbl.textColor = [NSColor whiteColor];
         [bg addSubview:titleLbl];
 
-        NSTextField *subLbl = [NSTextField labelWithString:@"向下滚动页面即可实时拼接"];
+        NSTextField *subLbl = [NSTextField labelWithString:NS_T(@"向下滚动页面即可实时拼接", @"Scroll down slowly to stitch live")];
         subLbl.frame = NSMakeRect(32, 6, 218, 15);
         subLbl.font = [NSFont systemFontOfSize:10.5];
         subLbl.textColor = [NSColor colorWithCalibratedWhite:0.72 alpha:1.0];
@@ -3786,7 +3793,7 @@ void ns_show_scroll_panels(
             ? [NSColor colorWithCalibratedRed:0.06 green:0.44 blue:0.96 alpha:1.0].CGColor
             : [NSColor colorWithCalibratedRed:0.22 green:0.23 blue:0.27 alpha:1.0].CGColor;
         autoBtn.attributedTitle = [[NSAttributedString alloc]
-            initWithString:(auto_scroll ? @"自动滚:开" : @"自动滚:关")
+            initWithString:(auto_scroll ? NS_T(@"自动滚:开", @"Auto: On") : NS_T(@"自动滚:关", @"Auto: Off"))
                 attributes:@{
                     NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium],
                     NSForegroundColorAttributeName: [NSColor whiteColor],
@@ -3802,7 +3809,7 @@ void ns_show_scroll_panels(
         doneBtn.layer.cornerRadius = 7.0;
         doneBtn.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.10 green:0.72 blue:0.42 alpha:1.0].CGColor;
         doneBtn.attributedTitle = [[NSAttributedString alloc]
-            initWithString:@"完成"
+            initWithString:NS_T(@"完成", @"Done")
                 attributes:@{
                     NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightSemibold],
                     NSForegroundColorAttributeName: [NSColor whiteColor],
@@ -3817,7 +3824,7 @@ void ns_show_scroll_panels(
         cancelBtn.layer.cornerRadius = 7.0;
         cancelBtn.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.24 green:0.24 blue:0.28 alpha:1.0].CGColor;
         cancelBtn.attributedTitle = [[NSAttributedString alloc]
-            initWithString:@"取消"
+            initWithString:NS_T(@"取消", @"Cancel")
                 attributes:@{
                     NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium],
                     NSForegroundColorAttributeName: [NSColor colorWithCalibratedRed:1.0 green:0.55 blue:0.55 alpha:1.0],
@@ -3836,13 +3843,13 @@ void ns_update_scroll_panels(uint32_t width, uint32_t total_height, uint32_t fra
     NSString *stStr = status ? [NSString stringWithUTF8String:status] : @"";
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gScrollHudCtrl) return;
-        gScrollHudCtrl.titleLabel.stringValue = [NSString stringWithFormat:@"%u×%u px · 已拼 %u 段", width, total_height, frames];
+        gScrollHudCtrl.titleLabel.stringValue = [NSString stringWithFormat:NS_T(@"%u×%u px · 已拼 %u 段", @"%u×%u px · %u frames"), width, total_height, frames];
         gScrollHudCtrl.subLabel.stringValue = stStr;
         gScrollHudCtrl.autoBtn.layer.backgroundColor = auto_scroll
             ? [NSColor colorWithCalibratedRed:0.06 green:0.44 blue:0.96 alpha:1.0].CGColor
             : [NSColor colorWithCalibratedRed:0.22 green:0.23 blue:0.27 alpha:1.0].CGColor;
         gScrollHudCtrl.autoBtn.attributedTitle = [[NSAttributedString alloc]
-            initWithString:(auto_scroll ? @"自动滚:开" : @"自动滚:关")
+            initWithString:(auto_scroll ? NS_T(@"自动滚:开", @"Auto: On") : NS_T(@"自动滚:关", @"Auto: Off"))
                 attributes:@{
                     NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium],
                     NSForegroundColorAttributeName: [NSColor whiteColor],
@@ -3873,7 +3880,7 @@ void ns_show_countdown_overlay(
     uint8_t seconds_left,
     const char *label
 ) {
-    NSString *cap = label ? [NSString stringWithUTF8String:label] : @"即将开始";
+    NSString *cap = label ? [NSString stringWithUTF8String:label] : NS_T(@"即将开始", @"Starting");
     dispatch_async(dispatch_get_main_queue(), ^{
         CGFloat primaryH = CGDisplayBounds(CGMainDisplayID()).size.height;
         CGFloat pw = 136.0, ph = 118.0;

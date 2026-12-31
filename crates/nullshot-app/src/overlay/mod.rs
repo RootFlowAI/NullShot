@@ -279,6 +279,7 @@ pub struct CaptureOverlayState {
     pub watermark: WatermarkSettings,
     pub custom_watermark_presets: Vec<CustomWatermarkPreset>,
     pub show_watermark_panel: bool,
+    wm_panel_drag_offset: Vec2,
     wm_preview_tex: Option<(TextureHandle, u32, u32)>,
     wm_preview_hash: u64,
     wm_logo_pick_rx: Option<mpsc::Receiver<(Option<std::path::PathBuf>, bool)>>,
@@ -1517,12 +1518,34 @@ pub fn show_capture_overlay(
 
         let img_rect_opt = state.active_image_rect(viewport_rect);
 
-        // Compute the pinned toolbar position FIRST so live Beautify preview is mathematically
-        // guaranteed to stay strictly ABOVE the editing toolbar (NEVER covering it!).
+        // Determine live Beautify mode BEFORE toolbar & preview layout so BOTH Beautify Shell
+        // and FooterFrame EXIF bars are mathematically guaranteed to stay strictly visible &
+        // NEVER covered by the editing toolbar, scrim, or watermark popover!
+        let showing_live_beautify = state.beautify.enabled
+            && state.active_tool == ToolKind::Select
+            && state.drag_mode == DragMode::None
+            && state.beautify_preview_tex.is_some();
+
+        let wm_footer_extra_h: f32 = if !showing_live_beautify && !state.record_setup_mode {
+            if let (Some(img_rect), Some(session), Some((_, _, wm_h))) =
+                (img_rect_opt, &state.session, &state.wm_preview_tex)
+            {
+                let base_h = session.base_image.height.max(1) as f32;
+                let extra_ratio = (*wm_h as f32 / base_h).max(1.0);
+                img_rect.height() * (extra_ratio - 1.0)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
+        // Compute the pinned toolbar position FIRST so live Beautify & EXIF Footer previews
+        // stay strictly ABOVE the editing toolbar (NEVER covering or being covered by it!).
         let active_toolbar_pos: Option<Pos2> = if let (Some(sel), Some(_)) = (state.selection, &state.session) {
             if !state.record_setup_mode {
                 let toolbar_w = if state.is_standalone_image { 740.0 } else { 890.0 };
-                let base_pos = if state.is_standalone_image {
+                let mut base_pos = if state.is_standalone_image {
                     // Rock-solid bottom-left anchor matching bottom-right zoom bar baseline (NEVER shifts on tool click!)
                     Pos2::new(20.0, (viewport_rect.bottom() - 56.0).max(60.0))
                 } else {
@@ -1539,6 +1562,18 @@ pub fn show_capture_overlay(
                         Pos2::new(bx, by)
                     })
                 };
+                // When EXIF FooterFrame extends below `sel`, smoothly push the non-standalone toolbar
+                // beneath the EXIF bar if room exists (or dock cleanly at bottom so preview can lift above it).
+                if !state.is_standalone_image && wm_footer_extra_h > 0.5 {
+                    let footer_below_y = sel.bottom() + wm_footer_extra_h + 12.0;
+                    if base_pos.y < footer_below_y {
+                        if footer_below_y + 46.0 <= viewport_rect.bottom() - 8.0 {
+                            base_pos.y = footer_below_y;
+                        } else {
+                            base_pos.y = (viewport_rect.bottom() - 56.0).max(14.0);
+                        }
+                    }
+                }
                 Some(Pos2::new(
                     (base_pos.x + state.toolbar_drag_offset.x).clamp(8.0, (viewport_rect.width() - 260.0).max(8.0)),
                     (base_pos.y + state.toolbar_drag_offset.y).clamp(8.0, (viewport_rect.height() - 52.0).max(8.0)),
@@ -1549,14 +1584,6 @@ pub fn show_capture_overlay(
         } else {
             None
         };
-
-        // Determine live Beautify mode BEFORE painting the raw image & selection outline so the
-        // beautified card NEVER stacks a duplicate raw layer or stray handles underneath (especially
-        // in standalone / scroll-capture long-screenshot editing!).
-        let showing_live_beautify = state.beautify.enabled
-            && state.active_tool == ToolKind::Select
-            && state.drag_mode == DragMode::None
-            && state.beautify_preview_tex.is_some();
 
         let live_beautify_rect: Option<Rect> = if showing_live_beautify {
             if let (Some(sel), Some((_, bw, bh, bscale))) = (state.selection, &state.beautify_preview_tex) {
@@ -1598,26 +1625,78 @@ pub fn show_capture_overlay(
             None
         };
 
+        // Compute EXIF-footer-aware preview rect so the bottom EXIF bar (Light or Dark) is NEVER
+        // clipped off-screen, darkened by the outer scrim, or hidden behind the editing toolbar!
+        let mut live_wm_footer_box: Option<Rect> = None;
+        let mut wm_footer_shifted_or_scaled = false;
+
         if !showing_live_beautify {
         if let (Some(img_rect), Some(sel), Some(tex), Some(session)) =
             (img_rect_opt, state.selection, &state.texture, &state.session)
         {
             let vis_sel = sel.intersect(stage_clip);
+            let mut effective_img_rect = img_rect;
+            let mut effective_redact_clip = vis_sel;
             if !state.record_setup_mode {
             if let Some((wm_tex, wm_w, wm_h)) = &state.wm_preview_tex {
-                // WYSIWYG live watermark preview (if FooterFrame extends height, show bottom EXIF bar cleanly below sel!)
+                // WYSIWYG live watermark preview (if FooterFrame extends height, keep the full EXIF bar
+                // strictly ABOVE the editing toolbar so light/dark footer bars are always 100% visible!)
                 let base_h = session.base_image.height.max(1) as f32;
                 let extra_ratio = (*wm_h as f32 / base_h).max(1.0);
                 let extra_ui_h = img_rect.height() * (extra_ratio - 1.0);
-                let draw_rect = Rect::from_min_size(
+                let mut draw_rect = Rect::from_min_size(
                     img_rect.min,
                     Vec2::new(img_rect.width(), img_rect.height() + extra_ui_h),
                 );
-                let clip_rect = Rect::from_min_max(
+                let mut clip_rect = Rect::from_min_max(
                     sel.min,
-                    Pos2::new(sel.max.x, (sel.max.y + extra_ui_h).min(stage_clip.bottom())),
-                )
-                .intersect(stage_clip);
+                    Pos2::new(sel.max.x, sel.max.y + extra_ui_h),
+                );
+                if extra_ui_h > 0.5 {
+                    let top_limit = stage_clip.top() + 8.0;
+                    let bottom_limit = active_toolbar_pos
+                        .map(|bp| (bp.y - 10.0).min(stage_clip.bottom() - 4.0))
+                        .unwrap_or(stage_clip.bottom() - 60.0)
+                        .max(top_limit + 100.0);
+                    if clip_rect.max.y > bottom_limit {
+                        wm_footer_shifted_or_scaled = true;
+                        let total_h = clip_rect.height();
+                        let avail_h = (bottom_limit - top_limit).max(100.0);
+                        if total_h <= avail_h {
+                            // Pure vertical lift — keeps 1:1 native Retina sharpness!
+                            let dy = clip_rect.max.y - bottom_limit;
+                            draw_rect = draw_rect.translate(Vec2::new(0.0, -dy));
+                            clip_rect = clip_rect.translate(Vec2::new(0.0, -dy));
+                            effective_img_rect = img_rect.translate(Vec2::new(0.0, -dy));
+                        } else {
+                            // Uniform aspect-preserving fit above toolbar (for fullscreen / tall scroll captures)
+                            let fit = (avail_h / total_h.max(1.0))
+                                .min(((stage_clip.width() - 24.0).max(120.0)) / clip_rect.width().max(1.0))
+                                .min(1.0);
+                            let new_w = (clip_rect.width() * fit).round();
+                            let new_h = (total_h * fit).round();
+                            let cx = clip_rect
+                                .center()
+                                .x
+                                .clamp(stage_clip.left() + new_w * 0.5 + 12.0, (stage_clip.right() - new_w * 0.5 - 12.0).max(stage_clip.left() + new_w * 0.5 + 12.0));
+                            let new_min = Pos2::new((cx - new_w * 0.5).round(), (bottom_limit - new_h).max(top_limit).round());
+                            let new_clip = Rect::from_min_size(new_min, Vec2::new(new_w, new_h));
+                            let rel_min = (draw_rect.min - clip_rect.min) * fit;
+                            draw_rect = Rect::from_min_size(new_clip.min + rel_min, draw_rect.size() * fit);
+                            let img_rel_min = (img_rect.min - clip_rect.min) * fit;
+                            effective_img_rect = Rect::from_min_size(new_clip.min + img_rel_min, img_rect.size() * fit);
+                            clip_rect = new_clip;
+                        }
+                    }
+                    clip_rect = clip_rect.intersect(stage_clip);
+                    live_wm_footer_box = Some(clip_rect);
+                    effective_redact_clip = Rect::from_min_max(
+                        clip_rect.min,
+                        Pos2::new(clip_rect.max.x, (clip_rect.max.y - (extra_ui_h * (draw_rect.height() / (img_rect.height() + extra_ui_h).max(1.0)))).max(clip_rect.min.y)),
+                    );
+                } else {
+                    clip_rect = clip_rect.intersect(stage_clip);
+                }
                 let _ = wm_w;
                 if clip_rect.is_positive() {
                     ui.painter().with_clip_rect(clip_rect).image(
@@ -1637,13 +1716,13 @@ pub fn show_capture_overlay(
                 );
             }
             }
-            if vis_sel.is_positive() {
-                let clipped_painter = ui.painter().with_clip_rect(vis_sel);
+            if effective_redact_clip.is_positive() {
+                let clipped_painter = ui.painter().with_clip_rect(effective_redact_clip);
                 for ann in &session.annotations {
                     if let Annotation::Redaction(region) = ann {
                         if let Some((patch_rect, ptex)) = state.redaction_patches.get(&region.nonce) {
-                            let p0 = state.img_to_ui(patch_rect.x as f32, patch_rect.y as f32, img_rect);
-                            let p1 = state.img_to_ui(patch_rect.right() as f32, patch_rect.bottom() as f32, img_rect);
+                            let p0 = state.img_to_ui(patch_rect.x as f32, patch_rect.y as f32, effective_img_rect);
+                            let p1 = state.img_to_ui(patch_rect.right() as f32, patch_rect.bottom() as f32, effective_img_rect);
                             clipped_painter.image(
                                 ptex.id(),
                                 Rect::from_two_pos(p0, p1),
@@ -1661,6 +1740,9 @@ pub fn show_capture_overlay(
         // During Stage 1 hover, glide the highlight frame smoothly toward the snapped element/window!
         let active_box = if let Some(b_rect) = live_beautify_rect {
             Some(b_rect)
+        } else if let Some(wm_box) = live_wm_footer_box {
+            state.animated_snap_rect = Some(wm_box);
+            Some(wm_box)
         } else if let Some(sel) = state.selection {
             state.animated_snap_rect = Some(sel);
             Some(sel)
@@ -1739,7 +1821,8 @@ pub fn show_capture_overlay(
                 );
 
                 // Clean white-centered blue-ring selection handles once captured OR in Pre-Record Setup mode
-                if state.session.is_some() || state.record_setup_mode {
+                // (hidden while FooterFrame preview is lifted/scaled above toolbar so handles never float misleadingly)
+                if (state.session.is_some() || state.record_setup_mode) && !wm_footer_shifted_or_scaled {
                     for (_, hpos) in handle_positions(sel) {
                         if !state.is_standalone_image || stage_clip.expand(8.0).contains(hpos) {
                             outline_painter.circle_filled(hpos, 4.3, Color32::WHITE);
@@ -2929,6 +3012,7 @@ pub fn show_capture_overlay(
                                 {
                                     state.show_watermark_panel = !state.show_watermark_panel;
                                     if state.show_watermark_panel {
+                                        state.wm_panel_drag_offset = Vec2::ZERO;
                                         state.show_beautify_panel = false;
                                     }
                                 }
@@ -3512,20 +3596,57 @@ pub fn show_capture_overlay(
             }
         }
 
-        // Compact Frosted Watermark Popover (anchored cleanly BELOW toolbar when room, else above — NEVER overlaps toolbar!)
+        // Compact Frosted Watermark Popover — smart non-overlapping placement (below toolbar, or docked beside
+        // screenshot, or top-right for fullscreen EXIF FooterFrame) + draggable header so it NEVER hides the EXIF bar!
         if state.show_watermark_panel {
             if let Some(bar_pos) = active_toolbar_pos {
-                let panel_w = 372.0;
-                let panel_h = 260.0;
-                let px = (bar_pos.x + 260.0 - panel_w * 0.5)
-                    .clamp(14.0, (viewport_rect.right() - panel_w - 14.0).max(14.0));
-                let py = if !state.is_standalone_image
-                    && bar_pos.y + 46.0 + panel_h + 10.0 <= viewport_rect.bottom()
+                let panel_w = 404.0;
+                let panel_h = 276.0;
+                let avoid_rect = live_beautify_rect
+                    .or(live_wm_footer_box)
+                    .or(state.selection)
+                    .unwrap_or(stage_clip);
+                let (base_px, base_py) = if !state.is_standalone_image
+                    && bar_pos.y + 48.0 + panel_h <= viewport_rect.bottom() - 8.0
                 {
-                    bar_pos.y + 46.0
+                    // 1. Plenty of room cleanly BELOW the toolbar (0% occlusion)
+                    (
+                        (bar_pos.x + 260.0 - panel_w * 0.5)
+                            .clamp(14.0, (viewport_rect.right() - panel_w - 14.0).max(14.0)),
+                        bar_pos.y + 48.0,
+                    )
+                } else if avoid_rect.right() + 14.0 + panel_w <= viewport_rect.right() - 10.0 {
+                    // 2. Dock cleanly to the RIGHT of the screenshot & EXIF bar (0% occlusion)
+                    (
+                        avoid_rect.right() + 14.0,
+                        (avoid_rect.bottom() - panel_h)
+                            .clamp(48.0, (bar_pos.y - panel_h - 10.0).max(48.0)),
+                    )
+                } else if avoid_rect.left() - 14.0 - panel_w >= viewport_rect.left() + 10.0 {
+                    // 3. Dock cleanly to the LEFT of the screenshot & EXIF bar (0% occlusion)
+                    (
+                        avoid_rect.left() - 14.0 - panel_w,
+                        (avoid_rect.bottom() - panel_h)
+                            .clamp(48.0, (bar_pos.y - panel_h - 10.0).max(48.0)),
+                    )
+                } else if state.watermark.style == WatermarkStyle::FooterFrame || wm_footer_extra_h > 0.5 {
+                    // 4a. Fullscreen / ultra-wide with EXIF FooterFrame: dock at TOP-RIGHT so the bottom EXIF bar stays 100% clear!
+                    (
+                        (viewport_rect.right() - panel_w - 16.0).max(14.0),
+                        (stage_clip.top() + 16.0).max(48.0),
+                    )
                 } else {
-                    (bar_pos.y - panel_h - 10.0).max(14.0)
+                    // 4b. Fullscreen non-footer styles: dock above toolbar
+                    (
+                        (bar_pos.x + 260.0 - panel_w * 0.5)
+                            .clamp(14.0, (viewport_rect.right() - panel_w - 14.0).max(14.0)),
+                        (bar_pos.y - panel_h - 10.0).max(48.0),
+                    )
                 };
+                let px = (base_px + state.wm_panel_drag_offset.x)
+                    .clamp(10.0, (viewport_rect.right() - panel_w - 10.0).max(10.0));
+                let py = (base_py + state.wm_panel_drag_offset.y)
+                    .clamp(44.0, (viewport_rect.bottom() - panel_h - 10.0).max(44.0));
                 egui::Area::new(egui::Id::unique("nullshot_wm_popover"))
                     .fixed_pos(Pos2::new(px, py))
                     .order(egui::Order::Foreground)
@@ -3543,7 +3664,7 @@ pub fn show_capture_overlay(
                             .inner_margin(egui::Margin::symmetric(12, 10))
                             .show(ui, |ui| {
                                 ui.set_width(panel_w - 24.0);
-                                ui.horizontal(|ui| {
+                                let hdr_resp = ui.horizontal(|ui| {
                                     ui.label(
                                         egui::RichText::new(t("抗 AI 水印与隐形溯源", "Anti-AI Watermark & Trace"))
                                             .size(12.5)
@@ -3556,6 +3677,14 @@ pub fn show_capture_overlay(
                                         }
                                     });
                                 });
+                                let drag_zone = ui.interact(
+                                    hdr_resp.response.rect.shrink2(Vec2::new(42.0, 0.0)),
+                                    ui.scope_id().with("wm_popover_hdr_drag"),
+                                    Sense::drag(),
+                                );
+                                if drag_zone.dragged() {
+                                    state.wm_panel_drag_offset += drag_zone.drag_delta();
+                                }
                                 ui.add_space(6.0);
 
                                 // Quick 6 presets
@@ -3664,7 +3793,8 @@ pub fn show_capture_overlay(
                                 ui.add_space(7.0);
 
                                 // Style selector
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
                                     for (label, style) in [
                                         (t("文字平铺", "Tiled"), WatermarkStyle::AntiAiTiled),
                                         (t("PNG 图片", "PNG"), WatermarkStyle::ImageWatermark),

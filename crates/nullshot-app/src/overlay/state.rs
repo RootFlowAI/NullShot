@@ -98,6 +98,7 @@ impl CaptureOverlayState {
             watermark,
             custom_watermark_presets,
             show_watermark_panel: false,
+            wm_panel_drag_offset: Vec2::ZERO,
             wm_preview_tex: None,
             wm_preview_hash: 0,
             wm_logo_pick_rx: None,

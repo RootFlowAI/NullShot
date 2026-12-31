@@ -1480,6 +1480,39 @@ pub fn show_capture_overlay(
 
         let img_rect_opt = state.active_image_rect(viewport_rect);
 
+        // Compute the pinned toolbar position FIRST so live Beautify preview is mathematically
+        // guaranteed to stay strictly ABOVE the editing toolbar (NEVER covering it!).
+        let active_toolbar_pos: Option<Pos2> = if let (Some(sel), Some(_)) = (state.selection, &state.session) {
+            if !state.record_setup_mode {
+                let toolbar_w = if state.is_standalone_image { 740.0 } else { 890.0 };
+                let base_pos = if state.is_standalone_image {
+                    // Rock-solid bottom-left anchor matching bottom-right zoom bar baseline (NEVER shifts on tool click!)
+                    Pos2::new(20.0, (viewport_rect.bottom() - 56.0).max(60.0))
+                } else {
+                    *state.locked_toolbar_base.get_or_insert_with(|| {
+                        let bx = (sel.right() - toolbar_w)
+                            .clamp(14.0, (viewport_rect.width() - toolbar_w - 14.0).max(14.0));
+                        let below_y = sel.bottom() + 12.0;
+                        // Stay predictably below selection or cleanly docked at bottom of viewport (never teleport top/bottom!)
+                        let by = if below_y + 46.0 <= viewport_rect.bottom() - 8.0 {
+                            below_y
+                        } else {
+                            (viewport_rect.bottom() - 56.0).max(14.0)
+                        };
+                        Pos2::new(bx, by)
+                    })
+                };
+                Some(Pos2::new(
+                    (base_pos.x + state.toolbar_drag_offset.x).clamp(8.0, (viewport_rect.width() - 260.0).max(8.0)),
+                    (base_pos.y + state.toolbar_drag_offset.y).clamp(8.0, (viewport_rect.height() - 52.0).max(8.0)),
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         // Determine live Beautify mode BEFORE painting the raw image & selection outline so the
         // beautified card NEVER stacks a duplicate raw layer or stray handles underneath (especially
         // in standalone / scroll-capture long-screenshot editing!).
@@ -1493,17 +1526,22 @@ pub fn show_capture_overlay(
                 let nat_w = (*bw as f32) / (*bscale).max(0.5);
                 let nat_h = (*bh as f32) / (*bscale).max(0.5);
                 let max_w = (stage_clip.width() - 32.0).max(120.0);
-                // Fixed bottom clearance for the pinned toolbar (NEVER fluctuates when opening/closing panels!)
-                let reserve_bottom = 72.0;
-                let max_h = (stage_clip.height() - reserve_bottom).max(120.0);
+                // Strictly stay above the pinned editing toolbar (`bar_pos.y - 12px`) so Beautify
+                // frame can NEVER overlap or cover the toolbar!
+                let top_limit = stage_clip.top() + 14.0;
+                let bottom_limit = active_toolbar_pos
+                    .map(|bp| (bp.y - 12.0).min(stage_clip.bottom() - 12.0))
+                    .unwrap_or(stage_clip.bottom() - 72.0)
+                    .max(top_limit + 120.0);
+                let max_h = (bottom_limit - top_limit).max(120.0);
                 let fit = (max_w / nat_w.max(1.0)).min(max_h / nat_h.max(1.0)).min(1.0);
                 let draw_sz = Vec2::new((nat_w * fit).round(), (nat_h * fit).round());
                 let min_cx = stage_clip.left() + draw_sz.x * 0.5 + 16.0;
                 let max_cx = (stage_clip.right() - draw_sz.x * 0.5 - 16.0).max(min_cx);
-                let min_cy = stage_clip.top() + draw_sz.y * 0.5 + 16.0;
-                let max_cy = (stage_clip.bottom() - draw_sz.y * 0.5 - reserve_bottom + 12.0).max(min_cy);
+                let min_cy = top_limit + draw_sz.y * 0.5;
+                let max_cy = (bottom_limit - draw_sz.y * 0.5).max(min_cy);
                 let pref_center = if state.is_standalone_image {
-                    stage_clip.center()
+                    Pos2::new(stage_clip.center().x, (top_limit + bottom_limit) * 0.5)
                 } else {
                     sel.center()
                 };
@@ -2644,33 +2682,8 @@ pub fn show_capture_overlay(
         }
 
         // ── Adaptive Frosted Pill Toolbar (PINNED rock-solid once editing starts — NEVER jumps!) ────
-        let mut active_toolbar_pos: Option<Pos2> = None;
-        if let (Some(sel), Some(_)) = (state.selection, &state.session) {
+        if let (Some(sel), Some(_), Some(bar_pos)) = (state.selection, &state.session, active_toolbar_pos) {
             if !state.record_setup_mode {
-            let toolbar_w = if state.is_standalone_image { 740.0 } else { 890.0 };
-            let base_pos = if state.is_standalone_image {
-                // Rock-solid bottom-left anchor matching bottom-right zoom bar baseline (NEVER shifts on tool click!)
-                Pos2::new(20.0, (viewport_rect.bottom() - 56.0).max(60.0))
-            } else {
-                *state.locked_toolbar_base.get_or_insert_with(|| {
-                    let bx = (sel.right() - toolbar_w)
-                        .clamp(14.0, (viewport_rect.width() - toolbar_w - 14.0).max(14.0));
-                    let below_y = sel.bottom() + 12.0;
-                    // Stay predictably below selection or cleanly docked at bottom of viewport (never teleport top/bottom!)
-                    let by = if below_y + 46.0 <= viewport_rect.bottom() - 8.0 {
-                        below_y
-                    } else {
-                        (viewport_rect.bottom() - 56.0).max(14.0)
-                    };
-                    Pos2::new(bx, by)
-                })
-            };
-            let bar_pos = Pos2::new(
-                (base_pos.x + state.toolbar_drag_offset.x).clamp(8.0, (viewport_rect.width() - 260.0).max(8.0)),
-                (base_pos.y + state.toolbar_drag_offset.y).clamp(8.0, (viewport_rect.height() - 52.0).max(8.0)),
-            );
-            active_toolbar_pos = Some(bar_pos);
-
             let can_undo = state.session.as_ref().is_some_and(|s| s.can_undo());
             let can_redo = state.session.as_ref().is_some_and(|s| s.can_redo());
 
@@ -3216,17 +3229,27 @@ pub fn show_capture_overlay(
             }
         }
 
-        // Compact Frosted Beautifier Popover (anchored cleanly to pinned bar_pos — NEVER jumps!)
+        // Compact Frosted Beautifier Popover (anchored cleanly BELOW toolbar when room, else clear to side/above — NEVER overlaps toolbar!)
         if state.show_beautify_panel && state.beautify.enabled {
             if let Some(bar_pos) = active_toolbar_pos {
                 let panel_w = 336.0;
                 let panel_h = 186.0;
-                let px = (bar_pos.x + 280.0 - panel_w * 0.5)
+                let default_x = (bar_pos.x + 280.0 - panel_w * 0.5)
                     .clamp(14.0, (viewport_rect.right() - panel_w - 14.0).max(14.0));
-                let py = if state.is_standalone_image || bar_pos.y - panel_h - 10.0 >= 14.0 {
-                    (bar_pos.y - panel_h - 10.0).max(14.0)
+                let (px, py) = if !state.is_standalone_image
+                    && bar_pos.y + 46.0 + panel_h + 10.0 <= viewport_rect.bottom()
+                {
+                    (default_x, bar_pos.y + 46.0)
+                } else if let Some(br) = live_beautify_rect {
+                    if br.right() + panel_w + 20.0 <= viewport_rect.right() {
+                        (br.right() + 12.0, (bar_pos.y - panel_h - 10.0).max(14.0))
+                    } else if br.left() - panel_w - 20.0 >= 14.0 {
+                        (br.left() - panel_w - 12.0, (bar_pos.y - panel_h - 10.0).max(14.0))
+                    } else {
+                        (default_x, (bar_pos.y - panel_h - 10.0).max(14.0))
+                    }
                 } else {
-                    (bar_pos.y + 46.0).min((viewport_rect.bottom() - panel_h - 14.0).max(14.0))
+                    (default_x, (bar_pos.y - panel_h - 10.0).max(14.0))
                 };
                 egui::Area::new(egui::Id::unique("nullshot_beautify_popover"))
                     .fixed_pos(Pos2::new(px, py))
@@ -3396,17 +3419,19 @@ pub fn show_capture_overlay(
             }
         }
 
-        // Compact Frosted Watermark Popover (anchored cleanly to pinned bar_pos — NEVER jumps!)
+        // Compact Frosted Watermark Popover (anchored cleanly BELOW toolbar when room, else above — NEVER overlaps toolbar!)
         if state.show_watermark_panel {
             if let Some(bar_pos) = active_toolbar_pos {
                 let panel_w = 372.0;
                 let panel_h = 260.0;
                 let px = (bar_pos.x + 260.0 - panel_w * 0.5)
                     .clamp(14.0, (viewport_rect.right() - panel_w - 14.0).max(14.0));
-                let py = if state.is_standalone_image || bar_pos.y - panel_h - 10.0 >= 14.0 {
-                    (bar_pos.y - panel_h - 10.0).max(14.0)
+                let py = if !state.is_standalone_image
+                    && bar_pos.y + 46.0 + panel_h + 10.0 <= viewport_rect.bottom()
+                {
+                    bar_pos.y + 46.0
                 } else {
-                    (bar_pos.y + 46.0).min((viewport_rect.bottom() - panel_h - 14.0).max(14.0))
+                    (bar_pos.y - panel_h - 10.0).max(14.0)
                 };
                 egui::Area::new(egui::Id::unique("nullshot_wm_popover"))
                     .fixed_pos(Pos2::new(px, py))

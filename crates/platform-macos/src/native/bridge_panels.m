@@ -31,19 +31,47 @@ void ns_restore_previous_front_app(void) {
     if (!prev || prev.isTerminated) {
         return;
     }
-    void (^doRestore)(void) = ^{
-        // Abort if a newer capture session started before this delayed restore fired!
+
+    // Run synchronously on main thread BEFORE winit closes captureWin!
+    // Temporarily keep any open Hub window transparent + ordered back during the ~5ms
+    // WindowServer app-activation handoff so AppKit can NEVER flash Hub on top!
+    NSMutableArray<NSWindow *> *mutedHubWins = [NSMutableArray array];
+    void (^beginRestore)(void) = ^{
         if (gFocusSessionGen != myGen || prev.isTerminated) return;
         for (NSWindow *win in [NSApp windows]) {
             if ((win.styleMask & NSWindowStyleMaskTitled) != 0 && win.isVisible) {
+                win.alphaValue = 0.0;
                 [win orderBack:nil];
+                [mutedHubWins addObject:win];
             }
         }
         [prev activateWithOptions:NSApplicationActivateIgnoringOtherApps];
     };
-    dispatch_async(dispatch_get_main_queue(), doRestore);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(45 * NSEC_PER_MSEC)),
-                   dispatch_get_main_queue(), doRestore);
+
+    if ([NSThread isMainThread]) {
+        beginRestore();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), beginRestore);
+    }
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(80 * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{
+        if (gFocusSessionGen == myGen && !prev.isTerminated) {
+            for (NSWindow *win in mutedHubWins) {
+                if (win.isVisible) {
+                    [win orderBack:nil];
+                }
+            }
+            [prev activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+        }
+        // Always restore opacity once the previous app is firmly in front (zero visible flash!)
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(40 * NSEC_PER_MSEC)),
+                       dispatch_get_main_queue(), ^{
+            for (NSWindow *win in mutedHubWins) {
+                win.alphaValue = 1.0;
+            }
+        });
+    });
 }
 
 static void ns_enhance_overlay_windows_impl(uint32_t display_id, uint64_t expected_gen, int retries_left) {
@@ -159,6 +187,7 @@ static void ns_bring_main_windows_front(void) {
     [NSApp activateIgnoringOtherApps:YES];
     for (NSWindow *win in [NSApp windows]) {
         if ((win.styleMask & NSWindowStyleMaskTitled) != 0) {
+            win.alphaValue = 1.0;
             [win deminiaturize:nil];
             [win makeKeyAndOrderFront:nil];
         }

@@ -81,7 +81,11 @@ impl NullShotApp {
             .and_then(|s| s.to_str())
             .unwrap_or("image")
             .to_string();
-        let key = self.watermark.blind_secret_key.clone();
+        let key = if self.wm_verify_use_custom_key && !self.wm_verify_custom_key.trim().is_empty() {
+            self.wm_verify_custom_key.trim().to_string()
+        } else {
+            self.watermark.blind_secret_key.clone()
+        };
         let ctx_c = ctx.clone();
         let (tx, rx) = mpsc::channel();
         self.forensic_rx = Some(rx);
@@ -808,18 +812,71 @@ impl NullShotApp {
                     inset_divider(ui, p);
                     setting_row(
                         ui,
-                        tr(l, "验真密码", "Verification Password"),
+                        tr(l, "本机专属验真密钥", "Private Verification Key"),
                         Some(tr(
                             l,
-                            "只有输入相同密码，才能查出图片里藏的溯源信息",
-                            "Required to read or verify the hidden trace inside an image",
+                            "每台设备独立随机生成；更换新密钥前请先备份旧密钥，以便查验历史截图",
+                            "Unique CSPRNG key per device; back up before rotating to verify older images",
                         )),
                         p,
                         |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if mac_button(
+                                ui,
+                                tr(l, "重新生成", "Rotate"),
+                                MacBtnStyle::Secondary,
+                                p,
+                            )
+                            .on_hover_text(tr(
+                                l,
+                                "生成新的 96 位高强度随机密钥（旧截图需用旧密钥验真）",
+                                "Generate a fresh 96-bit random key (older images require their original key)",
+                            ))
+                            .clicked()
+                            {
+                                self.watermark.blind_secret_key =
+                                    core_watermark::generate_strong_secret_key();
+                                self.wm_key_visible = true;
+                                changed = true;
+                                self.last_message = tr(
+                                    l,
+                                    "已生成新的专属随机密钥，建议复制存入密码管理器",
+                                    "Generated new private key — consider saving a backup",
+                                )
+                                .into();
+                            }
+                            if mac_icon_btn(
+                                ui,
+                                IconKind::Copy,
+                                tr(l, "复制当前密钥", "Copy current key"),
+                                false,
+                                p,
+                            )
+                            .clicked()
+                            {
+                                let _ = self
+                                    .platform
+                                    .copy_text_to_clipboard(&self.watermark.blind_secret_key);
+                                self.last_message = tr(
+                                    l,
+                                    "已复制验真密钥到剪贴板",
+                                    "Copied verification key to clipboard",
+                                )
+                                .into();
+                            }
+                            let vis_lbl = if self.wm_key_visible {
+                                tr(l, "隐藏", "Hide")
+                            } else {
+                                tr(l, "显示", "Show")
+                            };
+                            if mac_button(ui, vis_lbl, MacBtnStyle::Ghost, p).clicked() {
+                                self.wm_key_visible = !self.wm_key_visible;
+                            }
                             if ui
                                 .add(
                                     egui::TextEdit::singleline(&mut self.watermark.blind_secret_key)
-                                        .desired_width(210.0),
+                                        .password(!self.wm_key_visible)
+                                        .desired_width(154.0),
                                 )
                                 .changed()
                             {
@@ -827,6 +884,71 @@ impl NullShotApp {
                             }
                         },
                     );
+                    if core_watermark::is_weak_or_legacy_secret_key(&self.watermark.blind_secret_key) {
+                        ui.add_space(4.0);
+                        egui::Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(235, 64, 52, 20))
+                            .corner_radius(CornerRadius::same(7))
+                            .stroke(Stroke::new(0.8, Color32::from_rgba_unmultiplied(235, 64, 52, 95)))
+                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                let w = ui.available_width().max(200.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(w, 24.0),
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if mac_button(
+                                            ui,
+                                            tr(l, "一键生成独立强密钥", "Generate Strong Key"),
+                                            MacBtnStyle::Danger,
+                                            p,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.watermark.blind_secret_key =
+                                                core_watermark::generate_strong_secret_key();
+                                            self.wm_key_visible = true;
+                                            changed = true;
+                                            self.last_message = tr(
+                                                l,
+                                                "已替换为本机专属强随机密钥",
+                                                "Replaced with unique strong private key",
+                                            )
+                                            .into();
+                                        }
+                                        ui.add_space(8.0);
+                                        let lw = ui.available_width().max(80.0);
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(lw, 24.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                let warn_txt = if self.watermark.blind_secret_key.trim()
+                                                    == core_watermark::LEGACY_DEFAULT_BLIND_KEY
+                                                {
+                                                    tr(
+                                                        l,
+                                                        "当前为旧版公开默认密钥，任何人都能解码！请更换为专属随机密钥",
+                                                        "Using legacy public default key — anyone can decode! Rotate now",
+                                                    )
+                                                } else {
+                                                    tr(
+                                                        l,
+                                                        "密钥过短（建议至少 8 位或点击右侧生成随机强密钥）",
+                                                        "Key is too short (use 8+ chars or generate a strong random key)",
+                                                    )
+                                                };
+                                                ui.label(
+                                                    egui::RichText::new(warn_txt)
+                                                        .size(11.0)
+                                                        .color(Color32::from_rgb(220, 48, 40)),
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                            });
+                        ui.add_space(6.0);
+                    }
                     inset_divider(ui, p);
                     setting_row(
                         ui,
@@ -874,6 +996,27 @@ impl NullShotApp {
                                     self.start_forensic_decode(ctx, path);
                                 }
                             }
+                        },
+                    );
+                    // Optional temporary verification key (verify older or colleague images without altering own key)
+                    setting_row(
+                        ui,
+                        tr(l, "使用临时密钥验真", "Verify With Alternate Key"),
+                        Some(tr(
+                            l,
+                            "查验历史旧图或同事截图时可临时填入其他密钥，不改动当前写入密钥",
+                            "Temporarily decode using a historical or team key without changing your own",
+                        )),
+                        p,
+                        |ui| {
+                            if self.wm_verify_use_custom_key {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.wm_verify_custom_key)
+                                        .hint_text(tr(l, "输入历史/团队密钥…", "Enter alternate key…"))
+                                        .desired_width(168.0),
+                                );
+                            }
+                            mac_toggle(ui, &mut self.wm_verify_use_custom_key, p);
                         },
                     );
 

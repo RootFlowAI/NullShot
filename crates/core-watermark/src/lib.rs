@@ -277,6 +277,26 @@ pub struct WatermarkSettings {
     pub custom_presets: Vec<WatermarkPreset>,
 }
 
+pub const LEGACY_DEFAULT_BLIND_KEY: &str = "NullShot-Forensic-Key";
+
+/// Generates a unique per-device 96-bit CSPRNG secret key for 2D-DCT blind watermark embedding/verification.
+pub fn generate_strong_secret_key() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 12];
+    rand::rng().fill_bytes(&mut bytes);
+    format!(
+        "NS-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5],
+        bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11]
+    )
+}
+
+/// Returns `true` if the secret key is empty, too short (< 8 chars), or still uses the legacy public default.
+pub fn is_weak_or_legacy_secret_key(key: &str) -> bool {
+    let trimmed = key.trim();
+    trimmed.len() < 8 || trimmed == LEGACY_DEFAULT_BLIND_KEY
+}
+
 impl Default for WatermarkSettings {
     fn default() -> Self {
         let p = &builtin_presets()[1]; // 内部防泄密 template values, visible OFF by default
@@ -303,7 +323,7 @@ impl Default for WatermarkSettings {
             logo_scale: 1.0,
             image_layout: ImageWatermarkLayout::Tiled,
             blind_text_template: p.blind_text_template.clone(),
-            blind_secret_key: "NullShot-Forensic-Key".into(),
+            blind_secret_key: generate_strong_secret_key(),
             blind_strength: 18.0,
             custom_presets: Vec::new(),
         }
@@ -552,5 +572,15 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(tmp_png);
+    }
+
+    #[test]
+    fn generated_blind_secret_keys_are_unique_and_strong() {
+        let k1 = generate_strong_secret_key();
+        let k2 = generate_strong_secret_key();
+        assert_ne!(k1, k2);
+        assert!(!is_weak_or_legacy_secret_key(&k1));
+        assert!(is_weak_or_legacy_secret_key(LEGACY_DEFAULT_BLIND_KEY));
+        assert!(is_weak_or_legacy_secret_key("123456"));
     }
 }

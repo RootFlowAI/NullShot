@@ -157,6 +157,9 @@ pub struct NullShotApp {
     forensic_last_file: Option<String>,
     forensic_last_ms: u128,
     forensic_result: Option<Result<Option<BlindWatermarkResult>, String>>,
+    wm_key_visible: bool,
+    wm_verify_use_custom_key: bool,
+    wm_verify_custom_key: String,
 }
 
 impl NullShotApp {
@@ -280,6 +283,9 @@ impl NullShotApp {
             forensic_last_file: None,
             forensic_last_ms: 0,
             forensic_result: None,
+            wm_key_visible: false,
+            wm_verify_use_custom_key: false,
+            wm_verify_custom_key: String::new(),
         }
     }
 

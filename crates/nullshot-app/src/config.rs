@@ -168,9 +168,17 @@ impl AppConfig {
             return Self::default();
         };
         let Ok(raw) = std::fs::read_to_string(&path) else {
-            return Self::default();
+            // First launch: persist the newly generated per-device CSPRNG blind watermark key immediately
+            let cfg = Self::default();
+            cfg.save();
+            return cfg;
         };
         let mut cfg: Self = serde_json::from_str(&raw).unwrap_or_default();
+        let mut needs_save = false;
+        if cfg.watermark.blind_secret_key.trim().is_empty() {
+            cfg.watermark.blind_secret_key = core_watermark::generate_strong_secret_key();
+            needs_save = true;
+        }
         if !cfg.save_dir.exists() {
             cfg.save_dir = default_downloads_dir();
         }
@@ -179,10 +187,14 @@ impl AppConfig {
             for kw in parse_custom_keywords(&cfg.custom_redact_keywords) {
                 cfg.redaction_rules.custom_rules.push(CustomRedactRule::keyword(kw));
             }
+            needs_save = true;
         }
         cfg.beautify.padding_px = cfg.beautify.padding_px.clamp(1, 64);
         cfg.beautify.corner_radius = cfg.beautify.corner_radius.clamp(0, 16);
         cfg.beautify.shadow_strength = cfg.beautify.shadow_strength.clamp(0.0, 1.0);
+        if needs_save {
+            cfg.save();
+        }
         cfg
     }
 

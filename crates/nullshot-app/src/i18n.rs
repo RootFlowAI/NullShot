@@ -92,12 +92,12 @@ pub fn t<'a>(zh: &'a str, en: &'a str) -> &'a str {
 
 pub fn beautify_bg_label(bg: BeautifyBackground) -> &'static str {
     match bg {
-        BeautifyBackground::OceanBlue => t("深海蓝", "Ocean"),
-        BeautifyBackground::SunsetGlow => t("落日橙", "Sunset"),
-        BeautifyBackground::EmeraldMint => t("薄荷绿", "Emerald"),
-        BeautifyBackground::LavenderMist => t("暮光紫", "Lavender"),
-        BeautifyBackground::PureWhite => t("极简白", "Minimal"),
-        BeautifyBackground::CarbonDark => t("炭黑灰", "Carbon"),
+        BeautifyBackground::OceanBlue => t("极光蓝紫", "Sonoma"),
+        BeautifyBackground::SunsetGlow => t("加州落日", "Sunset"),
+        BeautifyBackground::EmeraldMint => t("翡翠晨雾", "Emerald"),
+        BeautifyBackground::LavenderMist => t("糖果霓虹", "Pastel"),
+        BeautifyBackground::PureWhite => t("柔光画廊", "Gallery"),
+        BeautifyBackground::CarbonDark => t("暗夜曜石", "Obsidian"),
     }
 }
 

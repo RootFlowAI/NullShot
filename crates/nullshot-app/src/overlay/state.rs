@@ -95,6 +95,8 @@ impl CaptureOverlayState {
             wm_preview_hash: 0,
             beautify: default_beautify,
             show_beautify_panel: false,
+            beautify_preview_tex: None,
+            beautify_preview_hash: 0,
             export_format,
             jpeg_quality,
             filename_template,

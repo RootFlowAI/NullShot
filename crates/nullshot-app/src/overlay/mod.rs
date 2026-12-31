@@ -9,7 +9,9 @@ use crate::i18n::{
 };
 use crate::icons::{IconKind, draw_icon, tool_icon_button, tool_labeled_button};
 use crate::theme::{Appearance, MacBtnStyle, Palette, mac_button, mac_slider, mac_toggle, overlay_palette};
-use core_engine::{Annotation, BeautifyBackground, BeautifySettings, CaptureSession, ToolKind};
+use core_engine::{
+    Annotation, BeautifyBackground, BeautifyFrameStyle, BeautifySettings, CaptureSession, ToolKind,
+};
 use core_redact::{
     RedactionMode, RedactionOptions, RedactionRegion, SensitiveMatch,
     detect_sensitive_blocks_with_keywords, expand_with_ocr_guard, parse_custom_keywords,
@@ -265,6 +267,8 @@ pub struct CaptureOverlayState {
     wm_preview_hash: u64,
     pub beautify: BeautifySettings,
     pub show_beautify_panel: bool,
+    beautify_preview_tex: Option<(TextureHandle, u32, u32, f32)>,
+    beautify_preview_hash: u64,
     pub export_format: ImageExportFormat,
     pub jpeg_quality: u8,
     pub filename_template: String,
@@ -1319,6 +1323,75 @@ pub fn show_capture_overlay(
             }
         }
 
+        // Live WYSIWYG Beautifier preview texture (downscaled to <= 920px wide for instant <5ms slider updates;
+        // actual Copy/Save ALWAYS renders at 100% full native Retina resolution!)
+        let pre_img_rect_for_b = state.active_image_rect(viewport_rect);
+        let crop_for_b = pre_img_rect_for_b.map(|r| state.current_crop_physical(r));
+        if state.beautify.enabled && state.active_tool == ToolKind::Select && state.drag_mode == DragMode::None {
+            if let (Some(crop), Some(session)) = (crop_for_b, &mut state.session) {
+                let mut bh = DefaultHasher::new();
+                if let Ok(js) = serde_json::to_string(&state.beautify) {
+                    js.hash(&mut bh);
+                }
+                crop.x.hash(&mut bh);
+                crop.y.hash(&mut bh);
+                crop.width.hash(&mut bh);
+                crop.height.hash(&mut bh);
+                session.annotations.len().hash(&mut bh);
+                state.wm_preview_hash.hash(&mut bh);
+                state.capture_gen.hash(&mut bh);
+                let cur_bh = bh.finish();
+                if cur_bh != state.beautify_preview_hash || state.beautify_preview_tex.is_none() {
+                    session.set_crop(crop);
+                    // Render flattened base (with annotations + redactions + visible watermark, without blind DCT or beautify yet)
+                    let saved_b = session.beautify.enabled;
+                    let saved_blind = session.watermark.blind_enabled;
+                    session.beautify.enabled = false;
+                    session.watermark.blind_enabled = false;
+                    let flat = session.render_flattened(false);
+                    session.beautify.enabled = saved_b;
+                    session.watermark.blind_enabled = saved_blind;
+
+                    let (work, work_scale) = if flat.width > 920 {
+                        let ratio = 920.0 / flat.width as f32;
+                        let nw = 920u32;
+                        let nh = ((flat.height as f32 * ratio).round() as u32).max(1);
+                        let mut dst = vec![0u8; (nw as usize) * (nh as usize) * 4];
+                        for y in 0..nh {
+                            let sy = ((y as f32 / ratio) as u32).min(flat.height - 1);
+                            for x in 0..nw {
+                                let sx = ((x as f32 / ratio) as u32).min(flat.width - 1);
+                                let p = flat.get_pixel(sx, sy);
+                                let i = ((y as usize) * (nw as usize) + (x as usize)) * 4;
+                                dst[i..i + 4].copy_from_slice(&p);
+                            }
+                        }
+                        let eff_scale = (flat.scale() * ratio).max(0.5);
+                        (RgbaImage::new(nw, nh, dst).with_scale(eff_scale), eff_scale)
+                    } else {
+                        let sc = flat.scale().max(1.0);
+                        (flat, sc)
+                    };
+                    let preview_b = core_engine::apply_beautifier(&work, &state.beautify);
+                    let color_img = ColorImage::from_rgba_unmultiplied(
+                        [preview_b.width as usize, preview_b.height as usize],
+                        &preview_b.pixels,
+                    );
+                    let tex = vp_ctx.load_texture(
+                        "nullshot_beautify_live_preview",
+                        color_img,
+                        TextureOptions::LINEAR,
+                    );
+                    state.beautify_preview_tex =
+                        Some((tex, preview_b.width, preview_b.height, work_scale));
+                    state.beautify_preview_hash = cur_bh;
+                }
+            }
+        } else if !state.beautify.enabled {
+            state.beautify_preview_tex = None;
+            state.beautify_preview_hash = 0;
+        }
+
         // 5. Paint EVERYTHING in one synchronized pass from finalized `img_rect_opt` and `state.selection`
         if !state.is_standalone_image {
             if let Some(backdrop) = &state.frozen_backdrop {
@@ -1530,7 +1603,43 @@ pub fn show_capture_overlay(
         }
 
         // Committed vector annotations inside captured region (clipped to active crop & stage)
-        if let (Some(img_rect), Some(sel), Some(session)) = (img_rect_opt, state.selection, &state.session) {
+        let showing_live_beautify = state.beautify.enabled
+            && state.active_tool == ToolKind::Select
+            && state.drag_mode == DragMode::None
+            && state.beautify_preview_tex.is_some();
+
+        if showing_live_beautify {
+            if let (Some(sel), Some((btex, bw, bh, bscale))) = (state.selection, &state.beautify_preview_tex) {
+                let nat_w = (*bw as f32) / (*bscale).max(0.5);
+                let nat_h = (*bh as f32) / (*bscale).max(0.5);
+                let max_w = (stage_clip.width() - 32.0).max(120.0);
+                let max_h = (stage_clip.height() - 120.0).max(120.0);
+                let fit = (max_w / nat_w.max(1.0)).min(max_h / nat_h.max(1.0)).min(1.0);
+                let draw_sz = Vec2::new(nat_w * fit, nat_h * fit);
+                let center = Pos2::new(
+                    sel.center().x.clamp(stage_clip.left() + draw_sz.x * 0.5 + 14.0, (stage_clip.right() - draw_sz.x * 0.5 - 14.0).max(stage_clip.left() + draw_sz.x * 0.5 + 14.0)),
+                    sel.center().y.clamp(stage_clip.top() + draw_sz.y * 0.5 + 14.0, (stage_clip.bottom() - draw_sz.y * 0.5 - 76.0).max(stage_clip.top() + draw_sz.y * 0.5 + 14.0)),
+                );
+                let draw_rect = Rect::from_center_size(center, draw_sz);
+                ui.painter().rect_filled(
+                    draw_rect.expand(1.0),
+                    CornerRadius::same(10),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 90),
+                );
+                ui.painter().image(
+                    btex.id(),
+                    draw_rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+                ui.painter().rect_stroke(
+                    draw_rect,
+                    CornerRadius::same(0),
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 40)),
+                    StrokeKind::Outside,
+                );
+            }
+        } else if let (Some(img_rect), Some(sel), Some(session)) = (img_rect_opt, state.selection, &state.session) {
             let ann_clip = sel.intersect(stage_clip);
             if ann_clip.is_positive() {
                 let clipped_painter = ui.painter().with_clip_rect(ann_clip);
@@ -3005,7 +3114,27 @@ pub fn show_capture_overlay(
                                     },
                                 );
                                 ui.add_space(8.0);
-                                // Visual studio wallpaper swatches (preview real palette colors at a glance!)
+                                // Frame style switcher: macOS Window | Glass Bezel | Clean Card | Shadow Only
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(inner_w, 26.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        for (style, lbl) in [
+                                            (BeautifyFrameStyle::MacWindow, t("macOS 窗口", "macOS")),
+                                            (BeautifyFrameStyle::GlassBezel, t("悬浮玻璃", "Glass")),
+                                            (BeautifyFrameStyle::CleanCard, t("极简卡片", "Card")),
+                                            (BeautifyFrameStyle::None, t("纯阴影", "Shadow")),
+                                        ] {
+                                            if sub_pill_chip(ui, lbl, state.beautify.frame_style == style, &p) {
+                                                state.beautify.frame_style = style;
+                                                state.beautify.enabled = true;
+                                            }
+                                        }
+                                    },
+                                );
+                                ui.add_space(8.0);
+                                // Visual studio wallpaper swatches (preview real silk-mesh palette colors at a glance!)
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(inner_w, 30.0),
                                     egui::Layout::left_to_right(egui::Align::Center),
@@ -3021,7 +3150,7 @@ pub fn show_capture_overlay(
                                             );
                                             let base_col = Color32::from_rgb(c0[0], c0[1], c0[2]);
                                             let mid_col = Color32::from_rgb(c1[0], c1[1], c1[2]);
-                                            let glow_col = Color32::from_rgba_unmultiplied(c2[0], c2[1], c2[2], 180);
+                                            let glow_col = Color32::from_rgba_unmultiplied(c2[0], c2[1], c2[2], 210);
                                             ui.painter().rect_filled(r, CornerRadius::same(7), base_col);
                                             ui.painter().rect_filled(
                                                 Rect::from_min_max(
@@ -3033,7 +3162,7 @@ pub fn show_capture_overlay(
                                             );
                                             ui.painter().circle_filled(
                                                 Pos2::new(r.right() - 7.0, r.top() + 7.0),
-                                                8.0,
+                                                9.0,
                                                 glow_col,
                                             );
                                             ui.painter().rect_stroke(
@@ -3056,19 +3185,19 @@ pub fn show_capture_overlay(
                                     },
                                 );
                                 ui.add_space(8.0);
-                                // Glass Bezel toggle row
+                                // Auto-Inset breathing padding toggle (makes tight crops look like pro studio mockups!)
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(inner_w, 22.0),
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        mac_toggle(ui, &mut state.beautify.glass_frame, &p);
+                                        mac_toggle(ui, &mut state.beautify.auto_inset, &p);
                                         let lw = ui.available_width().max(80.0);
                                         ui.allocate_ui_with_layout(
                                             Vec2::new(lw, 22.0),
                                             egui::Layout::left_to_right(egui::Align::Center),
                                             |ui| {
                                                 ui.label(
-                                                    egui::RichText::new(t("磨砂玻璃外框", "Frosted Glass Bezel"))
+                                                    egui::RichText::new(t("自动内补白（呼吸感）", "Auto Breathing Inset"))
                                                         .size(11.5)
                                                         .color(p.text_secondary),
                                                 );

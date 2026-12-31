@@ -176,6 +176,7 @@ fn main() {
             shadow_strength: 0.45,
             glass_frame: true,
             background: BeautifyBackground::CarbonDark,
+            ..Default::default()
         },
     );
     let red_framed = core_engine::apply_beautifier(
@@ -187,6 +188,7 @@ fn main() {
             shadow_strength: 0.45,
             glass_frame: true,
             background: BeautifyBackground::OceanBlue,
+            ..Default::default()
         },
     );
 
@@ -243,6 +245,7 @@ fn main() {
         shadow_strength: 0.45,
         glass_frame: true,
         background: BeautifyBackground::SunsetGlow,
+        ..Default::default()
     };
     let beautified = b_sess.render_flattened(false);
 
@@ -269,6 +272,7 @@ fn main() {
         shadow_strength: 0.45,
         glass_frame: true,
         background: BeautifyBackground::EmeraldMint,
+        ..Default::default()
     };
     let watermarked = wm_sess.render_flattened(false);
 

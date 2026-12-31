@@ -76,21 +76,99 @@ impl BeautifyBackground {
 
     pub fn gradient_stops(self) -> ([u8; 3], [u8; 3], [u8; 3]) {
         match self {
-            // Refined Apple / CleanShot X studio palettes (deep anchor, mid tone, soft radial glow)
-            Self::OceanBlue => ([20, 34, 72], [44, 102, 206], [122, 168, 248]),
-            Self::SunsetGlow => ([68, 32, 78], [218, 98, 128], [248, 184, 134]),
-            Self::EmeraldMint => ([16, 46, 54], [26, 128, 122], [122, 210, 188]),
-            Self::LavenderMist => ([108, 118, 222], [166, 136, 230], [238, 202, 226]),
-            Self::PureWhite => ([232, 236, 244], [244, 246, 250], [254, 254, 255]),
-            Self::CarbonDark => ([16, 18, 24], [32, 36, 46], [62, 68, 86]),
+            // Anchor, mid, and luminous accent stops (used for UI swatches & mesh base)
+            Self::OceanBlue => ([18, 28, 72], [58, 96, 224], [148, 92, 246]),
+            Self::SunsetGlow => ([72, 26, 76], [232, 92, 126], [252, 178, 112]),
+            Self::EmeraldMint => ([12, 42, 54], [20, 148, 134], [128, 224, 192]),
+            Self::LavenderMist => ([158, 148, 246], [236, 168, 218], [148, 214, 248]),
+            Self::PureWhite => ([234, 238, 246], [246, 248, 252], [255, 255, 255]),
+            Self::CarbonDark => ([14, 16, 22], [32, 36, 48], [76, 84, 108]),
         }
     }
+
+    /// 4 organic silk-mesh light blobs `(cx, cy, rx, ry, rgb, weight)` for Apple Sonoma / Shots.so depth.
+    pub fn mesh_blobs(self) -> [(f32, f32, f32, f32, [u8; 3], f32); 4] {
+        match self {
+            // 极光蓝紫 (Sonoma Indigo + Cobalt + Violet Silk + Cyan Aura)
+            Self::OceanBlue => [
+                (0.18, 0.22, 0.55, 0.55, [48, 112, 246], 0.85),
+                (0.84, 0.18, 0.52, 0.50, [164, 86, 248], 0.78),
+                (0.76, 0.84, 0.58, 0.52, [42, 188, 242], 0.72),
+                (0.14, 0.86, 0.48, 0.48, [30, 48, 128], 0.65),
+            ],
+            // 加州落日 (Plum Dusk + Coral Rose + Tangerine + Warm Gold)
+            Self::SunsetGlow => [
+                (0.16, 0.20, 0.56, 0.52, [242, 92, 134], 0.85),
+                (0.82, 0.24, 0.54, 0.52, [252, 166, 98], 0.84),
+                (0.74, 0.86, 0.56, 0.50, [172, 74, 188], 0.72),
+                (0.20, 0.84, 0.48, 0.48, [96, 36, 98], 0.65),
+            ],
+            // 翡翠晨雾 (Deep Fjord + Emerald Aurora + Mint Glow + Aqua)
+            Self::EmeraldMint => [
+                (0.20, 0.20, 0.56, 0.54, [24, 162, 146], 0.84),
+                (0.84, 0.22, 0.54, 0.52, [118, 224, 186], 0.76),
+                (0.78, 0.84, 0.56, 0.52, [34, 138, 196], 0.70),
+                (0.16, 0.82, 0.48, 0.48, [14, 54, 68], 0.68),
+            ],
+            // 糖果霓虹 (Pastel Iris + Peach Rose + Sky Mist + Pearl)
+            Self::LavenderMist => [
+                (0.18, 0.22, 0.58, 0.54, [168, 148, 250], 0.82),
+                (0.82, 0.20, 0.56, 0.52, [248, 174, 210], 0.80),
+                (0.78, 0.84, 0.58, 0.52, [138, 214, 252], 0.78),
+                (0.22, 0.84, 0.54, 0.50, [252, 212, 184], 0.72),
+            ],
+            // 柔光画廊 (Architectural Pearl + Cool Silver + Warm Ivory)
+            Self::PureWhite => [
+                (0.20, 0.16, 0.65, 0.58, [255, 255, 255], 0.85),
+                (0.84, 0.24, 0.60, 0.55, [224, 232, 246], 0.68),
+                (0.72, 0.86, 0.62, 0.56, [246, 238, 242], 0.55),
+                (0.18, 0.82, 0.58, 0.54, [230, 236, 244], 0.60),
+            ],
+            // 暗夜曜石 (Matte Obsidian + Titanium Keylight + Subtle Slate Glow)
+            Self::CarbonDark => [
+                (0.50, 0.12, 0.68, 0.48, [72, 82, 108], 0.68),
+                (0.86, 0.30, 0.52, 0.50, [52, 58, 82], 0.58),
+                (0.16, 0.78, 0.55, 0.52, [24, 28, 38], 0.65),
+                (0.82, 0.84, 0.50, 0.50, [44, 48, 66], 0.52),
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BeautifyFrameStyle {
+    /// Iconic native macOS frosted/matched window titlebar with crisp traffic-light controls.
+    MacWindow,
+    /// Shots.so / Raycast signature translucent frosted-glass outer bezel with specular rim.
+    GlassBezel,
+    /// Pure elevated card with subtle hairline rim.
+    CleanCard,
+    /// Borderless rounded screenshot with pure studio drop shadow only.
+    None,
+}
+
+impl Default for BeautifyFrameStyle {
+    fn default() -> Self {
+        Self::MacWindow
+    }
+}
+
+impl BeautifyFrameStyle {
+    pub const ALL: [BeautifyFrameStyle; 4] = [
+        BeautifyFrameStyle::MacWindow,
+        BeautifyFrameStyle::GlassBezel,
+        BeautifyFrameStyle::CleanCard,
+        BeautifyFrameStyle::None,
+    ];
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BeautifySettings {
     pub enabled: bool,
+    pub frame_style: BeautifyFrameStyle,
+    /// Auto-samples the screenshot's own edge color and adds clean breathing inset padding inside the card.
+    pub auto_inset: bool,
     pub padding_px: u32,
     pub corner_radius: u32,
     pub shadow_strength: f32,
@@ -102,9 +180,11 @@ impl Default for BeautifySettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            frame_style: BeautifyFrameStyle::MacWindow,
+            auto_inset: true,
             padding_px: 24,
-            corner_radius: 8,
-            shadow_strength: 0.45,
+            corner_radius: 10,
+            shadow_strength: 0.48,
             glass_frame: true,
             background: BeautifyBackground::OceanBlue,
         }
@@ -615,46 +695,138 @@ impl CaptureSession {
     }
 }
 
-/// Wraps a screenshot inside a studio-grade mesh gradient backdrop with optional frosted glass bezel,
-/// crisp anti-aliased rounded corners, and a realistic 2-layer elevation drop shadow (contact + ambient).
+/// Samples the dominant edge color of `src` (median of border pixels) so auto-inset and macOS
+/// titlebar seamlessly match light or dark screenshots.
+fn sample_image_edge_color(src: &RgbaImage) -> [u8; 3] {
+    let w = src.width;
+    let h = src.height;
+    if w == 0 || h == 0 {
+        return [24, 26, 32];
+    }
+    let step_x = (w / 48).max(1);
+    let step_y = (h / 48).max(1);
+    let mut rs = Vec::with_capacity(200);
+    let mut gs = Vec::with_capacity(200);
+    let mut bs = Vec::with_capacity(200);
+    let mut push_px = |x: u32, y: u32| {
+        let p = src.get_pixel(x.min(w - 1), y.min(h - 1));
+        rs.push(p[0]);
+        gs.push(p[1]);
+        bs.push(p[2]);
+    };
+    let mut x = 0;
+    while x < w {
+        push_px(x, 0);
+        push_px(x, h - 1);
+        x += step_x;
+    }
+    let mut y = 0;
+    while y < h {
+        push_px(0, y);
+        push_px(w - 1, y);
+        y += step_y;
+    }
+    rs.sort_unstable();
+    gs.sort_unstable();
+    bs.sort_unstable();
+    let mid = rs.len() / 2;
+    [rs[mid], gs[mid], bs[mid]]
+}
+
+/// Wraps a screenshot inside a CleanShot X / Xnapper / Shots.so-grade studio composition:
+/// - 4-lobe organic silk mesh wallpaper with soft wave modulation & micro-dither
+/// - Automatic edge-matched inner breathing inset (`auto_inset`) so tight crops look balanced
+/// - Choice of iconic frame styles: Native macOS Window (auto-tinted titlebar + traffic lights),
+///   Frosted Glass Bezel, Clean Card, or Shadow-Only
+/// - Two-layer physical studio drop shadow (contact + ambient elevation)
 pub fn apply_beautifier(src: &RgbaImage, cfg: &BeautifySettings) -> RgbaImage {
     let scale = src.scale().max(1.0);
     let pad = ((cfg.padding_px as f32) * scale).round().clamp(8.0, 160.0) as u32;
-    let bezel = if cfg.glass_frame {
-        (5.0 * scale).round().clamp(3.0, 14.0)
+    let edge_rgb = sample_image_edge_color(src);
+    let is_dark_card =
+        (edge_rgb[0] as u32 * 299 + edge_rgb[1] as u32 * 587 + edge_rgb[2] as u32 * 114) < 128_000;
+
+    let inset_u = if cfg.auto_inset {
+        (12.0 * scale).round().clamp(6.0, 28.0) as u32
+    } else {
+        0
+    };
+    let titlebar_u = if cfg.frame_style == BeautifyFrameStyle::MacWindow {
+        (28.0 * scale).round().clamp(20.0, 64.0) as u32
+    } else {
+        0
+    };
+    let bezel_f = if cfg.frame_style == BeautifyFrameStyle::GlassBezel {
+        (7.0 * scale).round().clamp(4.0, 18.0)
     } else {
         0.0
     };
-    let bezel_u = bezel as u32;
+    let bezel_u = bezel_f as u32;
+
+    let card_w = src.width + inset_u * 2;
+    let card_h = src.height + inset_u * 2 + titlebar_u;
     let rad = ((cfg.corner_radius as f32) * scale)
         .round()
-        .min((src.width.min(src.height) as f32) * 0.22);
-    let outer_rad = rad + bezel * 0.85;
+        .min((card_w.min(card_h) as f32) * 0.25);
+    let outer_rad = rad + bezel_f * 0.85;
 
-    let out_w = src.width + (pad + bezel_u) * 2;
-    let out_h = src.height + (pad + bezel_u) * 2;
+    let out_w = card_w + (pad + bezel_u) * 2;
+    let out_h = card_h + (pad + bezel_u) * 2;
     let mut pixels = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
 
-    let (c0, c1, c2) = cfg.background.gradient_stops();
-    let is_light_bg = matches!(cfg.background, BeautifyBackground::PureWhite | BeautifyBackground::LavenderMist);
+    let (c0, _, _) = cfg.background.gradient_stops();
+    let blobs = cfg.background.mesh_blobs();
+    let is_light_bg = matches!(
+        cfg.background,
+        BeautifyBackground::PureWhite | BeautifyBackground::LavenderMist
+    );
     let shadow_alpha = cfg.shadow_strength.clamp(0.0, 0.85);
 
     // Two-layer studio shadow: tight contact shadow + wide soft ambient elevation shadow
-    let amb_blur = (pad as f32 * 0.62).clamp(14.0, 72.0);
-    let amb_dy = (pad as f32 * 0.26).clamp(5.0, 30.0);
+    let amb_blur = (pad as f32 * 0.68).clamp(14.0, 76.0);
+    let amb_dy = (pad as f32 * 0.28).clamp(5.0, 32.0);
     let con_blur = (pad as f32 * 0.16).clamp(4.0, 16.0);
     let con_dy = (pad as f32 * 0.06).clamp(2.0, 8.0);
 
-    let img_ox = pad + bezel_u;
-    let img_oy = pad + bezel_u;
-    let sw = src.width as f32;
-    let sh = src.height as f32;
-    let half_w = sw * 0.5;
-    let half_h = sh * 0.5;
-    let outer_hw = half_w + bezel;
-    let outer_hh = half_h + bezel;
-    let cx = img_ox as f32 + half_w;
-    let cy = img_oy as f32 + half_h;
+    let card_ox = pad + bezel_u;
+    let card_oy = pad + bezel_u;
+    let img_ox = card_ox + inset_u;
+    let img_oy = card_oy + titlebar_u + inset_u;
+
+    let cw_f = card_w as f32;
+    let ch_f = card_h as f32;
+    let half_w = cw_f * 0.5;
+    let half_h = ch_f * 0.5;
+    let outer_hw = half_w + bezel_f;
+    let outer_hh = half_h + bezel_f;
+    let cx = card_ox as f32 + half_w;
+    let cy = card_oy as f32 + half_h;
+
+    // Auto-tinted macOS window titlebar color (slightly elevated from screenshot's edge tone)
+    let tb_rgb: [f32; 3] = if is_dark_card {
+        [
+            (edge_rgb[0] as f32 + 12.0).clamp(24.0, 56.0),
+            (edge_rgb[1] as f32 + 13.0).clamp(26.0, 58.0),
+            (edge_rgb[2] as f32 + 16.0).clamp(32.0, 66.0),
+        ]
+    } else {
+        [
+            (edge_rgb[0] as f32 * 0.96 + 8.0).clamp(234.0, 248.0),
+            (edge_rgb[1] as f32 * 0.96 + 8.0).clamp(236.0, 249.0),
+            (edge_rgb[2] as f32 * 0.96 + 9.0).clamp(239.0, 251.0),
+        ]
+    };
+
+    // Traffic light dot geometry (macOS standard proportions)
+    let dot_r = (5.4 * scale).clamp(3.5, 13.0);
+    let dot_cy = card_oy as f32 + (titlebar_u as f32) * 0.5;
+    let dot_x0 = card_ox as f32 + (16.0 * scale);
+    let dot_step = 18.0 * scale;
+    let dots: [(f32, [f32; 3], [f32; 3]); 3] = [
+        (dot_x0, [255.0, 95.0, 86.0], [224.0, 68.0, 62.0]),
+        (dot_x0 + dot_step, [255.0, 189.0, 46.0], [222.0, 161.0, 35.0]),
+        (dot_x0 + dot_step * 2.0, [39.0, 201.0, 63.0], [26.0, 170.0, 41.0]),
+    ];
 
     let sdf_round_box = |px: f32, py: f32, bcx: f32, bcy: f32, hw: f32, hh: f32, r: f32| -> f32 {
         let rr = r.min(hw.min(hh));
@@ -673,93 +845,139 @@ pub fn apply_beautifier(src: &RgbaImage, cfg: &BeautifySettings) -> RgbaImage {
             let px = x as f32 + 0.5;
             let py = y as f32 + 0.5;
 
-            // Smooth studio mesh gradient: diagonal base + soft top-right radial glow + subtle corner vignette
-            let diag = (fx * 0.62 + (1.0 - fy) * 0.38).clamp(0.0, 1.0);
-            let mut br = c0[0] as f32 * (1.0 - diag) + c1[0] as f32 * diag;
-            let mut bg = c0[1] as f32 * (1.0 - diag) + c1[1] as f32 * diag;
-            let mut bb = c0[2] as f32 * (1.0 - diag) + c1[2] as f32 * diag;
+            // 1. Organic 4-lobe silk mesh wallpaper (Sonoma / Xnapper aesthetic)
+            let wave = ((fx * 3.1 + fy * 2.2).sin() * 0.035) + ((fx * 2.0 - fy * 3.4).cos() * 0.025);
+            let wx = fx + wave;
+            let wy = fy - wave * 0.8;
 
-            let gx = fx - 0.78;
-            let gy = fy - 0.16;
-            let glow = (-(gx * gx * 2.1 + gy * gy * 2.6)).exp() * 0.58;
-            br = br * (1.0 - glow) + c2[0] as f32 * glow;
-            bg = bg * (1.0 - glow) + c2[1] as f32 * glow;
-            bb = bb * (1.0 - glow) + c2[2] as f32 * glow;
+            let mut acc_r = c0[0] as f32 * 0.42;
+            let mut acc_g = c0[1] as f32 * 0.42;
+            let mut acc_b = c0[2] as f32 * 0.42;
+            let mut acc_w = 0.42f32;
+            for &(bx, by, rx, ry, col, wt) in &blobs {
+                let dx = (wx - bx) / rx;
+                let dy = (wy - by) / ry;
+                let g = (-(dx * dx + dy * dy) * 1.35).exp() * wt;
+                acc_r += col[0] as f32 * g;
+                acc_g += col[1] as f32 * g;
+                acc_b += col[2] as f32 * g;
+                acc_w += g;
+            }
+            let mut br = acc_r / acc_w;
+            let mut bg = acc_g / acc_w;
+            let mut bb = acc_b / acc_w;
 
-            // Subtle vignette at outer corners for studio depth
-            let vx = (fx - 0.5) * 2.0;
-            let vy = (fy - 0.5) * 2.0;
-            let vig = (1.0 - (vx * vx + vy * vy) * if is_light_bg { 0.03 } else { 0.12 }).clamp(0.82, 1.0);
-            br *= vig;
-            bg *= vig;
-            bb *= vig;
+            // Subtle silk ribbon sheen across diagonal
+            let ribbon = (-( (fx * 0.85 - fy * 0.65 - 0.12).powi(2) * 14.0 )).exp()
+                * if is_light_bg { 0.05 } else { 0.08 };
+            br = br * (1.0 - ribbon) + 255.0 * ribbon;
+            bg = bg * (1.0 - ribbon) + 255.0 * ribbon;
+            bb = bb * (1.0 - ribbon) + 255.0 * ribbon;
 
             let d_outer = sdf_round_box(px, py, cx, cy, outer_hw, outer_hh, outer_rad);
             let d_card = sdf_round_box(px, py, cx, cy, half_w, half_h, rad);
 
-            // Realistic 2-layer drop shadow everywhere outside the outer frame (ZERO un-shadowed gap!)
+            // 2. Two-layer studio drop shadow outside the outer frame (continuous right up to edge!)
             if shadow_alpha > 0.01 && d_outer > -1.0 {
                 let sd_amb = sdf_round_box(px, py, cx, cy + amb_dy, outer_hw * 0.985, outer_hh * 0.985, outer_rad);
                 let mut total_sh = 0.0f32;
                 if sd_amb < amb_blur * 2.4 {
                     let norm = (sd_amb.max(0.0) / amb_blur).clamp(0.0, 2.5);
-                    total_sh += (-norm * norm * 2.1).exp() * shadow_alpha * 0.72;
+                    total_sh += (-norm * norm * 2.0).exp() * shadow_alpha * 0.74;
                 }
                 let sd_con = sdf_round_box(px, py, cx, cy + con_dy, outer_hw, outer_hh, outer_rad);
                 if sd_con < con_blur * 2.2 {
                     let norm = (sd_con.max(0.0) / con_blur).clamp(0.0, 2.5);
-                    total_sh += (-norm * norm * 2.8).exp() * shadow_alpha * 0.45;
+                    total_sh += (-norm * norm * 2.8).exp() * shadow_alpha * 0.46;
                 }
-                let sh_clamp = total_sh.clamp(0.0, 0.86);
+                let sh_clamp = total_sh.clamp(0.0, 0.88);
                 let inv = 1.0 - sh_clamp;
-                // Slightly cool-tinted shadow for natural Apple look
-                br = br * inv + 6.0 * sh_clamp * (1.0 - inv);
-                bg = bg * inv + 9.0 * sh_clamp * (1.0 - inv);
-                bb = bb * inv + 16.0 * sh_clamp * (1.0 - inv);
+                br = br * inv + 4.0 * sh_clamp * (1.0 - inv);
+                bg = bg * inv + 6.0 * sh_clamp * (1.0 - inv);
+                bb = bb * inv + 14.0 * sh_clamp * (1.0 - inv);
             }
 
-            // Optional frosted glass outer bezel ring around the screenshot
-            if cfg.glass_frame {
+            // 3. Optional Shots.so translucent frosted glass outer bezel
+            if cfg.frame_style == BeautifyFrameStyle::GlassBezel {
                 let outer_cov = (0.5 - d_outer).clamp(0.0, 1.0);
                 if outer_cov > 0.001 {
-                    let glass_tint = if is_light_bg { 0.48 } else { 0.17 };
-                    let top_spec =
-                        (1.0 - ((py - (cy - outer_hh)) / (outer_hh * 2.0)).clamp(0.0, 1.0)) * 0.09;
+                    let glass_tint = if is_light_bg { 0.56 } else { 0.20 };
+                    let top_spec = (1.0 - ((py - (cy - outer_hh)) / (outer_hh * 2.0)).clamp(0.0, 1.0)) * 0.14;
                     let a = (glass_tint + top_spec) * outer_cov;
                     br = br * (1.0 - a) + 255.0 * a;
                     bg = bg * (1.0 - a) + 255.0 * a;
                     bb = bb * (1.0 - a) + 255.0 * a;
                 }
-                // Crisp 1px outer glass specular edge
                 if d_outer.abs() <= 0.9 {
-                    let rim_strength = if is_light_bg { 0.55 } else { 0.34 };
-                    let rim = (1.0 - d_outer.abs() / 0.9) * rim_strength;
+                    let rim = (1.0 - d_outer.abs() / 0.9) * if is_light_bg { 0.65 } else { 0.42 };
                     br = br * (1.0 - rim) + 255.0 * rim;
                     bg = bg * (1.0 - rim) + 255.0 * rim;
                     bb = bb * (1.0 - rim) + 255.0 * rim;
                 }
             }
 
-            // Composite crisp anti-aliased rounded screenshot inside the card
+            // 4. Composite inner rounded card (titlebar + auto-inset + crisp screenshot pixels)
             let card_cov = (0.5 - d_card).clamp(0.0, 1.0);
-            if card_cov > 0.001 && x >= img_ox && x < img_ox + src.width && y >= img_oy && y < img_oy + src.height {
-                let sp = src.get_pixel(x - img_ox, y - img_oy);
+            if card_cov > 0.001 && x >= card_ox && x < card_ox + card_w && y >= card_oy && y < card_oy + card_h {
+                let (mut sr, mut sg, mut sb) = if titlebar_u > 0 && y < card_oy + titlebar_u {
+                    // Native macOS titlebar gradient + 1px bottom hairline + traffic lights
+                    let ty = (y - card_oy) as f32 / (titlebar_u as f32);
+                    let lift = (1.0 - ty) * if is_dark_card { 5.0 } else { 4.0 };
+                    let mut tr = (tb_rgb[0] + lift).min(255.0);
+                    let mut tg = (tb_rgb[1] + lift).min(255.0);
+                    let mut tb = (tb_rgb[2] + lift).min(255.0);
+                    if y + 1 == card_oy + titlebar_u {
+                        let sep = if is_dark_card { 0.10 } else { 0.08 };
+                        let sc = if is_dark_card { 255.0 } else { 0.0 };
+                        tr = tr * (1.0 - sep) + sc * sep;
+                        tg = tg * (1.0 - sep) + sc * sep;
+                        tb = tb * (1.0 - sep) + sc * sep;
+                    }
+                    // Anti-aliased macOS red/yellow/green window dots
+                    for &(dx_c, fill, stroke) in &dots {
+                        let dist = (px - dx_c).hypot(py - dot_cy) - dot_r;
+                        let cov = (0.5 - dist).clamp(0.0, 1.0);
+                        if cov > 0.001 {
+                            let is_rim = dist > -1.0 * scale.min(1.5);
+                            let col = if is_rim { stroke } else { fill };
+                            tr = tr * (1.0 - cov) + col[0] * cov;
+                            tg = tg * (1.0 - cov) + col[1] * cov;
+                            tb = tb * (1.0 - cov) + col[2] * cov;
+                        }
+                    }
+                    (tr, tg, tb)
+                } else if x >= img_ox && x < img_ox + src.width && y >= img_oy && y < img_oy + src.height {
+                    let sp = src.get_pixel(x - img_ox, y - img_oy);
+                    (sp[0] as f32, sp[1] as f32, sp[2] as f32)
+                } else {
+                    // Auto-matched breathing inset color around screenshot
+                    (edge_rgb[0] as f32, edge_rgb[1] as f32, edge_rgb[2] as f32)
+                };
+
+                // Subtle top specular highlight along card top edge for macOS glass realism
+                if cfg.frame_style != BeautifyFrameStyle::None && y == card_oy {
+                    let spec = if is_dark_card { 0.18 } else { 0.45 };
+                    sr = sr * (1.0 - spec) + 255.0 * spec;
+                    sg = sg * (1.0 - spec) + 255.0 * spec;
+                    sb = sb * (1.0 - spec) + 255.0 * spec;
+                }
+
                 let inv = 1.0 - card_cov;
-                br = sp[0] as f32 * card_cov + br * inv;
-                bg = sp[1] as f32 * card_cov + bg * inv;
-                bb = sp[2] as f32 * card_cov + bb * inv;
+                br = sr * card_cov + br * inv;
+                bg = sg * card_cov + bg * inv;
+                bb = sb * card_cov + bb * inv;
             }
 
-            // Crisp 1px inner hairline border around the screenshot itself
-            if d_card.abs() <= 0.85 {
-                let rim = (1.0 - d_card.abs() / 0.85) * if cfg.glass_frame { 0.22 } else { 0.26 };
-                let rim_col = if is_light_bg { 140.0 } else { 255.0 };
+            // Crisp 1px border around card (for MacWindow / CleanCard / GlassBezel)
+            if cfg.frame_style != BeautifyFrameStyle::None && d_card.abs() <= 0.85 {
+                let rim = (1.0 - d_card.abs() / 0.85) * if is_dark_card { 0.24 } else { 0.16 };
+                let rim_col = if is_dark_card { 255.0 } else { 20.0 };
                 br = br * (1.0 - rim) + rim_col * rim;
                 bg = bg * (1.0 - rim) + rim_col * rim;
                 bb = bb * (1.0 - rim) + rim_col * rim;
             }
 
-            // Micro-dither (0.5 LSB) to eliminate 8-bit gradient banding completely
+            // Micro-dither (0.5 LSB) to eliminate 8-bit gradient banding
             let dither = ((((x.wrapping_mul(73856093)) ^ (y.wrapping_mul(19349663))) & 0xFF) as f32 / 255.0 - 0.5) * 0.8;
             let idx = row_off + (x as usize) * 4;
             pixels[idx] = (br + dither).round().clamp(0.0, 255.0) as u8;
@@ -847,6 +1065,8 @@ mod tests {
         assert_eq!(sess.hit_test_annotation(50.0, 50.0, 4.0), Some(0));
         sess.beautify = BeautifySettings {
             enabled: true,
+            frame_style: BeautifyFrameStyle::CleanCard,
+            auto_inset: false,
             padding_px: 24,
             corner_radius: 12,
             shadow_strength: 0.4,

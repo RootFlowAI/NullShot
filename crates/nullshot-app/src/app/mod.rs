@@ -321,6 +321,12 @@ impl NullShotApp {
         self.pins_hidden = !self.pins_hidden;
         for pin in &self.pins {
             ctx.send_viewport_cmd_to(pin.viewport_id, ViewportCommand::Visible(!self.pins_hidden));
+            if pin.click_through {
+                ctx.send_viewport_cmd_to(
+                    pin.unlock_viewport_id,
+                    ViewportCommand::Visible(!self.pins_hidden),
+                );
+            }
         }
         if !self.pins_hidden {
             self.platform.enhance_overlay_windows();
@@ -1042,6 +1048,28 @@ impl NullShotApp {
                 AppCommand::StartScrollCapture => self.launch_capture(ctx, CaptureIntent::ScrollCapture),
                 AppCommand::PinClipboard => self.pin_from_clipboard(ctx),
                 AppCommand::TogglePins => self.toggle_all_pins_visibility(ctx),
+                AppCommand::RestoreClickThroughPins => {
+                    let mut unlock_vps = Vec::new();
+                    for pin in &mut self.pins {
+                        if pin.click_through {
+                            pin.click_through = false;
+                            pin.opacity = 1.0;
+                            pin.unlock_pill_open = false;
+                            self.platform
+                                .set_pin_window_click_through(&pin.title(), false);
+                            unlock_vps.push(pin.unlock_viewport_id);
+                        }
+                    }
+                    for vp in unlock_vps {
+                        self.close_child_viewport(ctx, vp);
+                    }
+                    self.tray_hotkeys.set_click_through_pins_active(false);
+                    self.last_message = t(
+                        "已解除全部贴图鼠标穿透",
+                        "Disabled click-through for all pins",
+                    )
+                    .into();
+                }
                 AppCommand::StartRecordMp4 => {
                     if self.recording_hud.is_some() {
                         self.stop_active_recording(ctx);
@@ -1302,6 +1330,9 @@ impl NullShotApp {
                 let keep = show_pin_window(ctx, pin, &platform, &save_dir);
                 if !keep {
                     closed_pins.push(pin.viewport_id);
+                    if pin.unlock_pill_open || pin.click_through {
+                        closed_pins.push(pin.unlock_viewport_id);
+                    }
                 }
                 keep
             });
@@ -1309,6 +1340,9 @@ impl NullShotApp {
                 self.close_child_viewport(ctx, vp_id);
             }
         }
+        let any_click_through = self.pins.iter().any(|pin| pin.click_through);
+        self.tray_hotkeys
+            .set_click_through_pins_active(any_click_through);
 
         if let Some(scroll) = self.scroll_session.take() {
             if scroll.native_mode {

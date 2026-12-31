@@ -20,6 +20,7 @@ pub enum AppCommand {
     StartScrollCapture,
     PinClipboard,
     TogglePins,
+    RestoreClickThroughPins,
     StartRecordMp4,
     StartRecordGif,
     TogglePauseRecording,
@@ -503,6 +504,8 @@ pub struct TrayAndHotkeys {
     m_ocr: MenuItem,
     m_pin_clip: MenuItem,
     m_toggle_pins: MenuItem,
+    m_restore_click_through: MenuItem,
+    click_through_row_shown: bool,
     m_delay3: MenuItem,
     m_delay5: MenuItem,
     sub_delay: Option<Submenu>,
@@ -642,6 +645,11 @@ impl TrayAndHotkeys {
                 .as_ref()
                 .and_then(HotkeySpec::to_menu_accelerator),
         );
+        let m_restore_click_through = MenuItem::new(
+            tr(lang, "解除贴图鼠标穿透", "Disable Pin Click-Through"),
+            true,
+            None,
+        );
 
         let prefs_accel = if cfg!(target_os = "macos") {
             Some(Accelerator::new(Modifiers::META, Code::Comma))
@@ -667,6 +675,7 @@ impl TrayAndHotkeys {
         let id_m_ocr: MenuId = m_ocr.id().clone();
         let id_m_pin_clip: MenuId = m_pin_clip.id().clone();
         let id_m_toggle_pins: MenuId = m_toggle_pins.id().clone();
+        let id_m_restore_click_through: MenuId = m_restore_click_through.id().clone();
         let id_m_hub: MenuId = m_hub.id().clone();
         let id_m_quit: MenuId = m_quit.id().clone();
 
@@ -711,6 +720,8 @@ impl TrayAndHotkeys {
                 Some(AppCommand::PinClipboard)
             } else if ev.id == id_m_toggle_pins {
                 Some(AppCommand::TogglePins)
+            } else if ev.id == id_m_restore_click_through {
+                Some(AppCommand::RestoreClickThroughPins)
             } else if ev.id == id_m_hub {
                 Some(AppCommand::ShowHub)
             } else if ev.id == id_m_quit {
@@ -747,6 +758,8 @@ impl TrayAndHotkeys {
             m_ocr,
             m_pin_clip,
             m_toggle_pins,
+            m_restore_click_through,
+            click_through_row_shown: false,
             m_delay3,
             m_delay5,
             sub_delay,
@@ -781,6 +794,8 @@ impl TrayAndHotkeys {
         self.m_pin_clip.set_text(tr(lang, "剪贴板贴图", "Pin from Clipboard"));
         self.m_toggle_pins
             .set_text(tr(lang, "隐藏 / 显示全部贴图", "Toggle All Pins"));
+        self.m_restore_click_through
+            .set_text(tr(lang, "解除贴图鼠标穿透", "Disable Pin Click-Through"));
         self.m_hub.set_text(tr(lang, "偏好设置…", "Settings…"));
         self.m_quit.set_text(tr(lang, "退出 NullShot", "Quit NullShot"));
         self.m_stop_rec
@@ -790,6 +805,18 @@ impl TrayAndHotkeys {
         } else {
             tr(lang, "暂停录制", "Pause Recording")
         });
+    }
+
+    /// Dynamically reveals/hides "Disable Pin Click-Through" at the top of the menu bar menu
+    /// whenever any floating pin has mouse click-through enabled.
+    pub fn set_click_through_pins_active(&mut self, active: bool) {
+        if active && !self.click_through_row_shown {
+            let _ = self.menu.insert(&self.m_restore_click_through, 0);
+            self.click_through_row_shown = true;
+        } else if !active && self.click_through_row_shown {
+            let _ = self.menu.remove(&self.m_restore_click_through);
+            self.click_through_row_shown = false;
+        }
     }
 
     /// Dynamically reveals/hides live recording controls at the top of the menu bar menu so

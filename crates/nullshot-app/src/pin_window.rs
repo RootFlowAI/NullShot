@@ -21,13 +21,16 @@ enum PinTool {
 pub struct PinWindow {
     pub id: u64,
     pub viewport_id: ViewportId,
+    pub unlock_viewport_id: ViewportId,
     pub image: RgbaImage,
     pub texture: Option<TextureHandle>,
     pub zoom: f32,
     pub opacity: f32,
     pub initial_pos: Pos2,
+    pub last_outer_rect: Option<Rect>,
     pub status_hint: Option<String>,
     pub click_through: bool,
+    pub unlock_pill_open: bool,
     tool: PinTool,
     stroke_pts: Vec<(f32, f32)>,
     redact_start: Option<(f32, f32)>,
@@ -40,13 +43,16 @@ impl PinWindow {
         Self {
             id,
             viewport_id: ViewportId::from_hash_of(format!("nullshot_pin_{id}")),
+            unlock_viewport_id: ViewportId::from_hash_of(format!("nullshot_pin_unlock_{id}")),
             image,
             texture: None,
             zoom: 1.0,
             opacity: 1.0,
             initial_pos,
+            last_outer_rect: None,
             status_hint: None,
             click_through: false,
+            unlock_pill_open: false,
             tool: PinTool::Move,
             stroke_pts: Vec::new(),
             redact_start: None,
@@ -94,6 +100,9 @@ pub fn show_pin_window(
 
     ctx.show_viewport_immediate(pin.viewport_id, builder, |ui, _class| {
         let vp_ctx = ui.ctx().clone();
+        if let Some(outer) = vp_ctx.input(|i| i.viewport().outer_rect.or(i.viewport().inner_rect)) {
+            pin.last_outer_rect = Some(outer);
+        }
         if vp_ctx.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
             keep_open = false;
             return;
@@ -393,13 +402,14 @@ pub fn show_pin_window(
                             IconKind::ClickThrough,
                             pin.click_through,
                             t(
-                                "开启鼠标穿透（可在主界面恢复）",
-                                "Enable click-through (restore from main window)",
+                                "开启鼠标穿透（点右上角「解除穿透」或菜单栏可随时关闭）",
+                                "Enable click-through (click corner pill or menu bar to exit)",
                             ),
                         ) {
                             pin.click_through = true;
                             pin.opacity = pin.opacity.min(0.65);
                             platform.set_pin_window_click_through(&title, true);
+                            platform.enhance_overlay_windows();
                         }
                         if pin_micro_icon(
                             ui,
@@ -433,6 +443,124 @@ pub fn show_pin_window(
             );
         }
     });
+
+    // Floating clickable corner pill while click-through is ON so the user can turn it OFF in 1 click!
+    if keep_open && pin.click_through {
+        let pill_size = Vec2::new(112.0, 26.0);
+        let pin_rect = pin
+            .last_outer_rect
+            .unwrap_or_else(|| Rect::from_min_size(pin.initial_pos, size));
+        let pill_pos = Pos2::new(
+            (pin_rect.right() - pill_size.x).max(8.0),
+            if pin_rect.top() - pill_size.y - 6.0 >= 28.0 {
+                pin_rect.top() - pill_size.y - 6.0
+            } else {
+                pin_rect.top() + 6.0
+            },
+        );
+        let unlock_builder = ViewportBuilder::default()
+            .with_title(format!("NullShot Pin Unlock #{}", pin.id))
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_always_on_top()
+            .with_transparent(true)
+            .with_position(pill_pos)
+            .with_inner_size(pill_size)
+            .with_min_inner_size(pill_size)
+            .with_max_inner_size(pill_size);
+
+        let mut unlock_clicked = false;
+        let mut close_clicked = false;
+        ctx.show_viewport_immediate(pin.unlock_viewport_id, unlock_builder, |ui, _class| {
+            let r = ui.max_rect();
+            ui.painter().rect_filled(
+                r,
+                CornerRadius::same(8),
+                Color32::from_rgba_unmultiplied(18, 22, 30, 232),
+            );
+            ui.painter().rect_stroke(
+                r.shrink(0.5),
+                CornerRadius::same(8),
+                Stroke::new(0.9, Color32::from_rgba_unmultiplied(0, 122, 255, 190)),
+                StrokeKind::Inside,
+            );
+            ui.scope_builder(
+                egui::UiBuilder::new().max_rect(r.shrink2(Vec2::new(5.0, 2.0))),
+                |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let (btn_r, btn_resp) =
+                            ui.allocate_exact_size(Vec2::new(76.0, 20.0), Sense::click());
+                        if btn_resp.hovered() {
+                            ui.painter().rect_filled(
+                                btn_r,
+                                CornerRadius::same(5),
+                                Color32::from_rgba_unmultiplied(0, 122, 255, 180),
+                            );
+                        } else {
+                            ui.painter().rect_filled(
+                                btn_r,
+                                CornerRadius::same(5),
+                                Color32::from_rgba_unmultiplied(0, 122, 255, 125),
+                            );
+                        }
+                        ui.painter().text(
+                            btn_r.center(),
+                            egui::Align2::CENTER_CENTER,
+                            t("解除穿透", "Unlock"),
+                            FontId::proportional(11.0),
+                            Color32::WHITE,
+                        );
+                        if btn_resp.clicked() {
+                            unlock_clicked = true;
+                        }
+
+                        let (cls_r, cls_resp) =
+                            ui.allocate_exact_size(Vec2::new(20.0, 20.0), Sense::click());
+                        if cls_resp.hovered() {
+                            ui.painter().rect_filled(
+                                cls_r,
+                                CornerRadius::same(5),
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 26),
+                            );
+                        }
+                        draw_icon(
+                            ui.painter(),
+                            cls_r,
+                            IconKind::Cancel,
+                            Color32::from_rgb(228, 234, 244),
+                        );
+                        if cls_resp
+                            .on_hover_text(t("关闭贴图", "Close pin"))
+                            .clicked()
+                        {
+                            close_clicked = true;
+                        }
+                    });
+                },
+            );
+        });
+
+        if !pin.unlock_pill_open {
+            pin.unlock_pill_open = true;
+            platform.enhance_overlay_windows();
+        }
+
+        if unlock_clicked {
+            pin.click_through = false;
+            pin.opacity = 1.0;
+            pin.unlock_pill_open = false;
+            platform.set_pin_window_click_through(&title, false);
+            ctx.send_viewport_cmd_to(pin.unlock_viewport_id, ViewportCommand::Visible(false));
+        } else if close_clicked {
+            keep_open = false;
+            pin.unlock_pill_open = false;
+            ctx.send_viewport_cmd_to(pin.unlock_viewport_id, ViewportCommand::Visible(false));
+        }
+    } else if pin.unlock_pill_open {
+        pin.unlock_pill_open = false;
+        ctx.send_viewport_cmd_to(pin.unlock_viewport_id, ViewportCommand::Visible(false));
+    }
 
     if !keep_open {
         pin.texture = None;

@@ -776,17 +776,19 @@ impl NullShotApp {
 
                 // 4. Invisible 2D-DCT Blind Watermark Config + Forensic Decoder
                 inset_group(ui, p, |ui| {
-                    let preview_ctx = WatermarkContext::new("NullShot", 1280, 720, 2.0);
+                    let mut preview_ctx = WatermarkContext::new("NullShot", 1280, 720, 2.0);
+                    // Pin deterministic preview trace_id so the subtitle never flickers or re-wraps between frames
+                    preview_ctx.trace_id = "A9F2C1".into();
                     let expanded = expand_template(&self.watermark.blind_text_template, &preview_ctx);
                     let byte_sub = match l {
                         Lang::Zh => format!(
-                            "预览: {} ({}/{} 字节，超出自动截断)",
+                            "预览: {} · {}/{} 字节",
                             expanded,
                             expanded.len(),
                             MAX_BLIND_PAYLOAD_BYTES
                         ),
                         Lang::En => format!(
-                            "Preview: {} ({}/{} bytes max)",
+                            "Preview: {} · {}/{} bytes",
                             expanded,
                             expanded.len(),
                             MAX_BLIND_PAYLOAD_BYTES

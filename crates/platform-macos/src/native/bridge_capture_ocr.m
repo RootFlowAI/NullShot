@@ -665,16 +665,10 @@ static bool ax_is_structural_container(AXUIElementRef elem, CGRect r) {
                  [role isEqualToString:@"AXSplitGroup"]) {
             keep = (r.size.width >= 150.0 && r.size.height >= 90.0);
         }
-        // Generic AXGroup / Qt & custom container roles (WeChat 4.x Qt, Electron, SwiftUI panels & cards):
-        // require substantial layout size so tiny icons, text rows, buttons, and wrapper divs are NEVER snapped!
-        else if ([role isEqualToString:@"AXGroup"] ||
-                 [role isEqualToString:@"AXWindow"] ||
-                 [role isEqualToString:@"AXUnknown"] ||
-                 [role isEqualToString:@"AXClient"] ||
-                 [role isEqualToString:@"AXLayoutArea"] ||
-                 [role isEqualToString:@"AXSection"] ||
-                 [role isEqualToString:@"AXTextArea"]) {
-            keep = (r.size.width >= 180.0 && r.size.height >= 110.0);
+        // Generic AXGroup (Electron / React / SwiftUI panels): require large layout size
+        // so individual chat messages, cards, text rows, and Qt leaf widgets are NEVER snapped!
+        else if ([role isEqualToString:@"AXGroup"] || [role isEqualToString:@"AXWindow"]) {
+            keep = (r.size.width >= 240.0 && r.size.height >= 160.0);
         }
     }
 

@@ -597,29 +597,24 @@ impl CaptureOverlayState {
                 || (tw_rect.right() - pos.x) <= 16.0
                 || (tw_rect.bottom() - pos.y) <= 16.0;
 
-            // Compute visual UI split-panes ONCE per hovered window from the frozen backdrop
-            // (0 ms after first hover; works even on Qt/OpenGL apps like WeChat 4.x whose AX tree is sparse!)
+            // Compute visual UI split-panes ONCE per hovered window once a backdrop/loupe snapshot is available
+            // (works in Standard Capture AND Scroll Capture / Record once background loupe_snapshot arrives!)
             if tw.layer == 0 && self.cached_visual_win_id != Some(tw.id) {
-                self.cached_visual_win_id = Some(tw.id);
-                self.cached_visual_panes = self
-                    .frozen_backdrop
-                    .as_ref()
-                    .or(self.loupe_snapshot.as_ref())
-                    .map(|img| {
-                        detect_visual_panes_in_window(
-                            img,
-                            &self.display,
-                            win_origin,
-                            tw_rect,
-                        )
-                    })
-                    .unwrap_or_default();
+                if let Some(img) = self.frozen_backdrop.as_ref().or(self.loupe_snapshot.as_ref()) {
+                    self.cached_visual_win_id = Some(tw.id);
+                    self.cached_visual_panes = detect_visual_panes_in_window(
+                        img,
+                        &self.display,
+                        win_origin,
+                        tw_rect,
+                    );
+                }
             }
 
-            let mut panels: Vec<Rect> = if tw.layer == 0 {
+            // 1) Prefer edge-to-edge visual split panes (pixel-exact for WeChat, 企业微信, QQ, Slack, VS Code, etc.)
+            let mut visual_hits: Vec<Rect> = if tw.layer == 0 {
                 self.cached_visual_panes
                     .iter()
-                    .chain(self.cached_ax_rects.iter())
                     .map(|r| r.intersect(tw_rect))
                     .filter(|r| {
                         let area = r.width() * r.height();
@@ -627,7 +622,7 @@ impl CaptureOverlayState {
                             && r.height() >= 90.0
                             && area >= 18_000.0
                             && area >= tw_area * 0.06
-                            && area < tw_area * 0.90
+                            && area < tw_area * 0.92
                             && r.contains(pos)
                     })
                     .collect()
@@ -635,17 +630,42 @@ impl CaptureOverlayState {
                 Vec::new()
             };
 
-            // Pick tightest clean structural panel (e.g. WeChat chat history pane, sidebar, web viewport)
-            panels.sort_by(|a, b| {
+            // 2) Only fall back to Accessibility containers when no visual pane matched (e.g. borderless native views),
+            //    and pick the LARGEST clean structural container (< 88% window) so partial sub-items never shrink the box!
+            let mut ax_hits: Vec<Rect> = if tw.layer == 0 && visual_hits.is_empty() {
+                self.cached_ax_rects
+                    .iter()
+                    .map(|r| r.intersect(tw_rect))
+                    .filter(|r| {
+                        let area = r.width() * r.height();
+                        r.width() >= 180.0
+                            && r.height() >= 120.0
+                            && area >= 28_000.0
+                            && area >= tw_area * 0.12
+                            && area < tw_area * 0.88
+                            && r.contains(pos)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            visual_hits.sort_by(|a, b| {
                 (a.width() * a.height())
                     .partial_cmp(&(b.width() * b.height()))
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
+            ax_hits.sort_by(|a, b| {
+                (b.width() * b.height())
+                    .partial_cmp(&(a.width() * a.height()))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
 
-            if on_window_chrome || panels.is_empty() {
+            let best_pane_opt = visual_hits.first().copied().or_else(|| ax_hits.first().copied());
+
+            if on_window_chrome || best_pane_opt.is_none() {
                 push_unique(tw_rect, win_lbl, 16.0);
-            } else {
-                let best_pane = panels[0];
+            } else if let Some(best_pane) = best_pane_opt {
                 let lbl = if tw_name.is_empty() {
                     t("区域", "Panel").to_string()
                 } else {
@@ -1105,6 +1125,13 @@ fn rgb_dist(a: [i32; 3], b: [i32; 3]) -> i32 {
     (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()
 }
 
+/// Saturation / chroma proxy (max channel - min channel): UI pane surfaces & dividers are neutral (low chroma),
+/// whereas selected list rows (WeChat green #07C160, Finder/WeCom blue #007AFF) have high chroma!
+#[inline]
+fn rgb_chroma(c: [i32; 3]) -> i32 {
+    c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])
+}
+
 /// Picks the most representative of 3 evenly-spaced RGB samples (median-of-3 in O(1)).
 #[inline]
 fn rep_rgb(a: [i32; 3], b: [i32; 3], c: [i32; 3]) -> [i32; 3] {
@@ -1136,18 +1163,18 @@ fn cluster_splits(raw: &[i32], gap: i32) -> Vec<i32> {
     out
 }
 
-/// Finds vertical UI panel dividers (1-2px hairlines OR clean flat background color steps)
-/// spanning >= 72% of `region` height in physical pixels.
+/// Finds edge-to-edge vertical UI panel dividers (1-2px hairlines OR clean flat background color steps)
+/// spanning >= 84% of `region` height AND anchored at both top and bottom ends (never triggers on chat bubbles!).
 fn find_vertical_splits(img: &RgbaImage, region: PhysicalRect, scale: f32) -> Vec<i32> {
     let margin_x = (42.0 * scale).round() as i32;
-    let margin_y = ((region.height as f32 * 0.08).max(12.0 * scale)).round() as i32;
-    if region.width as i32 <= margin_x * 2 + 12 || region.height as i32 <= margin_y * 2 + 24 {
+    let margin_y = (14.0 * scale).round() as i32;
+    if region.width as i32 <= margin_x * 2 + 12 || region.height as i32 <= margin_y * 2 + 32 {
         return Vec::new();
     }
     let y0 = region.y + margin_y;
     let y1 = region.bottom() - margin_y;
     let span_y = (y1 - y0).max(1);
-    let samples = 48usize;
+    let samples = 56usize;
     let ys: Vec<i32> = (0..samples)
         .map(|k| y0 + (span_y * k as i32) / (samples as i32 - 1))
         .collect();
@@ -1165,44 +1192,62 @@ fn find_vertical_splits(img: &RgbaImage, region: PhysicalRect, scale: f32) -> Ve
         );
         let mut hairline_hits = 0usize;
         let mut step_hits = 0usize;
-        for &y in &ys {
+        let mut top_hits = 0usize;
+        let mut bot_hits = 0usize;
+        let ref_neutral = rgb_chroma(ref_c) <= 32;
+        for (idx, &y) in ys.iter().enumerate() {
             let c = rgb_at(img, x, y);
             let cl = rgb_at(img, x - d_near, y);
             let cr = rgb_at(img, x + d_near, y);
-            if rgb_dist(c, ref_c) <= 20
+            let is_hair = ref_neutral
+                && rgb_dist(c, ref_c) <= 20
                 && rgb_dist(c, cl) >= 9
-                && rgb_dist(c, cr) >= 9
-            {
+                && rgb_dist(c, cr) >= 9;
+            if is_hair {
                 hairline_hits += 1;
             }
             let sl = rgb_at(img, x - d_step, y);
             let sr = rgb_at(img, x + d_step, y);
-            if rgb_dist(sl, sr) >= 15
+            let is_step = rgb_chroma(sl) <= 32
+                && rgb_chroma(sr) <= 32
+                && rgb_dist(sl, sr) >= 15
                 && rgb_dist(sl, rgb_at(img, x - d_flat, y)) <= 12
-                && rgb_dist(sr, rgb_at(img, x + d_flat, y)) <= 12
-            {
+                && rgb_dist(sr, rgb_at(img, x + d_flat, y)) <= 12;
+            if is_step {
                 step_hits += 1;
             }
+            if is_hair || is_step {
+                if idx < 6 {
+                    top_hits += 1;
+                }
+                if idx >= samples - 6 {
+                    bot_hits += 1;
+                }
+            }
         }
-        if hairline_hits * 100 >= samples * 72 || step_hits * 100 >= samples * 74 {
+        // Must span almost the entire edge-to-edge height AND anchor cleanly at both top & bottom ends
+        if top_hits >= 3
+            && bot_hits >= 3
+            && (hairline_hits * 100 >= samples * 84 || step_hits * 100 >= samples * 84)
+        {
             raw.push(x);
         }
     }
     cluster_splits(&raw, (6.0 * scale).round().max(4.0) as i32)
 }
 
-/// Finds horizontal UI panel dividers (1-2px hairlines OR clean flat background color steps)
-/// spanning >= 72% of `region` width in physical pixels.
+/// Finds edge-to-edge horizontal UI panel dividers (1-2px hairlines OR clean flat background color steps)
+/// spanning >= 86% of `region` width AND anchored at both left and right ends (eliminates wide chat bubbles!).
 fn find_horizontal_splits(img: &RgbaImage, region: PhysicalRect, scale: f32) -> Vec<i32> {
     let margin_y = (32.0 * scale).round() as i32;
-    let margin_x = ((region.width as f32 * 0.08).max(12.0 * scale)).round() as i32;
-    if region.height as i32 <= margin_y * 2 + 12 || region.width as i32 <= margin_x * 2 + 24 {
+    let margin_x = (10.0 * scale).round() as i32;
+    if region.height as i32 <= margin_y * 2 + 12 || region.width as i32 <= margin_x * 2 + 32 {
         return Vec::new();
     }
     let x0 = region.x + margin_x;
     let x1 = region.right() - margin_x;
     let span_x = (x1 - x0).max(1);
-    let samples = 48usize;
+    let samples = 56usize;
     let xs: Vec<i32> = (0..samples)
         .map(|k| x0 + (span_x * k as i32) / (samples as i32 - 1))
         .collect();
@@ -1220,26 +1265,44 @@ fn find_horizontal_splits(img: &RgbaImage, region: PhysicalRect, scale: f32) -> 
         );
         let mut hairline_hits = 0usize;
         let mut step_hits = 0usize;
-        for &x in &xs {
+        let mut left_hits = 0usize;
+        let mut right_hits = 0usize;
+        let ref_neutral = rgb_chroma(ref_c) <= 32;
+        for (idx, &x) in xs.iter().enumerate() {
             let c = rgb_at(img, x, y);
             let cu = rgb_at(img, x, y - d_near);
             let cd = rgb_at(img, x, y + d_near);
-            if rgb_dist(c, ref_c) <= 20
+            let is_hair = ref_neutral
+                && rgb_dist(c, ref_c) <= 20
                 && rgb_dist(c, cu) >= 9
-                && rgb_dist(c, cd) >= 9
-            {
+                && rgb_dist(c, cd) >= 9;
+            if is_hair {
                 hairline_hits += 1;
             }
             let su = rgb_at(img, x, y - d_step);
             let sd = rgb_at(img, x, y + d_step);
-            if rgb_dist(su, sd) >= 15
+            let is_step = rgb_chroma(su) <= 32
+                && rgb_chroma(sd) <= 32
+                && rgb_dist(su, sd) >= 15
                 && rgb_dist(su, rgb_at(img, x, y - d_flat)) <= 12
-                && rgb_dist(sd, rgb_at(img, x, y + d_flat)) <= 12
-            {
+                && rgb_dist(sd, rgb_at(img, x, y + d_flat)) <= 12;
+            if is_step {
                 step_hits += 1;
             }
+            if is_hair || is_step {
+                if idx < 6 {
+                    left_hits += 1;
+                }
+                if idx >= samples - 6 {
+                    right_hits += 1;
+                }
+            }
         }
-        if hairline_hits * 100 >= samples * 72 || step_hits * 100 >= samples * 74 {
+        // Must span edge-to-edge width AND anchor at both left & right edges (bubbles always have avatar/side margins!)
+        if left_hits >= 3
+            && right_hits >= 3
+            && (hairline_hits * 100 >= samples * 86 || step_hits * 100 >= samples * 86)
+        {
             raw.push(y);
         }
     }
@@ -1403,14 +1466,17 @@ mod tests {
         fill_rect(&mut img, 618, 108, 1800, 110, [224, 224, 224, 255]);
         // Composer divider at y=1168..1170 (logical y=584)
         fill_rect(&mut img, 618, 1168, 1800, 1170, [224, 224, 224, 255]);
-        // Add some chat bubbles inside message area to ensure bubbles don't break divider detection
-        fill_rect(&mut img, 700, 300, 1200, 420, [255, 255, 255, 255]);
-        fill_rect(&mut img, 1100, 560, 1680, 680, [149, 236, 105, 255]);
+        // Add very wide chat bubbles (~82% of column width!) inside message area to prove
+        // bubbles NEVER cause fake horizontal splits chopping the chat history pane!
+        fill_rect(&mut img, 710, 260, 1710, 440, [255, 255, 255, 255]);
+        fill_rect(&mut img, 710, 560, 1710, 740, [149, 236, 105, 255]);
+        // Also add green selected row in chat list
+        fill_rect(&mut img, 116, 480, 616, 610, [7, 193, 96, 255]);
 
         let win_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 780.0));
         let panes = detect_visual_panes_in_window(&img, &disp, Pos2::ZERO, win_rect);
 
-        // Must find the exact WeChat chat message history pane (~308..900, 54..584)
+        // Must find the exact UNBROKEN WeChat chat message history pane (~308..900, 54..584)
         let has_chat_history = panes.iter().any(|r| {
             (r.left() - 308.0).abs() <= 4.0
                 && (r.right() - 900.0).abs() <= 4.0
@@ -1419,7 +1485,15 @@ mod tests {
         });
         assert!(
             has_chat_history,
-            "Expected WeChat chat history pane (308..900, 54..584), got: {panes:?}"
+            "Expected unbroken WeChat chat history pane (308..900, 54..584), got: {panes:?}"
+        );
+        // Must NOT split the chat history pane into partial sub-slices across wide bubbles!
+        let has_broken_slice = panes.iter().any(|r| {
+            r.left() >= 300.0 && r.top() > 100.0 && r.bottom() < 550.0
+        });
+        assert!(
+            !has_broken_slice,
+            "Wide chat bubbles should NEVER create partial slices inside chat history: {panes:?}"
         );
 
         // Must also find the chat list pane (~58..308, 0..780)

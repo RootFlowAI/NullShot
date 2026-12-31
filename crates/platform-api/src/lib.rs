@@ -62,6 +62,18 @@ impl PhysicalRect {
             && self.bottom() > other.y
     }
 
+    pub fn intersect(&self, other: Self) -> Self {
+        let x1 = self.x.max(other.x);
+        let y1 = self.y.max(other.y);
+        let x2 = self.right().min(other.right());
+        let y2 = self.bottom().min(other.bottom());
+        if x2 <= x1 || y2 <= y1 {
+            Self::new(0, 0, 0, 0)
+        } else {
+            Self::new(x1, y1, (x2 - x1) as u32, (y2 - y1) as u32)
+        }
+    }
+
     pub fn union(&self, other: &Self) -> Self {
         if self.is_empty() {
             return *other;

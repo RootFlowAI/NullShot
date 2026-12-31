@@ -851,14 +851,22 @@ impl CaptureOverlayState {
         };
         let pad = self.redact_settings.safe_padding_px;
         let custom_kws = parse_custom_keywords(&self.redact_settings.custom_keywords);
-        let has_non_ascii_kw = custom_kws.iter().any(|k| !k.is_ascii());
+        let detect_chat = self.redact_settings.auto_redact_chat_identity;
+        let need_full_ocr = detect_chat || custom_kws.iter().any(|k| !k.is_ascii());
 
         if self.cached_full_ocr && !session.ocr_blocks.is_empty() {
-            let hits = detect_sensitive_blocks_with_keywords(&session.ocr_blocks, pad, &custom_kws);
+            let mut hits = detect_sensitive_blocks_with_keywords(&session.ocr_blocks, pad, &custom_kws);
+            if detect_chat {
+                hits.extend(detect_chat_avatars_and_nicknames(
+                    &session.base_image,
+                    &session.ocr_blocks,
+                    pad,
+                ));
+            }
             self.apply_sensitive_hits(hits, 0);
             return;
         }
-        if !has_non_ascii_kw && !self.cached_fast_blocks.is_empty() {
+        if !need_full_ocr && !self.cached_fast_blocks.is_empty() {
             let hits =
                 detect_sensitive_blocks_with_keywords(&self.cached_fast_blocks, pad, &custom_kws);
             self.apply_sensitive_hits(hits, 0);
@@ -875,21 +883,25 @@ impl CaptureOverlayState {
         let (tx, rx) = mpsc::channel();
         self.ocr_rx = Some(rx);
         self.speculative_ocr_in_flight = false;
-        self.busy_status = Some(t("正在极速扫描敏感信息…", "Scanning for sensitive data…").into());
+        self.busy_status = Some(t("正在智能扫描头像、昵称与敏感信息…", "Scanning avatars, nicknames & sensitive data…").into());
         self.toast = None;
 
         thread::spawn(move || {
             let t0 = Instant::now();
-            let blocks = if has_non_ascii_kw {
+            let blocks = if need_full_ocr {
                 platform_c.recognize_text(&img).unwrap_or_default()
             } else {
                 platform_c.recognize_text_fast(&img).unwrap_or_default()
             };
-            let hits = detect_sensitive_blocks_with_keywords(&blocks, pad, &custom_kws);
+            let mut hits = detect_sensitive_blocks_with_keywords(&blocks, pad, &custom_kws);
+            if detect_chat {
+                hits.extend(detect_chat_avatars_and_nicknames(&img, &blocks, pad));
+            }
             let elapsed_ms = t0.elapsed().as_millis();
             let _ = tx.send(AsyncOcrResult::AutoRedact {
                 capture_gen,
                 blocks,
+                full_ocr: need_full_ocr,
                 hits,
                 elapsed_ms,
             });
@@ -902,23 +914,49 @@ impl CaptureOverlayState {
             return;
         };
         if hits.is_empty() {
-            self.toast = Some(t("未检测到敏感信息", "No sensitive information detected").into());
+            self.toast = Some(t("未检测到头像、昵称或敏感信息", "No avatars, nicknames, or sensitive data detected").into());
             return;
         }
-        let count = hits.len();
-        let mut by_cat: BTreeMap<&'static str, usize> = BTreeMap::new();
-        let opts = RedactionOptions {
-            mode: self.redact_settings.mode,
-            block_size: self.redact_settings.block_size,
-            fill_color: self.redact_settings.solid_color,
-            safe_padding_px: 0,
-            max_length_jitter_px: self.redact_settings.length_jitter_px,
-        };
+        // Deduplicate heavily overlapping hits (e.g., a phone-number nickname matching both Phone & Nickname)
+        let mut deduped: Vec<SensitiveMatch> = Vec::with_capacity(hits.len());
         for hit in hits {
-            *by_cat.entry(hit.category.label()).or_insert(0) += 1;
+            let dup = deduped.iter().any(|e| {
+                let inter = e.rect.intersect(hit.rect);
+                let inter_a = inter.width as u64 * inter.height as u64;
+                let min_a = (e.rect.width as u64 * e.rect.height as u64)
+                    .min(hit.rect.width as u64 * hit.rect.height as u64)
+                    .max(1);
+                inter_a * 100 >= min_a * 72
+            });
+            if !dup {
+                deduped.push(hit);
+            }
+        }
+        let count = deduped.len();
+        let mut by_cat: BTreeMap<&'static str, usize> = BTreeMap::new();
+        let is_zh = current_lang() == Lang::Zh;
+        for hit in deduped {
+            let cat_lbl = if is_zh {
+                hit.category.label_zh()
+            } else {
+                hit.category.label()
+            };
+            *by_cat.entry(cat_lbl).or_insert(0) += 1;
+            let jitter = match hit.category {
+                SensitiveCategory::ChatAvatar => 0,
+                SensitiveCategory::ChatNickname => self.redact_settings.length_jitter_px.min(16),
+                _ => self.redact_settings.length_jitter_px,
+            };
+            let opts = RedactionOptions {
+                mode: self.redact_settings.mode,
+                block_size: self.redact_settings.block_size,
+                fill_color: self.redact_settings.solid_color,
+                safe_padding_px: 0,
+                max_length_jitter_px: jitter,
+            };
             session.push_annotation(Annotation::Redaction(RedactionRegion::new(
                 hit.rect,
-                opts.clone(),
+                opts,
             )));
         }
         let breakdown = by_cat
@@ -927,8 +965,8 @@ impl CaptureOverlayState {
             .collect::<Vec<_>>()
             .join(" · ");
         self.toast = Some(match current_lang() {
-            Lang::Zh => format!("已销毁 {count} 处敏感信息（{breakdown}，⌘Z 可撤销）"),
-            Lang::En => format!("Redacted {count} sensitive items ({breakdown}, ⌘Z to undo)"),
+            Lang::Zh => format!("已智能打码 {count} 处（{breakdown}，⌘Z 可撤销）"),
+            Lang::En => format!("Redacted {count} items ({breakdown}, ⌘Z to undo)"),
         });
     }
 
@@ -945,6 +983,7 @@ impl CaptureOverlayState {
             Ok(AsyncOcrResult::AutoRedact {
                 capture_gen,
                 blocks,
+                full_ocr,
                 hits,
                 elapsed_ms,
             }) => {
@@ -952,7 +991,14 @@ impl CaptureOverlayState {
                 self.speculative_ocr_in_flight = false;
                 self.busy_status = None;
                 if capture_gen == self.capture_gen {
-                    self.cached_fast_blocks = blocks;
+                    if full_ocr {
+                        self.cached_full_ocr = true;
+                        if let Some(session) = &mut self.session {
+                            session.ocr_blocks = blocks;
+                        }
+                    } else {
+                        self.cached_fast_blocks = blocks;
+                    }
                     self.apply_sensitive_hits(hits, elapsed_ms);
                 }
             }

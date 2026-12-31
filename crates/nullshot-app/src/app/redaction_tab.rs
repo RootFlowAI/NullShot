@@ -308,6 +308,22 @@ impl NullShotApp {
         inset_group(ui, p, |ui| {
             setting_row(
                 ui,
+                tr(l, "一键打码隐藏聊天头像与昵称", "Auto-Hide Chat Avatars & Nicknames"),
+                Some(tr(
+                    l,
+                    "点击一键打码时自动识别微信/企微/QQ/飞书等聊天头像与昵称并不可逆打码",
+                    "Automatically masks avatars & nicknames in WeChat, Slack, QQ, etc. on Auto-Redact",
+                )),
+                p,
+                |ui| {
+                    if mac_toggle(ui, &mut self.default_redact.auto_redact_chat_identity, p).changed() {
+                        redact_changed = true;
+                    }
+                },
+            );
+            inset_divider(ui, p);
+            setting_row(
+                ui,
                 tr(l, "自动贴合文字边缘", "Snap to Text Edges"),
                 Some(tr(
                     l,

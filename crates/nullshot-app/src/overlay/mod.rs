@@ -13,9 +13,9 @@ use core_engine::{
     Annotation, BeautifyBackground, BeautifyFrameStyle, BeautifySettings, CaptureSession, ToolKind,
 };
 use core_redact::{
-    RedactionMode, RedactionOptions, RedactionRegion, SensitiveMatch,
-    detect_sensitive_blocks_with_keywords, expand_with_ocr_guard, parse_custom_keywords,
-    render_redaction_patch,
+    RedactionMode, RedactionOptions, RedactionRegion, SensitiveCategory, SensitiveMatch,
+    detect_chat_avatars_and_nicknames, detect_sensitive_blocks_with_keywords,
+    expand_with_ocr_guard, parse_custom_keywords, render_redaction_patch,
 };
 use core_watermark::{
     FooterTheme, ImageWatermarkLayout, RegionWatermark, WatermarkContext, WatermarkSettings,
@@ -77,6 +77,7 @@ pub struct RedactionUiSettings {
     pub length_jitter_px: u32,
     pub solid_color: [u8; 4],
     pub custom_keywords: String,
+    pub auto_redact_chat_identity: bool,
 }
 
 impl Default for RedactionUiSettings {
@@ -89,6 +90,7 @@ impl Default for RedactionUiSettings {
             length_jitter_px: 0,
             solid_color: [16, 18, 24, 255],
             custom_keywords: String::new(),
+            auto_redact_chat_identity: true,
         }
     }
 }
@@ -176,6 +178,7 @@ enum AsyncOcrResult {
     AutoRedact {
         capture_gen: u64,
         blocks: Vec<OcrTextBlock>,
+        full_ocr: bool,
         hits: Vec<SensitiveMatch>,
         elapsed_ms: u128,
     },
@@ -2743,8 +2746,8 @@ pub fn show_capture_overlay(
                                     state.busy_status.is_none(),
                                     &p,
                                     t(
-                                        "一键极速扫描敏感信息并自动防 AI 打码 (Key/手机/邮箱/IP)",
-                                        "One-Click Auto-Redact Sensitive Info (Keys, Phones, Emails, IPs)",
+                                        "一键智能防 AI 打码（自动隐藏聊天头像/昵称 + Key/手机/邮箱/IP）",
+                                        "One-Click Smart Auto-Redact (Chat Avatars/Nicknames + Keys, Phones, Emails, IPs)",
                                     ),
                                 )
                                 .clicked()

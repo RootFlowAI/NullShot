@@ -283,6 +283,7 @@ impl NullShotApp {
             redact_snap_to_ocr: self.default_redact.snap_to_ocr,
             redact_length_jitter_px: self.default_redact.length_jitter_px,
             custom_redact_keywords: self.default_redact.custom_keywords.clone(),
+            redact_auto_chat_identity: self.default_redact.auto_redact_chat_identity,
             record_format: self.record_setup.format,
             record_fps: self.record_fps,
             record_audio: self.record_setup.capture_system_audio,

@@ -68,6 +68,7 @@ pub struct AppConfig {
     pub redact_snap_to_ocr: bool,
     pub redact_length_jitter_px: u32,
     pub custom_redact_keywords: String,
+    pub redact_auto_chat_identity: bool,
     pub record_format: RecordingFormat,
     pub record_fps: u32,
     pub record_audio: bool,
@@ -106,6 +107,7 @@ impl Default for AppConfig {
             redact_snap_to_ocr: r.snap_to_ocr,
             redact_length_jitter_px: r.length_jitter_px,
             custom_redact_keywords: String::new(),
+            redact_auto_chat_identity: r.auto_redact_chat_identity,
             record_format: RecordingFormat::Mp4,
             record_fps: 30,
             record_audio: false,
@@ -231,6 +233,7 @@ impl AppConfig {
             length_jitter_px: self.redact_length_jitter_px,
             solid_color: [16, 18, 24, 255],
             custom_keywords: self.custom_redact_keywords.clone(),
+            auto_redact_chat_identity: self.redact_auto_chat_identity,
         }
     }
 }

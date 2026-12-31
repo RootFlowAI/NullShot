@@ -15,6 +15,8 @@ pub enum SensitiveCategory {
     NationalOrCardId,
     HighEntropySecret,
     CustomKeyword,
+    ChatAvatar,
+    ChatNickname,
 }
 
 impl SensitiveCategory {
@@ -29,6 +31,24 @@ impl SensitiveCategory {
             Self::NationalOrCardId => "ID / Card Number",
             Self::HighEntropySecret => "High-Entropy Secret",
             Self::CustomKeyword => "Custom Keyword",
+            Self::ChatAvatar => "Avatar",
+            Self::ChatNickname => "Nickname",
+        }
+    }
+
+    pub fn label_zh(&self) -> &'static str {
+        match self {
+            Self::ApiKeyOrToken => "API 密钥",
+            Self::JwtToken => "Token",
+            Self::Email => "邮箱",
+            Self::PhoneNumber => "手机号",
+            Self::IpAddress => "IP",
+            Self::CredentialField => "密码/凭据",
+            Self::NationalOrCardId => "证件/卡号",
+            Self::HighEntropySecret => "高熵密钥",
+            Self::CustomKeyword => "自定义词",
+            Self::ChatAvatar => "头像",
+            Self::ChatNickname => "昵称",
         }
     }
 }

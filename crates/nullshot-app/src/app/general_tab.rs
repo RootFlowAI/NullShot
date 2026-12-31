@@ -189,11 +189,19 @@ impl NullShotApp {
                     setting_row(
                         ui,
                         tr(l, "开机自动启动", "Launch at Login"),
-                        Some(tr(
-                            l,
-                            "登录 macOS 后自动后台就绪（支持系统登录项管理）",
-                            "Starts silently in the background when you log in to macOS",
-                        )),
+                        Some(if cfg!(target_os = "macos") {
+                            tr(
+                                l,
+                                "登录 macOS 后自动后台就绪（支持系统登录项管理）",
+                                "Starts silently in the background when you log in to macOS",
+                            )
+                        } else {
+                            tr(
+                                l,
+                                "登录 Windows 后自动后台就绪（写入当前用户启动项）",
+                                "Starts silently in the background when you sign in to Windows",
+                            )
+                        }),
                         p,
                         |ui| {
                             let mut on = self.launch_at_login;
@@ -220,12 +228,24 @@ impl NullShotApp {
                     inset_divider(ui, p);
                     setting_row(
                         ui,
-                        tr(l, "启动时静默常驻菜单栏", "Start Minimized to Menu Bar"),
-                        Some(tr(
-                            l,
-                            "开启后启动不弹主窗口、不占程序坞，随时按快捷键截图",
-                            "Starts without opening the Hub window or Dock icon",
-                        )),
+                        if cfg!(target_os = "macos") {
+                            tr(l, "启动时静默常驻菜单栏", "Start Minimized to Menu Bar")
+                        } else {
+                            tr(l, "启动时静默常驻系统托盘", "Start Minimized to System Tray")
+                        },
+                        Some(if cfg!(target_os = "macos") {
+                            tr(
+                                l,
+                                "开启后启动不弹主窗口、不占程序坞，随时按快捷键截图",
+                                "Starts without opening the Hub window or Dock icon",
+                            )
+                        } else {
+                            tr(
+                                l,
+                                "开启后启动不弹主窗口、不占任务栏，随时按快捷键截图",
+                                "Starts minimized in the system tray ready for hotkeys",
+                            )
+                        }),
                         p,
                         |ui| {
                             if mac_toggle(ui, &mut self.start_minimized, p).changed() {
@@ -237,18 +257,33 @@ impl NullShotApp {
                     setting_row(
                         ui,
                         tr(l, "关闭主窗口 (×) 时", "When Closing Hub Window (×)"),
-                        Some(tr(
-                            l,
-                            "收起到菜单栏时自动从程序坞和 ⌘+Tab 隐藏，不再占位",
-                            "Hiding to menu bar removes the app from Dock and ⌘+Tab",
-                        )),
+                        Some(if cfg!(target_os = "macos") {
+                            tr(
+                                l,
+                                "收起到菜单栏时自动从程序坞和 ⌘+Tab 隐藏，不再占位",
+                                "Hiding to menu bar removes the app from Dock and ⌘+Tab",
+                            )
+                        } else {
+                            tr(
+                                l,
+                                "收起到系统托盘时自动从任务栏隐藏，不再占位",
+                                "Hiding to system tray removes the app from the taskbar",
+                            )
+                        }),
                         p,
                         |ui| {
                             if segmented_control(
                                 ui,
                                 &mut self.close_to_tray,
                                 &[
-                                    (tr(l, "收起到菜单栏", "Hide to Menu Bar"), true),
+                                    (
+                                        if cfg!(target_os = "macos") {
+                                            tr(l, "收起到菜单栏", "Hide to Menu Bar")
+                                        } else {
+                                            tr(l, "收起到托盘", "Hide to Tray")
+                                        },
+                                        true,
+                                    ),
                                     (tr(l, "直接退出", "Quit App"), false),
                                 ],
                                 p,

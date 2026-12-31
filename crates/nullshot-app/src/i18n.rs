@@ -63,6 +63,15 @@ fn detect_system_lang() -> Lang {
                 }
             }
         }
+        #[cfg(target_os = "windows")]
+        {
+            return if platform_windows::detect_windows_ui_lang() == "en" {
+                Lang::En
+            } else {
+                Lang::Zh
+            };
+        }
+        #[allow(unreachable_code)]
         Lang::Zh
     })
 }

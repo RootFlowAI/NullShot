@@ -107,7 +107,19 @@ impl NullShotApp {
                             if mac_icon_btn(ui, IconKind::Trash, tr(l, "删除记录", "Delete"), true, p).clicked() {
                                 to_delete = Some(entry.id.clone());
                             }
-                            if mac_icon_btn(ui, IconKind::Folder, tr(l, "在访达中显示", "Reveal in Finder"), false, p).clicked() {
+                            if mac_icon_btn(
+                                ui,
+                                IconKind::Folder,
+                                if cfg!(target_os = "macos") {
+                                    tr(l, "在访达中显示", "Reveal in Finder")
+                                } else {
+                                    tr(l, "在资源管理器中显示", "Reveal in Explorer")
+                                },
+                                false,
+                                p,
+                            )
+                            .clicked()
+                            {
                                 to_reveal = Some(entry.file_path.clone());
                             }
                             if is_img {

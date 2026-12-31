@@ -549,13 +549,30 @@ fn build_tray_icon_rgba() -> Option<Icon> {
         resvg::tiny_skia::Transform::from_scale(scale, scale),
         &mut pixmap.as_mut(),
     );
-    // Pure black with anti-aliased alpha for macOS NSImage template tinting
-    let mut rgba = pixmap.take();
-    for px in rgba.chunks_exact_mut(4) {
-        px[0] = 0;
-        px[1] = 0;
-        px[2] = 0;
-    }
+    #[cfg(target_os = "macos")]
+    let rgba = {
+        // Pure black with anti-aliased alpha for macOS NSImage template tinting
+        let mut rgba = pixmap.take();
+        for px in rgba.chunks_exact_mut(4) {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        }
+        rgba
+    };
+    #[cfg(not(target_os = "macos"))]
+    let rgba = {
+        // High-contrast vibrant blue-badge glyph visible on both Windows 11 light & dark taskbars
+        let mut rgba = pixmap.take();
+        for px in rgba.chunks_exact_mut(4) {
+            if px[3] > 0 {
+                px[0] = 10;
+                px[1] = 132;
+                px[2] = 255;
+            }
+        }
+        rgba
+    };
     Icon::from_rgba(rgba, size, size).ok()
 }
 
@@ -696,7 +713,7 @@ impl TrayAndHotkeys {
         let _ = menu.append(&m_quit);
 
         let tx_menu = tx.clone();
-        let ctx_menu = egui_ctx;
+        let ctx_menu = egui_ctx.clone();
         MenuEvent::set_event_handler(Some(Arc::new(move |ev: MenuEvent| {
             let cmd = if ev.id == id_m_capture {
                 Some(AppCommand::StartCapture)
@@ -736,13 +753,36 @@ impl TrayAndHotkeys {
             }
         })));
 
+        #[cfg(target_os = "windows")]
+        {
+            let tx_tray = tx.clone();
+            let ctx_tray = egui_ctx.clone();
+            tray_icon::TrayIconEvent::set_event_handler(Some(move |ev: tray_icon::TrayIconEvent| {
+                if matches!(
+                    ev,
+                    tray_icon::TrayIconEvent::DoubleClick { .. }
+                        | tray_icon::TrayIconEvent::Click {
+                            button: tray_icon::MouseButton::Left,
+                            button_state: tray_icon::MouseButtonState::Up,
+                            ..
+                        }
+                ) {
+                    let _ = tx_tray.send(AppCommand::ShowHub);
+                    ctx_tray.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+                    ctx_tray.request_repaint();
+                }
+            }));
+        }
+
         let tray = build_tray_icon_rgba().and_then(|icon| {
-            TrayIconBuilder::new()
+            let builder = TrayIconBuilder::new()
                 .with_menu(Box::new(menu.clone()))
-                .with_tooltip("NullShot — Instant Capture. Zero Trace.")
-                .with_icon_templated(icon)
-                .build()
-                .ok()
+                .with_tooltip("NullShot — Instant Capture. Zero Trace.");
+            #[cfg(target_os = "macos")]
+            let builder = builder.with_icon_templated(icon);
+            #[cfg(not(target_os = "macos"))]
+            let builder = builder.with_icon(icon);
+            builder.build().ok()
         });
 
         let mut this = Self {

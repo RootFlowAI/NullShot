@@ -1009,6 +1009,9 @@ impl NullShotApp {
                         hud.format,
                         st_before.elapsed_ms,
                     ) {
+                        // On Windows, copy the recorded file directly to CF_HDROP clipboard so Ctrl+V
+                        // pastes into WeChat/Feishu/QQ right away, and reveal it in Explorer.
+                        let _ = self.platform.copy_file_to_clipboard(&path);
                         reveal_file_in_file_manager(&path);
                     }
                     let kind = match hud.format {
@@ -1681,7 +1684,14 @@ impl eframe::App for NullShotApp {
                                     p.text_secondary
                                 },
                             );
-                            if quit_resp.on_hover_text(tr(l, "完全退出 NullShot (⌘Q)", "Quit NullShot (⌘Q)")).clicked() {
+                            if quit_resp
+                                .on_hover_text(if cfg!(target_os = "macos") {
+                                    tr(l, "完全退出 NullShot (⌘Q)", "Quit NullShot (⌘Q)")
+                                } else {
+                                    tr(l, "完全退出 NullShot (Ctrl+Q)", "Quit NullShot (Ctrl+Q)")
+                                })
+                                .clicked()
+                            {
                                 self.quit_app(&ctx);
                             }
 
@@ -1698,11 +1708,19 @@ impl eframe::App for NullShotApp {
                                 p.text_secondary,
                             );
                             if hide_resp
-                                .on_hover_text(tr(
-                                    l,
-                                    "收起到顶部菜单栏，并隐藏程序坞与 ⌘+Tab 图标",
-                                    "Hide to menu bar (removes Dock & ⌘+Tab icon)",
-                                ))
+                                .on_hover_text(if cfg!(target_os = "macos") {
+                                    tr(
+                                        l,
+                                        "收起到顶部菜单栏，并隐藏程序坞与 ⌘+Tab 图标",
+                                        "Hide to menu bar (removes Dock & ⌘+Tab icon)",
+                                    )
+                                } else {
+                                    tr(
+                                        l,
+                                        "收起到系统托盘，隐藏任务栏图标",
+                                        "Hide to system tray (removes taskbar icon)",
+                                    )
+                                })
                                 .clicked()
                             {
                                 self.hide_hub_to_tray(&ctx);

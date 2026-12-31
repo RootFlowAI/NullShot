@@ -1,3 +1,5 @@
+#![cfg_attr(not(target_os = "macos"), allow(unused))]
+
 use core_engine::export_gif_animation_timed;
 use platform_api::{
     BarcodeResult, DisplayInfo, MediaDeviceInfo, OcrTextBlock, PlatformBackend, PlatformError,

@@ -3110,7 +3110,11 @@ pub fn show_capture_overlay(
                                     ocr_active,
                                     None,
                                     &p,
-                                    t("离线 OCR 文本提取 (Apple Vision)", "Offline OCR Text Extraction (Apple Vision)"),
+                                    if cfg!(target_os = "macos") {
+                                        t("离线 OCR 文本提取 (Apple Vision)", "Offline OCR Text Extraction (Apple Vision)")
+                                    } else {
+                                        t("离线 OCR 文本提取 (Windows OCR)", "Offline OCR Text Extraction (Windows OCR)")
+                                    },
                                 )
                                 .clicked()
                                 {
@@ -4112,7 +4116,11 @@ pub fn show_capture_overlay(
                             }
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    egui::RichText::new(t("Apple Vision · 本地离线", "Apple Vision · Offline"))
+                                    egui::RichText::new(if cfg!(target_os = "macos") {
+                                        t("Apple Vision · 本地离线", "Apple Vision · Offline")
+                                    } else {
+                                        t("Windows OCR · 本地离线", "Windows OCR · Offline")
+                                    })
                                         .size(10.5)
                                         .color(p.text_muted),
                                 );

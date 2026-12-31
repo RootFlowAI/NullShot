@@ -1,13 +1,19 @@
-use crate::config::{ImageExportFormat, expand_filename};
+mod paint;
+mod state;
+
+use paint::*;
+
+use crate::config::{CustomWatermarkPreset, ImageExportFormat, OcrCopyAction, expand_filename};
 use crate::i18n::{
     Lang, beautify_bg_label, current_lang, t, watermark_preset_desc, watermark_preset_name,
 };
 use crate::icons::{IconKind, draw_icon, tool_icon_button, tool_labeled_button};
-use crate::theme::{Appearance, Palette, mac_slider, mac_toggle, overlay_palette};
+use crate::theme::{Appearance, MacBtnStyle, Palette, mac_button, mac_slider, mac_toggle, overlay_palette};
 use core_engine::{Annotation, BeautifyBackground, BeautifySettings, CaptureSession, ToolKind};
 use core_redact::{
-    RedactionMode, RedactionOptions, RedactionRegion, SensitiveMatch, detect_sensitive_blocks,
-    expand_with_ocr_guard, render_redaction_patch,
+    RedactionMode, RedactionOptions, RedactionRegion, SensitiveMatch,
+    detect_sensitive_blocks_with_keywords, expand_with_ocr_guard, parse_custom_keywords,
+    render_redaction_patch,
 };
 use core_watermark::{
     FooterTheme, ImageWatermarkLayout, RegionWatermark, WatermarkContext, WatermarkSettings,
@@ -41,6 +47,7 @@ enum DragMode {
     None,
     Selecting { anchor: Pos2 },
     MovingSelection { offset: Vec2 },
+    PanningEditor { last_pos: Pos2 },
     Resizing { handle: ResizeHandle },
     Drawing { start_img: (f32, f32) },
     MovingAnnotation { index: usize, last_img: (f32, f32) },
@@ -67,6 +74,7 @@ pub struct RedactionUiSettings {
     pub snap_to_ocr: bool,
     pub length_jitter_px: u32,
     pub solid_color: [u8; 4],
+    pub custom_keywords: String,
 }
 
 impl Default for RedactionUiSettings {
@@ -78,6 +86,7 @@ impl Default for RedactionUiSettings {
             snap_to_ocr: false,
             length_jitter_px: 0,
             solid_color: [16, 18, 24, 255],
+            custom_keywords: String::new(),
         }
     }
 }
@@ -129,6 +138,9 @@ pub enum OverlayOutcome {
     CopiedToClipboard {
         message: String,
         image: RgbaImage,
+    },
+    CopiedText {
+        message: String,
     },
     SavedToFile {
         path: String,
@@ -182,11 +194,18 @@ struct SnapTarget {
 pub struct CaptureOverlayState {
     pub viewport_id: ViewportId,
     pub display: DisplayInfo,
+    pub all_displays: Vec<DisplayInfo>,
     pub windows: Vec<WindowInfo>,
     /// `None` during Stage 1 (Live Transparent Selection, 0 MB image RAM).
     /// `Some(...)` ONLY after the user clicks a window or finishes dragging a region!
     pub session: Option<CaptureSession>,
     pub is_standalone_image: bool,
+    /// Standalone editor viewport zoom (relative to 1:1 logical pixels; 0.0 = auto-init on first frame).
+    editor_zoom: f32,
+    /// Standalone editor pan offset in logical UI points relative to stage center.
+    editor_pan: Vec2,
+    /// Standalone editor crop bounds in physical image pixels (zoom/pan invariant!).
+    standalone_crop: Option<PhysicalRect>,
     pub intent: CaptureIntent,
     /// Selection / crop rectangle in display-local logical coordinates.
     pub selection: Option<Rect>,
@@ -198,12 +217,15 @@ pub struct CaptureOverlayState {
     last_ax_probe: Instant,
     last_ax_pos: Option<Pos2>,
     cached_ax_rect: Option<Rect>,
+    ax_rx: Option<mpsc::Receiver<Option<(f32, f32, f32, f32)>>>,
+    ax_in_flight: bool,
     pub active_tool: ToolKind,
     pub stroke_color: [u8; 4],
     pub stroke_width: f32,
     pub redact_settings: RedactionUiSettings,
     pub pending_text: String,
     pub pending_text_pos: Option<(f32, f32)>,
+    editing_text_index: Option<usize>,
     pub freehand_pts: Vec<(f32, f32)>,
     pub live_drag_end: Option<(f32, f32)>,
     drag_mode: DragMode,
@@ -221,6 +243,11 @@ pub struct CaptureOverlayState {
     pub busy_status: Option<String>,
     pub show_ocr_panel: bool,
     pub ocr_text_joined: String,
+    pub ocr_copy_action: OcrCopyAction,
+    pending_copied_text_exit: Option<String>,
+    ocr_panel_drag_offset: Vec2,
+    ocr_panel_rect: Option<Rect>,
+    ocr_copied_at: Option<Instant>,
     pub barcode_summary: Option<String>,
     pub toast: Option<String>,
     pub record_format_choice: RecordingFormat,
@@ -232,6 +259,7 @@ pub struct CaptureOverlayState {
     devices_loaded: bool,
     pub save_dir: std::path::PathBuf,
     pub watermark: WatermarkSettings,
+    pub custom_watermark_presets: Vec<CustomWatermarkPreset>,
     pub show_watermark_panel: bool,
     wm_preview_tex: Option<(TextureHandle, u32, u32)>,
     wm_preview_hash: u64,
@@ -241,728 +269,18 @@ pub struct CaptureOverlayState {
     pub jpeg_quality: u8,
     pub filename_template: String,
     pub selected_annotation: Option<usize>,
+    /// Pre-focus display snapshot captured BEFORE NullShot activates, preserving open dropdowns,
+    /// context menus, and hover popovers in other apps (None for live Recording / ScrollCapture).
+    frozen_backdrop: Option<RgbaImage>,
+    frozen_backdrop_tex: Option<TextureHandle>,
+    /// Pre-captured backdrops for all other connected displays so moving cursor across monitors is instant!
+    display_backdrops: HashMap<u32, RgbaImage>,
+    last_display_poll: Instant,
     /// Background lightweight display snapshot used ONLY for the 11x11 pixel magnifier & eyedropper.
     loupe_snapshot: Option<RgbaImage>,
     loupe_rx: Option<mpsc::Receiver<RgbaImage>>,
     loupe_rgb_mode: bool,
     window_enhanced: bool,
-}
-
-impl CaptureOverlayState {
-    /// Opens an instant 100% live transparent selection overlay (ZERO full-screen capture up front!).
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_live_selector(
-        session_seq: u64,
-        display: DisplayInfo,
-        windows: Vec<WindowInfo>,
-        intent: CaptureIntent,
-        default_redact: RedactionUiSettings,
-        default_watermark: WatermarkSettings,
-        default_beautify: BeautifySettings,
-        mut default_record: RecordSetupSettings,
-        save_dir: std::path::PathBuf,
-        export_format: ImageExportFormat,
-        jpeg_quality: u8,
-        filename_template: String,
-    ) -> Self {
-        let record_format_choice = match intent {
-            CaptureIntent::Record(fmt) => {
-                default_record.format = fmt;
-                fmt
-            }
-            _ => default_record.format,
-        };
-        let mut watermark = default_watermark;
-        watermark.visible_enabled = watermark.auto_visible_on_capture;
-        Self {
-            viewport_id: ViewportId::from_hash_of(format!("nullshot_capture_overlay_{session_seq}")),
-            display,
-            windows,
-            session: None,
-            is_standalone_image: false,
-            intent,
-            selection: None,
-            capture_origin_rect: None,
-            hovered_target: None,
-            last_ax_probe: Instant::now() - Duration::from_secs(1),
-            last_ax_pos: None,
-            cached_ax_rect: None,
-            active_tool: ToolKind::Select,
-            stroke_color: [239, 68, 68, 255],
-            stroke_width: 3.5,
-            redact_settings: default_redact,
-            pending_text: String::new(),
-            pending_text_pos: None,
-            freehand_pts: Vec::new(),
-            live_drag_end: None,
-            drag_mode: DragMode::None,
-            texture: None,
-            redaction_patches: HashMap::new(),
-            toolbar_drag_offset: Vec2::ZERO,
-            capture_gen: 0,
-            cached_full_ocr: false,
-            speculative_ocr_in_flight: false,
-            pending_full_ocr_ui: None,
-            cached_fast_blocks: Vec::new(),
-            ocr_rx: None,
-            busy_status: None,
-            show_ocr_panel: false,
-            ocr_text_joined: String::new(),
-            barcode_summary: None,
-            toast: None,
-            record_format_choice,
-            record_setup: default_record,
-            record_setup_mode: false,
-            record_setup_menu: RecordSetupMenu::None,
-            available_mics: Vec::new(),
-            available_cameras: Vec::new(),
-            devices_loaded: false,
-            save_dir,
-            watermark,
-            show_watermark_panel: false,
-            wm_preview_tex: None,
-            wm_preview_hash: 0,
-            beautify: default_beautify,
-            show_beautify_panel: false,
-            export_format,
-            jpeg_quality,
-            filename_template,
-            selected_annotation: None,
-            loupe_snapshot: None,
-            loupe_rx: None,
-            loupe_rgb_mode: false,
-            window_enhanced: false,
-        }
-    }
-
-    pub fn start_background_loupe_snapshot(
-        &mut self,
-        platform: &Arc<dyn PlatformBackend>,
-        ctx: &egui::Context,
-    ) {
-        if self.is_standalone_image || self.loupe_snapshot.is_some() || self.loupe_rx.is_some() {
-            return;
-        }
-        let (tx, rx) = mpsc::channel();
-        self.loupe_rx = Some(rx);
-        let plat = platform.clone();
-        let disp_id = self.display.id;
-        let ctx_c = ctx.clone();
-        thread::spawn(move || {
-            if let Ok(img) = plat.capture_display(disp_id) {
-                let _ = tx.send(img);
-                ctx_c.request_repaint();
-            }
-        });
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_stitched_editor(
-        session_seq: u64,
-        display: DisplayInfo,
-        stitched_image: RgbaImage,
-        default_redact: RedactionUiSettings,
-        default_watermark: WatermarkSettings,
-        default_beautify: BeautifySettings,
-        default_record: RecordSetupSettings,
-        save_dir: std::path::PathBuf,
-        export_format: ImageExportFormat,
-        jpeg_quality: u8,
-        filename_template: String,
-    ) -> Self {
-        let mut s = Self::new_live_selector(
-            session_seq,
-            display,
-            Vec::new(),
-            CaptureIntent::Standard,
-            default_redact,
-            default_watermark,
-            default_beautify,
-            default_record,
-            save_dir,
-            export_format,
-            jpeg_quality,
-            filename_template,
-        );
-        let mut session = CaptureSession::new(stitched_image);
-        session.watermark = s.watermark.clone();
-        session.beautify = s.beautify.clone();
-        s.session = Some(session);
-        s.is_standalone_image = true;
-        s.toast = Some(
-            t(
-                "图片已载入编辑器，可标注 / 防 AI 打码 / 美化 / 水印 / 复制或保存",
-                "Image loaded in editor — annotate, redact, beautify, watermark, copy or save",
-            )
-            .into(),
-        );
-        s
-    }
-
-    /// Captures ONLY the exact selected region (`sel` in viewport-local logical points),
-    /// compensating for the actual OS window origin (`win_origin`) so coordinates are 0.0px exact
-    /// even across notched MacBook Pro displays and multi-monitor setups.
-    fn capture_selected_region(
-        &mut self,
-        platform: &Arc<dyn PlatformBackend>,
-        sel: Rect,
-        win_origin: Pos2,
-    ) -> bool {
-        if sel.width() < 4.0 || sel.height() < 4.0 {
-            return false;
-        }
-        let disp_x = (win_origin.x - self.display.logical_x) + sel.left();
-        let disp_y = (win_origin.y - self.display.logical_y) + sel.top();
-        match platform.capture_region(
-            self.display.id,
-            disp_x,
-            disp_y,
-            sel.width(),
-            sel.height(),
-        ) {
-            Ok(img) => {
-                let win_label = self
-                    .hovered_target
-                    .as_ref()
-                    .map(|t| t.label.clone())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "NullShot".into());
-                let mut session = CaptureSession::new(img);
-                session.watermark = self.watermark.clone();
-                session.beautify = self.beautify.clone();
-                session.watermark_ctx = WatermarkContext::new(
-                    win_label,
-                    session.base_image.width,
-                    session.base_image.height,
-                    session.base_image.scale(),
-                );
-                self.session = Some(session);
-                self.capture_origin_rect = Some(sel);
-                self.selection = Some(sel);
-                self.texture = None;
-                self.wm_preview_tex = None;
-                self.wm_preview_hash = 0;
-                self.redaction_patches.clear();
-                self.capture_gen = self.capture_gen.wrapping_add(1);
-                self.cached_full_ocr = false;
-                self.speculative_ocr_in_flight = false;
-                self.pending_full_ocr_ui = None;
-                self.cached_fast_blocks.clear();
-                self.ocr_rx = None;
-                self.busy_status = None;
-                self.show_ocr_panel = false;
-                self.ocr_text_joined.clear();
-                true
-            }
-            Err(e) => {
-                self.toast = Some(format!("{}: {e}", t("区域抓图失败", "Region capture failed")));
-                false
-            }
-        }
-    }
-
-    /// On-screen UI rect of the full locked `session.base_image` (used for 1:1 coordinate mapping).
-    fn active_image_rect(&self, viewport_rect: Rect) -> Option<Rect> {
-        let session = self.session.as_ref()?;
-        if !self.is_standalone_image {
-            return self.capture_origin_rect.or(self.selection);
-        }
-        let margin = 48.0;
-        let avail_w = (viewport_rect.width() - margin * 2.0).max(100.0);
-        let avail_h = (viewport_rect.height() - margin * 2.0 - 78.0).max(100.0);
-        let img_w = session.base_image.width as f32;
-        let img_h = session.base_image.height as f32;
-        let fit = (avail_w / img_w).min(avail_h / img_h).min(1.0);
-        let w = img_w * fit;
-        let h = img_h * fit;
-        Some(Rect::from_center_size(
-            Pos2::new(viewport_rect.center().x, viewport_rect.center().y - 26.0),
-            Vec2::new(w, h),
-        ))
-    }
-
-    fn current_crop_physical(&self, img_rect: Rect) -> PhysicalRect {
-        let Some(session) = &self.session else {
-            return PhysicalRect::default();
-        };
-        let Some(sel) = self.selection else {
-            return PhysicalRect::new(0, 0, session.base_image.width, session.base_image.height);
-        };
-        let (x0, y0) = self.ui_to_img(sel.min, img_rect);
-        let (x1, y1) = self.ui_to_img(sel.max, img_rect);
-        let rx = x0.min(x1).round() as i32;
-        let ry = y0.min(y1).round() as i32;
-        let rw = (x1 - x0).abs().round().max(1.0) as u32;
-        let rh = (y1 - y0).abs().round().max(1.0) as u32;
-        PhysicalRect::new(rx, ry, rw, rh)
-            .clamp_to(session.base_image.width, session.base_image.height)
-    }
-
-    fn ui_to_img(&self, pos: Pos2, img_rect: Rect) -> (f32, f32) {
-        let Some(session) = &self.session else {
-            return (0.0, 0.0);
-        };
-        let u = ((pos.x - img_rect.left()) / img_rect.width().max(1.0)).clamp(0.0, 1.0);
-        let v = ((pos.y - img_rect.top()) / img_rect.height().max(1.0)).clamp(0.0, 1.0);
-        (
-            u * session.base_image.width as f32,
-            v * session.base_image.height as f32,
-        )
-    }
-
-    fn img_to_ui(&self, x: f32, y: f32, img_rect: Rect) -> Pos2 {
-        let Some(session) = &self.session else {
-            return img_rect.min;
-        };
-        let u = x / session.base_image.width.max(1) as f32;
-        let v = y / session.base_image.height.max(1) as f32;
-        Pos2::new(
-            img_rect.left() + u * img_rect.width(),
-            img_rect.top() + v * img_rect.height(),
-        )
-    }
-
-    fn update_hover_snap(
-        &mut self,
-        platform: &Arc<dyn PlatformBackend>,
-        pos: Pos2,
-        win_origin: Pos2,
-        viewport_rect: Rect,
-    ) {
-        let global_x = win_origin.x + pos.x;
-        let global_y = win_origin.y + pos.y;
-
-        // 1. Find top-most OS window under cursor
-        let win_match = self
-            .windows
-            .iter()
-            .find(|w| {
-                global_x >= w.logical_x
-                    && global_x <= w.logical_x + w.logical_width
-                    && global_y >= w.logical_y
-                    && global_y <= w.logical_y + w.logical_height
-            })
-            .map(|w| {
-                let r = Rect::from_min_size(
-                    Pos2::new(w.logical_x - win_origin.x, w.logical_y - win_origin.y),
-                    Vec2::new(w.logical_width, w.logical_height),
-                )
-                .intersect(viewport_rect);
-                let label = if !w.app_name.is_empty() {
-                    w.app_name.clone()
-                } else {
-                    w.title.clone()
-                };
-                SnapTarget { rect: r, label }
-            });
-
-        // 2. Throttled UI-element probe via Accessibility API (every 45ms when cursor moved)
-        let moved = self.last_ax_pos.is_none_or(|p| p.distance(pos) > 4.0);
-        if moved && self.last_ax_probe.elapsed() >= Duration::from_millis(45) {
-            self.last_ax_probe = Instant::now();
-            self.last_ax_pos = Some(pos);
-            self.cached_ax_rect = platform
-                .element_rect_at(global_x, global_y)
-                .map(|(x, y, w, h)| {
-                    Rect::from_min_size(
-                        Pos2::new(x - win_origin.x, y - win_origin.y),
-                        Vec2::new(w, h),
-                    )
-                    .intersect(viewport_rect)
-                })
-                .filter(|r| r.width() >= 36.0 && r.height() >= 24.0);
-        }
-
-        // Prefer a sensible UI element inside the hovered window if it's cleanly smaller than the whole window
-        if let Some(ax_r) = self.cached_ax_rect {
-            if let Some(win) = &win_match {
-                let ax_area = ax_r.width() * ax_r.height();
-                let win_area = (win.rect.width() * win.rect.height()).max(1.0);
-                if ax_area > 1200.0 && ax_area < win_area * 0.92 {
-                    self.hovered_target = Some(SnapTarget {
-                        rect: ax_r,
-                        label: win.label.clone(),
-                    });
-                    return;
-                }
-            }
-        }
-
-        self.hovered_target = win_match;
-    }
-
-    /// Formats OCR blocks (filtered to active crop if resized) into clean top-to-bottom text.
-    fn format_ocr_text_for_crop(&self, viewport_rect: Rect) -> (String, usize) {
-        let Some(session) = &self.session else {
-            return (String::new(), 0);
-        };
-        let crop = self
-            .active_image_rect(viewport_rect)
-            .map(|r| self.current_crop_physical(r));
-
-        let mut lines: Vec<&OcrTextBlock> = session
-            .ocr_blocks
-            .iter()
-            .filter(|b| {
-                if let Some(c) = crop {
-                    let cx = b.rect.x + (b.rect.width as i32) / 2;
-                    let cy = b.rect.y + (b.rect.height as i32) / 2;
-                    cx >= c.x && cx <= c.right() && cy >= c.y && cy <= c.bottom()
-                } else {
-                    true
-                }
-            })
-            .collect();
-        lines.sort_by_key(|b| (b.rect.y / 12, b.rect.x));
-        let count = lines.len();
-        let joined = lines
-            .into_iter()
-            .map(|b| b.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        (joined, count)
-    }
-
-    /// Quietly runs Apple Vision OCR on the Neural Engine right after selection finishes,
-    /// while the user moves their mouse toward the toolbar -> 0 ms instant OCR & Auto-Redact!
-    fn start_speculative_ocr(
-        &mut self,
-        platform: &Arc<dyn PlatformBackend>,
-        vp_ctx: &egui::Context,
-    ) {
-        let Some(session) = &self.session else {
-            return;
-        };
-        let px_count = (session.base_image.width as u64) * (session.base_image.height as u64);
-        if self.cached_full_ocr || self.ocr_rx.is_some() || px_count == 0 || px_count > 6_000_000 {
-            return;
-        }
-        let img = session.base_image.clone();
-        let platform_c = platform.clone();
-        let ctx_c = vp_ctx.clone();
-        let capture_gen = self.capture_gen;
-        let (tx, rx) = mpsc::channel();
-        self.ocr_rx = Some(rx);
-        self.speculative_ocr_in_flight = true;
-
-        thread::spawn(move || {
-            let blocks = platform_c.recognize_text(&img).unwrap_or_default();
-            let _ = tx.send(AsyncOcrResult::FullOcr {
-                capture_gen,
-                blocks,
-                speculative: true,
-                auto_copy: false,
-            });
-            ctx_c.request_repaint();
-        });
-    }
-
-    fn trigger_async_full_ocr(
-        &mut self,
-        platform: &Arc<dyn PlatformBackend>,
-        vp_ctx: &egui::Context,
-        viewport_rect: Rect,
-        auto_copy: bool,
-    ) {
-        if self.session.is_none() {
-            return;
-        }
-        // 0 ms instant cache hit (including speculative pre-scan that finished while moving mouse!)
-        if self.cached_full_ocr {
-            let (joined, count) = self.format_ocr_text_for_crop(viewport_rect);
-            self.ocr_text_joined = joined;
-            self.show_ocr_panel = true;
-            if auto_copy && !self.ocr_text_joined.is_empty() {
-                let _ = platform.copy_text_to_clipboard(&self.ocr_text_joined);
-                self.toast = Some(match current_lang() {
-                    Lang::Zh => format!("OCR 已提取 {count} 行并复制到剪贴板"),
-                    Lang::En => format!("Extracted {count} lines & copied to clipboard"),
-                });
-            } else if self.ocr_text_joined.is_empty() {
-                self.toast = Some(t("选区内未识别到文字", "No text detected in selection").into());
-            } else {
-                self.toast = Some(match current_lang() {
-                    Lang::Zh => format!("OCR 已提取 {count} 行文字"),
-                    Lang::En => format!("Extracted {count} lines of text"),
-                });
-            }
-            return;
-        }
-        // If speculative OCR is already running on ANE, attach to it instead of launching a 2nd job!
-        if self.speculative_ocr_in_flight && self.ocr_rx.is_some() {
-            self.pending_full_ocr_ui = Some(auto_copy);
-            self.busy_status = Some(t("正在离线提取文字…", "Extracting text offline…").into());
-            self.toast = None;
-            return;
-        }
-        if self.ocr_rx.is_some() {
-            return;
-        }
-        let Some(session) = &self.session else {
-            return;
-        };
-        let img = session.base_image.clone();
-        let platform_c = platform.clone();
-        let ctx_c = vp_ctx.clone();
-        let capture_gen = self.capture_gen;
-        let (tx, rx) = mpsc::channel();
-        self.ocr_rx = Some(rx);
-        self.busy_status = Some(t("正在离线提取文字…", "Extracting text offline…").into());
-        self.toast = None;
-
-        thread::spawn(move || {
-            let blocks = platform_c.recognize_text(&img).unwrap_or_default();
-            let _ = tx.send(AsyncOcrResult::FullOcr {
-                capture_gen,
-                blocks,
-                speculative: false,
-                auto_copy,
-            });
-            ctx_c.request_repaint();
-        });
-    }
-
-    fn trigger_async_auto_redact(
-        &mut self,
-        platform: &Arc<dyn PlatformBackend>,
-        vp_ctx: &egui::Context,
-    ) {
-        let Some(session) = &self.session else {
-            return;
-        };
-        let pad = self.redact_settings.safe_padding_px;
-
-        if self.cached_full_ocr && !session.ocr_blocks.is_empty() {
-            let hits = detect_sensitive_blocks(&session.ocr_blocks, pad);
-            self.apply_sensitive_hits(hits, 0);
-            return;
-        }
-        if !self.cached_fast_blocks.is_empty() {
-            let hits = detect_sensitive_blocks(&self.cached_fast_blocks, pad);
-            self.apply_sensitive_hits(hits, 0);
-            return;
-        }
-        if self.ocr_rx.is_some() && !self.speculative_ocr_in_flight {
-            return;
-        }
-
-        let img = session.base_image.clone();
-        let platform_c = platform.clone();
-        let ctx_c = vp_ctx.clone();
-        let capture_gen = self.capture_gen;
-        let (tx, rx) = mpsc::channel();
-        self.ocr_rx = Some(rx);
-        self.speculative_ocr_in_flight = false;
-        self.busy_status = Some(t("正在极速扫描敏感信息…", "Scanning for sensitive data…").into());
-        self.toast = None;
-
-        thread::spawn(move || {
-            let t0 = Instant::now();
-            let blocks = platform_c.recognize_text_fast(&img).unwrap_or_default();
-            let hits = detect_sensitive_blocks(&blocks, pad);
-            let elapsed_ms = t0.elapsed().as_millis();
-            let _ = tx.send(AsyncOcrResult::AutoRedact {
-                capture_gen,
-                blocks,
-                hits,
-                elapsed_ms,
-            });
-            ctx_c.request_repaint();
-        });
-    }
-
-    fn apply_sensitive_hits(&mut self, hits: Vec<SensitiveMatch>, _elapsed_ms: u128) {
-        let Some(session) = &mut self.session else {
-            return;
-        };
-        if hits.is_empty() {
-            self.toast = Some(t("未检测到敏感信息", "No sensitive information detected").into());
-            return;
-        }
-        let count = hits.len();
-        let mut by_cat: BTreeMap<&'static str, usize> = BTreeMap::new();
-        let opts = RedactionOptions {
-            mode: self.redact_settings.mode,
-            block_size: self.redact_settings.block_size,
-            fill_color: self.redact_settings.solid_color,
-            safe_padding_px: 0,
-            max_length_jitter_px: self.redact_settings.length_jitter_px,
-        };
-        for hit in hits {
-            *by_cat.entry(hit.category.label()).or_insert(0) += 1;
-            session.push_annotation(Annotation::Redaction(RedactionRegion::new(
-                hit.rect,
-                opts.clone(),
-            )));
-        }
-        let breakdown = by_cat
-            .into_iter()
-            .map(|(k, v)| format!("{v} {k}"))
-            .collect::<Vec<_>>()
-            .join(" · ");
-        self.toast = Some(match current_lang() {
-            Lang::Zh => format!("已销毁 {count} 处敏感信息（{breakdown}，⌘Z 可撤销）"),
-            Lang::En => format!("Redacted {count} sensitive items ({breakdown}, ⌘Z to undo)"),
-        });
-    }
-
-    fn poll_async_ocr(
-        &mut self,
-        platform: &Arc<dyn PlatformBackend>,
-        vp_ctx: &egui::Context,
-        viewport_rect: Rect,
-    ) {
-        let Some(rx) = &self.ocr_rx else {
-            return;
-        };
-        match rx.try_recv() {
-            Ok(AsyncOcrResult::AutoRedact {
-                capture_gen,
-                blocks,
-                hits,
-                elapsed_ms,
-            }) => {
-                self.ocr_rx = None;
-                self.speculative_ocr_in_flight = false;
-                self.busy_status = None;
-                if capture_gen == self.capture_gen {
-                    self.cached_fast_blocks = blocks;
-                    self.apply_sensitive_hits(hits, elapsed_ms);
-                }
-            }
-            Ok(AsyncOcrResult::FullOcr {
-                capture_gen,
-                blocks,
-                speculative,
-                auto_copy,
-            }) => {
-                self.ocr_rx = None;
-                self.speculative_ocr_in_flight = false;
-                self.busy_status = None;
-                if capture_gen != self.capture_gen {
-                    return;
-                }
-                self.cached_full_ocr = true;
-                if let Some(session) = &mut self.session {
-                    session.ocr_blocks = blocks;
-                }
-                let pending_ui = self.pending_full_ocr_ui.take();
-                let should_show = !speculative || pending_ui.is_some();
-                if should_show {
-                    let do_copy = auto_copy || pending_ui == Some(true);
-                    let (joined, count) = self.format_ocr_text_for_crop(viewport_rect);
-                    self.ocr_text_joined = joined;
-                    self.show_ocr_panel = true;
-                    if do_copy && !self.ocr_text_joined.is_empty() {
-                        let _ = platform.copy_text_to_clipboard(&self.ocr_text_joined);
-                        self.toast = Some(match current_lang() {
-                            Lang::Zh => format!("OCR 已提取 {count} 行并复制到剪贴板"),
-                            Lang::En => format!("Extracted {count} lines & copied to clipboard"),
-                        });
-                    } else if self.ocr_text_joined.is_empty() {
-                        self.toast = Some(t("选区内未识别到文字", "No text detected in selection").into());
-                    } else {
-                        self.toast = Some(match current_lang() {
-                            Lang::Zh => format!("OCR 已提取 {count} 行文字"),
-                            Lang::En => format!("Extracted {count} lines of text"),
-                        });
-                    }
-                }
-            }
-            Err(mpsc::TryRecvError::Empty) => {
-                vp_ctx.request_repaint_after(Duration::from_millis(40));
-            }
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.ocr_rx = None;
-                self.speculative_ocr_in_flight = false;
-                self.busy_status = None;
-            }
-        }
-    }
-
-    fn is_redaction_tool(tool: ToolKind) -> bool {
-        matches!(
-            tool,
-            ToolKind::FakeMosaic
-                | ToolKind::SmartErase
-                | ToolKind::SolidRedact
-                | ToolKind::FrostedNoise
-                | ToolKind::SemanticMask
-        )
-    }
-
-    fn current_redaction_options(&self) -> RedactionOptions {
-        let mode = match self.active_tool {
-            ToolKind::FakeMosaic => RedactionMode::FakeMosaic,
-            ToolKind::SmartErase => RedactionMode::SmartErase,
-            ToolKind::SolidRedact => RedactionMode::SolidBlock,
-            ToolKind::FrostedNoise => RedactionMode::FrostedNoise,
-            ToolKind::SemanticMask => RedactionMode::SemanticMask,
-            _ => self.redact_settings.mode,
-        };
-        RedactionOptions {
-            mode,
-            block_size: self.redact_settings.block_size,
-            fill_color: self.redact_settings.solid_color,
-            safe_padding_px: self.redact_settings.safe_padding_px,
-            max_length_jitter_px: self.redact_settings.length_jitter_px,
-        }
-    }
-
-    fn local_ocr_guard(
-        &self,
-        platform: &Arc<dyn PlatformBackend>,
-        phys_rect: PhysicalRect,
-    ) -> PhysicalRect {
-        let Some(session) = &self.session else {
-            return phys_rect;
-        };
-        if !session.ocr_blocks.is_empty() {
-            return expand_with_ocr_guard(phys_rect, &session.ocr_blocks, 0);
-        }
-        if !self.cached_fast_blocks.is_empty() {
-            return expand_with_ocr_guard(phys_rect, &self.cached_fast_blocks, 0);
-        }
-        let roi = phys_rect
-            .expanded(24)
-            .clamp_to(session.base_image.width, session.base_image.height);
-        let sub = session.base_image.crop(roi);
-        if let Ok(mut local_blocks) = platform.recognize_text_fast(&sub) {
-            for b in &mut local_blocks {
-                b.rect.x += roi.x;
-                b.rect.y += roi.y;
-            }
-            expand_with_ocr_guard(phys_rect, &local_blocks, 0)
-        } else {
-            phys_rect
-        }
-    }
-
-    fn collect_live_redactions(&self) -> Vec<LiveRedactionZone> {
-        let Some(session) = &self.session else {
-            return Vec::new();
-        };
-        let mut zones = Vec::new();
-        for ann in &session.annotations {
-            if let Annotation::Redaction(reg) = ann {
-                let rel = reg
-                    .rect
-                    .expanded(reg.options.safe_padding_px)
-                    .clamp_to(session.base_image.width, session.base_image.height);
-                if !rel.is_empty() {
-                    zones.push(LiveRedactionZone {
-                        rect: rel,
-                        rgba: reg.options.fill_color,
-                        fake_mosaic: matches!(
-                            reg.options.mode,
-                            RedactionMode::FakeMosaic | RedactionMode::FrostedNoise
-                        ),
-                    });
-                }
-            }
-        }
-        zones
-    }
 }
 
 fn handle_positions(r: Rect) -> [(ResizeHandle, Pos2); 8] {
@@ -1007,6 +325,47 @@ pub fn show_capture_overlay(
             state.window_enhanced = true;
             vp_ctx.request_repaint();
         }
+        // Seamless multi-monitor follow: if user moves mouse onto another display during Stage 1,
+        // automatically glide the overlay & pre-frozen backdrop onto that display with zero re-trigger!
+        if state.all_displays.len() > 1
+            && state.session.is_none()
+            && !state.record_setup_mode
+            && state.drag_mode == DragMode::None
+            && !state.is_standalone_image
+            && state.last_display_poll.elapsed() >= Duration::from_millis(60)
+        {
+            state.last_display_poll = Instant::now();
+            if let Some(cur_id) = platform.cursor_display_id() {
+                if cur_id != state.display.id {
+                    if let Some(next_disp) = state.all_displays.iter().find(|d| d.id == cur_id).cloned() {
+                        if let Some(cur_bg) = state.frozen_backdrop.take() {
+                            state.display_backdrops.insert(state.display.id, cur_bg);
+                        }
+                        state.frozen_backdrop = state.display_backdrops.remove(&next_disp.id);
+                        state.frozen_backdrop_tex = None;
+                        state.loupe_snapshot = None;
+                        state.loupe_rx = None;
+                        state.hovered_target = None;
+                        state.cached_ax_rect = None;
+                        state.last_ax_pos = None;
+                        state.display = next_disp.clone();
+                        vp_ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::new(
+                            next_disp.logical_x,
+                            next_disp.logical_y,
+                        )));
+                        vp_ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
+                            next_disp.logical_width,
+                            next_disp.logical_height,
+                        )));
+                        platform.enhance_overlay_windows_for_display(next_disp.id);
+                        vp_ctx.request_repaint();
+                    }
+                }
+            }
+            // Keep lightweight polling alive only while multi-monitor Stage 1 is active
+            vp_ctx.request_repaint_after(Duration::from_millis(75));
+        }
+
         // Poll async background loupe snapshot if ready
         if let Some(rx) = &state.loupe_rx {
             if let Ok(img) = rx.try_recv() {
@@ -1027,14 +386,100 @@ pub fn show_capture_overlay(
 
         // 1. Poll non-blocking background OCR / Auto-Redact worker
         state.poll_async_ocr(platform, &vp_ctx, viewport_rect);
+        if let Some(msg) = state.pending_copied_text_exit.take() {
+            outcome = OverlayOutcome::CopiedText { message: msg };
+            return;
+        }
 
-        if state.is_standalone_image && state.selection.is_none() {
-            state.selection = state.active_image_rect(viewport_rect);
+        let stage_rect = CaptureOverlayState::standalone_stage_rect(viewport_rect);
+        if state.is_standalone_image {
+            state.init_standalone_view_if_needed(viewport_rect);
         }
 
         // 2. Process keyboard shortcuts BEFORE painting
         let typing_text = state.pending_text_pos.is_some();
         if !typing_text {
+            if state.is_standalone_image {
+                let stage = stage_rect;
+                let (zoom_in, zoom_out, fit_all_key, actual_key, fit_w_key, pg_dn, pg_up, home_k, end_k, zoom_delta, scroll_delta, cmd_or_ctrl, hover_pt) =
+                    vp_ctx.input(|i| {
+                        let cmd = i.modifiers.command || i.modifiers.ctrl;
+                        (
+                            cmd && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)),
+                            cmd && i.key_pressed(egui::Key::Minus),
+                            cmd && i.key_pressed(egui::Key::Num0),
+                            cmd && i.key_pressed(egui::Key::Num1),
+                            cmd && i.key_pressed(egui::Key::Num2),
+                            i.key_pressed(egui::Key::PageDown),
+                            i.key_pressed(egui::Key::PageUp),
+                            i.key_pressed(egui::Key::Home),
+                            i.key_pressed(egui::Key::End),
+                            i.zoom_delta(),
+                            i.smooth_scroll_delta,
+                            cmd,
+                            i.pointer.hover_pos(),
+                        )
+                    });
+
+                let anchor = hover_pt.unwrap_or_else(|| stage.center());
+                if zoom_in {
+                    state.standalone_set_zoom_at(state.editor_zoom * 1.25, stage.center(), viewport_rect);
+                } else if zoom_out {
+                    state.standalone_set_zoom_at(state.editor_zoom / 1.25, stage.center(), viewport_rect);
+                } else if fit_all_key {
+                    state.editor_zoom = state.standalone_fit_all_zoom(stage);
+                    state.editor_pan = Vec2::ZERO;
+                    state.clamp_standalone_pan(viewport_rect);
+                    state.sync_standalone_selection(viewport_rect);
+                } else if actual_key {
+                    state.standalone_set_zoom_at(1.0, stage.center(), viewport_rect);
+                } else if fit_w_key {
+                    state.editor_zoom = state.standalone_fit_width_zoom(stage);
+                    let disp_h = state.standalone_natural_size().y * state.editor_zoom;
+                    state.editor_pan = Vec2::new(0.0, (stage.top() + 14.0 + disp_h * 0.5) - stage.center().y);
+                    state.clamp_standalone_pan(viewport_rect);
+                    state.sync_standalone_selection(viewport_rect);
+                }
+
+                if pg_dn {
+                    state.editor_pan.y -= stage.height() * 0.82;
+                    state.clamp_standalone_pan(viewport_rect);
+                    state.sync_standalone_selection(viewport_rect);
+                } else if pg_up {
+                    state.editor_pan.y += stage.height() * 0.82;
+                    state.clamp_standalone_pan(viewport_rect);
+                    state.sync_standalone_selection(viewport_rect);
+                } else if home_k {
+                    state.editor_pan.y = 1.0e6;
+                    state.clamp_standalone_pan(viewport_rect);
+                    state.sync_standalone_selection(viewport_rect);
+                } else if end_k {
+                    state.editor_pan.y = -1.0e6;
+                    state.clamp_standalone_pan(viewport_rect);
+                    state.sync_standalone_selection(viewport_rect);
+                }
+
+                // Trackpad pinch-to-zoom OR wheel scroll / ⌘+scroll zoom when hovering stage (and not inside OCR card)
+                let over_ocr = state
+                    .ocr_panel_rect
+                    .is_some_and(|r| hover_pt.is_some_and(|pt| r.contains(pt)));
+                let over_stage = hover_pt.is_none_or(|pt| stage.contains(pt));
+                if over_stage && !over_ocr {
+                    if (zoom_delta - 1.0).abs() > 0.001 {
+                        state.standalone_set_zoom_at(state.editor_zoom * zoom_delta, anchor, viewport_rect);
+                    } else if scroll_delta.length_sq() > 0.01 {
+                        if cmd_or_ctrl {
+                            let factor = (1.0 + scroll_delta.y * 0.004).clamp(0.75, 1.35);
+                            state.standalone_set_zoom_at(state.editor_zoom * factor, anchor, viewport_rect);
+                        } else {
+                            state.editor_pan += scroll_delta;
+                            state.clamp_standalone_pan(viewport_rect);
+                            state.sync_standalone_selection(viewport_rect);
+                        }
+                    }
+                }
+            }
+
             if vp_ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.viewport().close_requested()) {
                 if state.selected_annotation.is_some() {
                     state.selected_annotation = None;
@@ -1055,6 +500,26 @@ pub fn show_capture_overlay(
                             state.toast = Some(
                                 t("已删除选中标注（⌘Z 可撤销）", "Annotation deleted (⌘Z to undo)").into(),
                             );
+                        }
+                    }
+                } else {
+                    // Arrow keys nudge selected annotation by 1px (Shift+Arrow = 10px) for pixel-exact alignment
+                    let (nx, ny, shift) = vp_ctx.input(|i| {
+                        let dx = (i.key_pressed(egui::Key::ArrowRight) as i32)
+                            - (i.key_pressed(egui::Key::ArrowLeft) as i32);
+                        let dy = (i.key_pressed(egui::Key::ArrowDown) as i32)
+                            - (i.key_pressed(egui::Key::ArrowUp) as i32);
+                        (dx, dy, i.modifiers.shift)
+                    });
+                    if nx != 0 || ny != 0 {
+                        if let Some(session) = &mut state.session {
+                            let step = (if shift { 10.0 } else { 1.0 }) * session.base_image.scale().max(1.0);
+                            if let Some(ann) = session.annotations.get_mut(sel_idx) {
+                                ann.translate(nx as f32 * step, ny as f32 * step);
+                                if let Annotation::Redaction(r) = ann {
+                                    state.redaction_patches.remove(&r.nonce);
+                                }
+                            }
                         }
                     }
                 }
@@ -1120,13 +585,19 @@ pub fn show_capture_overlay(
 
         // 3. Process ALL pointer hover / click / drag / resize / draw input FIRST so image,
         //    redactions, annotations, and selection border are painted from the EXACT SAME state
-        //    in a single synchronized frame (ZERO 1-frame drag lag or content drifting!).
+        //    in a single synchronized frame (ZERO drag damping or 1-frame lag!).
         let interact_resp = ui.interact(
             viewport_rect,
             ui.scope_id().with("nullshot_canvas_interact"),
             Sense::click_and_drag(),
         );
-        let pointer_pos = vp_ctx.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
+        let pointer_pos = vp_ctx.input(|i| {
+            i.pointer
+                .latest_pos()
+                .or(i.pointer.hover_pos())
+                .or(i.pointer.interact_pos())
+        });
+        let press_origin = vp_ctx.input(|i| i.pointer.press_origin());
 
         if state.session.is_none()
             && !state.record_setup_mode
@@ -1165,10 +636,13 @@ pub fn show_capture_overlay(
         let canvas_has_pointer = interact_resp.hovered()
             || interact_resp.dragged()
             || interact_resp.drag_stopped()
-            || interact_resp.clicked();
+            || interact_resp.clicked()
+            || interact_resp.double_clicked();
         if canvas_has_pointer {
             if interact_resp.drag_started() {
-                if let Some(pos) = interact_resp.interact_pointer_pos() {
+                if let Some(raw_pos) = interact_resp.interact_pointer_pos() {
+                    // Use exact press_origin so drag starts at the true mouse-down pixel with zero sticky deadzone!
+                    let pos = press_origin.unwrap_or(raw_pos);
                     if state.record_setup_mode {
                         if let Some(sel) = state.selection {
                             let mut hit_handle = None;
@@ -1188,18 +662,26 @@ pub fn show_capture_overlay(
                                 state.record_setup_mode = false;
                                 state.record_setup_menu = RecordSetupMenu::None;
                                 state.drag_mode = DragMode::Selecting { anchor: pos };
-                                state.selection = Some(Rect::from_two_pos(pos, pos));
+                                state.selection = Some(Rect::from_two_pos(pos, raw_pos));
                             }
                         }
                     } else if let (Some(sel), Some(img_rect)) = (state.selection, pre_img_rect) {
+                        let space_held = vp_ctx.input(|i| i.key_down(egui::Key::Space));
+                        let middle_btn = vp_ctx.input(|i| i.pointer.middle_down());
                         let mut hit_handle = None;
-                        for (h, hpos) in handle_positions(sel) {
-                            if pos.distance(hpos) <= 9.0 {
-                                hit_handle = Some(h);
-                                break;
+                        if !space_held && !middle_btn {
+                            for (h, hpos) in handle_positions(sel) {
+                                if pos.distance(hpos) <= 9.0
+                                    && (!state.is_standalone_image || stage_rect.expand(12.0).contains(hpos))
+                                {
+                                    hit_handle = Some(h);
+                                    break;
+                                }
                             }
                         }
-                        if let Some(handle) = hit_handle {
+                        if state.is_standalone_image && (space_held || middle_btn) {
+                            state.drag_mode = DragMode::PanningEditor { last_pos: pos };
+                        } else if let Some(handle) = hit_handle {
                             state.drag_mode = DragMode::Resizing { handle };
                         } else if state.active_tool == ToolKind::Select && sel.contains(pos) {
                             let img_pt = state.ui_to_img(pos, img_rect);
@@ -1255,9 +737,13 @@ pub fn show_capture_overlay(
                                     };
                                 } else {
                                     state.selected_annotation = None;
-                                    state.drag_mode = DragMode::MovingSelection {
-                                        offset: pos - sel.min,
-                                    };
+                                    if state.is_standalone_image {
+                                        state.drag_mode = DragMode::PanningEditor { last_pos: pos };
+                                    } else {
+                                        state.drag_mode = DragMode::MovingSelection {
+                                            offset: pos - sel.min,
+                                        };
+                                    }
                                 }
                             }
                         } else if state.active_tool != ToolKind::Select && sel.contains(pos) {
@@ -1268,26 +754,40 @@ pub fn show_capture_overlay(
                             }
                             state.live_drag_end = Some(img_pt);
                             state.drag_mode = DragMode::Drawing { start_img: img_pt };
+                        } else if state.is_standalone_image && stage_rect.contains(pos) {
+                            state.drag_mode = DragMode::PanningEditor { last_pos: pos };
                         } else if !state.is_standalone_image {
                             state.session = None;
                             state.capture_origin_rect = None;
                             state.texture = None;
                             state.redaction_patches.clear();
                             state.drag_mode = DragMode::Selecting { anchor: pos };
-                            state.selection = Some(Rect::from_two_pos(pos, pos));
+                            state.selection = Some(Rect::from_two_pos(pos, raw_pos));
                             state.toolbar_drag_offset = Vec2::ZERO;
                         }
                     } else {
                         state.drag_mode = DragMode::Selecting { anchor: pos };
-                        state.selection = Some(Rect::from_two_pos(pos, pos));
+                        state.selection = Some(Rect::from_two_pos(pos, raw_pos));
                         state.toolbar_drag_offset = Vec2::ZERO;
                     }
                 }
-            } else if interact_resp.dragged() {
+            }
+            if interact_resp.dragged() {
+                // Keep active drag pinned at full native display refresh rate (60/120Hz, zero damping!)
+                if state.drag_mode != DragMode::None {
+                    vp_ctx.request_repaint();
+                }
                 if let Some(pos) = pointer_pos {
                     match state.drag_mode {
                         DragMode::Selecting { anchor } => {
                             state.selection = Some(Rect::from_two_pos(anchor, pos).intersect(viewport_rect));
+                        }
+                        DragMode::PanningEditor { last_pos } => {
+                            let delta = pos - last_pos;
+                            state.editor_pan += delta;
+                            state.clamp_standalone_pan(viewport_rect);
+                            state.sync_standalone_selection(viewport_rect);
+                            state.drag_mode = DragMode::PanningEditor { last_pos: pos };
                         }
                         DragMode::MovingSelection { offset } => {
                             if let Some(sel) = state.selection {
@@ -1302,7 +802,59 @@ pub fn show_capture_overlay(
                             }
                         }
                         DragMode::Resizing { handle } => {
-                            if let Some(mut sel) = state.selection {
+                            if state.is_standalone_image {
+                                if let (Some(img_rect), Some(session)) = (pre_img_rect, &state.session) {
+                                    let (cur_x, cur_y) = state.ui_to_img(pos, img_rect);
+                                    let max_w = session.base_image.width as i32;
+                                    let max_h = session.base_image.height as i32;
+                                    let cur_crop = state
+                                        .standalone_crop
+                                        .unwrap_or_else(|| PhysicalRect::new(0, 0, session.base_image.width, session.base_image.height));
+                                    let mut x0 = cur_crop.x;
+                                    let mut y0 = cur_crop.y;
+                                    let mut x1 = cur_crop.right();
+                                    let mut y1 = cur_crop.bottom();
+                                    let ix = (cur_x.round() as i32).clamp(0, max_w);
+                                    let iy = (cur_y.round() as i32).clamp(0, max_h);
+                                    match handle {
+                                        ResizeHandle::TopLeft => {
+                                            x0 = ix.min(x1 - 24);
+                                            y0 = iy.min(y1 - 24);
+                                        }
+                                        ResizeHandle::Top => {
+                                            y0 = iy.min(y1 - 24);
+                                        }
+                                        ResizeHandle::TopRight => {
+                                            x1 = ix.max(x0 + 24);
+                                            y0 = iy.min(y1 - 24);
+                                        }
+                                        ResizeHandle::Left => {
+                                            x0 = ix.min(x1 - 24);
+                                        }
+                                        ResizeHandle::Right => {
+                                            x1 = ix.max(x0 + 24);
+                                        }
+                                        ResizeHandle::BottomLeft => {
+                                            x0 = ix.min(x1 - 24);
+                                            y1 = iy.max(y0 + 24);
+                                        }
+                                        ResizeHandle::Bottom => {
+                                            y1 = iy.max(y0 + 24);
+                                        }
+                                        ResizeHandle::BottomRight => {
+                                            x1 = ix.max(x0 + 24);
+                                            y1 = iy.max(y0 + 24);
+                                        }
+                                    }
+                                    state.standalone_crop = Some(PhysicalRect::new(
+                                        x0,
+                                        y0,
+                                        (x1 - x0).max(24) as u32,
+                                        (y1 - y0).max(24) as u32,
+                                    ));
+                                    state.sync_standalone_selection(viewport_rect);
+                                }
+                            } else if let Some(mut sel) = state.selection {
                                 let bounds = if state.record_setup_mode {
                                     viewport_rect
                                 } else {
@@ -1459,6 +1011,7 @@ pub fn show_capture_overlay(
                         }
                     }
                     DragMode::MovingSelection { .. }
+                    | DragMode::PanningEditor { .. }
                     | DragMode::Resizing { .. }
                     | DragMode::MovingAnnotation { .. }
                     | DragMode::ResizingAnnotation { .. } => {}
@@ -1525,6 +1078,11 @@ pub fn show_capture_overlay(
                                     color: state.stroke_color,
                                     stroke_width: sw,
                                 }),
+                                ToolKind::Spotlight => {
+                                    if phys_rect.width >= 8 && phys_rect.height >= 8 {
+                                        session.push_annotation(Annotation::Spotlight { rect: phys_rect });
+                                    }
+                                }
                                 ToolKind::Freehand => {
                                     let pts = std::mem::take(&mut state.freehand_pts);
                                     if !pts.is_empty() {
@@ -1555,6 +1113,33 @@ pub fn show_capture_overlay(
                     DragMode::None => {}
                 }
                 state.drag_mode = DragMode::None;
+            } else if interact_resp.double_clicked() {
+                // Double-click any placed text annotation to edit its text in place!
+                if let (Some(pos), Some(img_rect)) = (interact_resp.interact_pointer_pos(), pre_img_rect) {
+                    if img_rect.contains(pos) && (!state.is_standalone_image || stage_rect.contains(pos)) {
+                        let img_pt = state.ui_to_img(pos, img_rect);
+                        let tol = state
+                            .session
+                            .as_ref()
+                            .map(|s| 14.0 * s.base_image.scale().max(1.0))
+                            .unwrap_or(18.0);
+                        if let Some((idx, tx, ty, content)) = state.session.as_ref().and_then(|s| {
+                            s.hit_test_annotation(img_pt.0, img_pt.1, tol).and_then(|i| {
+                                match s.annotations.get(i) {
+                                    Some(Annotation::Text { x, y, content, .. }) => {
+                                        Some((i, *x, *y, content.clone()))
+                                    }
+                                    _ => None,
+                                }
+                            })
+                        }) {
+                            state.selected_annotation = Some(idx);
+                            state.editing_text_index = Some(idx);
+                            state.pending_text_pos = Some((tx, ty));
+                            state.pending_text = content;
+                        }
+                    }
+                }
             } else if interact_resp.clicked() {
                 if let Some(pos) = interact_resp.interact_pointer_pos() {
                     if state.session.is_none() {
@@ -1600,7 +1185,7 @@ pub fn show_capture_overlay(
                             }
                         }
                     } else if let Some(img_rect) = pre_img_rect {
-                        if img_rect.contains(pos) {
+                        if img_rect.contains(pos) && (!state.is_standalone_image || stage_rect.contains(pos)) {
                             let img_pt = state.ui_to_img(pos, img_rect);
                             match state.active_tool {
                                 ToolKind::StepTag => {
@@ -1618,6 +1203,7 @@ pub fn show_capture_overlay(
                                     }
                                 }
                                 ToolKind::Text => {
+                                    state.editing_text_index = None;
                                     state.pending_text_pos = Some(img_pt);
                                     state.pending_text.clear();
                                 }
@@ -1734,9 +1320,43 @@ pub fn show_capture_overlay(
         }
 
         // 5. Paint EVERYTHING in one synchronized pass from finalized `img_rect_opt` and `state.selection`
+        if !state.is_standalone_image {
+            if let Some(backdrop) = &state.frozen_backdrop {
+                if state.frozen_backdrop_tex.is_none() {
+                    let color_img = ColorImage::from_rgba_unmultiplied(
+                        [backdrop.width as usize, backdrop.height as usize],
+                        &backdrop.pixels,
+                    );
+                    state.frozen_backdrop_tex = Some(vp_ctx.load_texture(
+                        "nullshot_frozen_backdrop_tex",
+                        color_img,
+                        TextureOptions::LINEAR,
+                    ));
+                }
+            }
+        }
+        let stage_clip = if state.is_standalone_image {
+            stage_rect
+        } else {
+            viewport_rect
+        };
         if state.is_standalone_image {
             ui.painter()
-                .rect_filled(viewport_rect, 0.0, Color32::from_rgba_unmultiplied(14, 16, 22, 232));
+                .rect_filled(viewport_rect, 0.0, Color32::from_rgba_unmultiplied(16, 18, 24, 242));
+        } else if let Some(btex) = &state.frozen_backdrop_tex {
+            let display_rect = Rect::from_min_size(
+                Pos2::new(
+                    state.display.logical_x - win_origin.x,
+                    state.display.logical_y - win_origin.y,
+                ),
+                Vec2::new(state.display.logical_width, state.display.logical_height),
+            );
+            ui.painter().image(
+                btex.id(),
+                display_rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
         } else {
             ui.painter()
                 .rect_filled(viewport_rect, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 1));
@@ -1746,6 +1366,7 @@ pub fn show_capture_overlay(
         if let (Some(img_rect), Some(sel), Some(tex), Some(session)) =
             (img_rect_opt, state.selection, &state.texture, &state.session)
         {
+            let vis_sel = sel.intersect(stage_clip);
             if let Some((wm_tex, wm_w, wm_h)) = &state.wm_preview_tex {
                 // WYSIWYG live watermark preview (if FooterFrame extends height, show bottom EXIF bar cleanly below sel!)
                 let base_h = session.base_image.height.max(1) as f32;
@@ -1757,17 +1378,20 @@ pub fn show_capture_overlay(
                 );
                 let clip_rect = Rect::from_min_max(
                     sel.min,
-                    Pos2::new(sel.max.x, (sel.max.y + extra_ui_h).min(viewport_rect.bottom())),
-                );
+                    Pos2::new(sel.max.x, (sel.max.y + extra_ui_h).min(stage_clip.bottom())),
+                )
+                .intersect(stage_clip);
                 let _ = wm_w;
-                ui.painter().with_clip_rect(clip_rect).image(
-                    wm_tex.id(),
-                    draw_rect,
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-            } else {
-                let clipped_painter = ui.painter().with_clip_rect(sel);
+                if clip_rect.is_positive() {
+                    ui.painter().with_clip_rect(clip_rect).image(
+                        wm_tex.id(),
+                        draw_rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+            } else if vis_sel.is_positive() {
+                let clipped_painter = ui.painter().with_clip_rect(vis_sel);
                 clipped_painter.image(
                     tex.id(),
                     img_rect,
@@ -1775,18 +1399,20 @@ pub fn show_capture_overlay(
                     Color32::WHITE,
                 );
             }
-            let clipped_painter = ui.painter().with_clip_rect(sel);
-            for ann in &session.annotations {
-                if let Annotation::Redaction(region) = ann {
-                    if let Some((patch_rect, ptex)) = state.redaction_patches.get(&region.nonce) {
-                        let p0 = state.img_to_ui(patch_rect.x as f32, patch_rect.y as f32, img_rect);
-                        let p1 = state.img_to_ui(patch_rect.right() as f32, patch_rect.bottom() as f32, img_rect);
-                        clipped_painter.image(
-                            ptex.id(),
-                            Rect::from_two_pos(p0, p1),
-                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
+            if vis_sel.is_positive() {
+                let clipped_painter = ui.painter().with_clip_rect(vis_sel);
+                for ann in &session.annotations {
+                    if let Annotation::Redaction(region) = ann {
+                        if let Some((patch_rect, ptex)) = state.redaction_patches.get(&region.nonce) {
+                            let p0 = state.img_to_ui(patch_rect.x as f32, patch_rect.y as f32, img_rect);
+                            let p1 = state.img_to_ui(patch_rect.right() as f32, patch_rect.bottom() as f32, img_rect);
+                            clipped_painter.image(
+                                ptex.id(),
+                                Rect::from_two_pos(p0, p1),
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                        }
                     }
                 }
             }
@@ -1825,8 +1451,9 @@ pub fn show_capture_overlay(
                 );
             }
 
-            // Crisp selection outline
-            ui.painter().rect_stroke(
+            // Crisp selection outline (clipped cleanly to stage in standalone editor!)
+            let outline_painter = ui.painter().with_clip_rect(stage_clip.expand(8.0));
+            outline_painter.rect_stroke(
                 sel,
                 0.0,
                 Stroke::new(1.6, overlay_palette::APPLE_BLUE),
@@ -1836,12 +1463,15 @@ pub fn show_capture_overlay(
             // Clean white-centered blue-ring selection handles once captured OR in Pre-Record Setup mode
             if state.session.is_some() || state.record_setup_mode {
                 for (_, hpos) in handle_positions(sel) {
-                    ui.painter().circle_filled(hpos, 4.3, Color32::WHITE);
-                    ui.painter().circle_stroke(hpos, 4.3, Stroke::new(1.8, overlay_palette::APPLE_BLUE));
+                    if !state.is_standalone_image || stage_clip.expand(8.0).contains(hpos) {
+                        outline_painter.circle_filled(hpos, 4.3, Color32::WHITE);
+                        outline_painter.circle_stroke(hpos, 4.3, Stroke::new(1.8, overlay_palette::APPLE_BLUE));
+                    }
                 }
             }
 
-            // Sleek frosted dimension (+ snapped app name) pill above selection
+            // Sleek frosted dimension (+ snapped app name) pill above selection (standalone editor shows dimensions in top zoom bar!)
+            if !state.is_standalone_image {
             let scale = state.display.scale_factor.max(1.0);
             let (pw, ph) = if let Some(img_rect) = img_rect_opt {
                 let c = state.current_crop_physical(img_rect);
@@ -1879,6 +1509,7 @@ pub fn show_capture_overlay(
                 StrokeKind::Inside,
             );
             ui.painter().galley(badge_rect.center() - galley.size() * 0.5, galley, Color32::WHITE);
+            }
         } else {
             ui.painter().rect_filled(viewport_rect, 0.0, scrim);
         }
@@ -1898,11 +1529,214 @@ pub fn show_capture_overlay(
             }
         }
 
-        // Committed vector annotations inside captured region (clipped to active crop)
+        // Committed vector annotations inside captured region (clipped to active crop & stage)
         if let (Some(img_rect), Some(sel), Some(session)) = (img_rect_opt, state.selection, &state.session) {
-            let clipped_painter = ui.painter().with_clip_rect(sel);
-            for ann in &session.annotations {
-                paint_vector_annotation(&clipped_painter, ann, state, img_rect);
+            let ann_clip = sel.intersect(stage_clip);
+            if ann_clip.is_positive() {
+                let clipped_painter = ui.painter().with_clip_rect(ann_clip);
+                // Spotlight dark veil around focus boxes (painted BEFORE arrows/text/step tags so labels stay bright!)
+                let spot_rects: Vec<Rect> = session
+                    .annotations
+                    .iter()
+                    .filter_map(|ann| match ann {
+                        Annotation::Spotlight { rect } if !rect.is_empty() => {
+                            let p0 = state.img_to_ui(rect.x as f32, rect.y as f32, img_rect);
+                            let p1 = state.img_to_ui(rect.right() as f32, rect.bottom() as f32, img_rect);
+                            Some(Rect::from_two_pos(p0, p1))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if !spot_rects.is_empty() {
+                    let veil = Color32::from_rgba_unmultiplied(0, 0, 0, 138);
+                    if spot_rects.len() == 1 {
+                        let sr = spot_rects[0].intersect(ann_clip);
+                        clipped_painter.rect_filled(Rect::from_min_max(ann_clip.min, Pos2::new(ann_clip.right(), sr.top())), 0.0, veil);
+                        clipped_painter.rect_filled(Rect::from_min_max(Pos2::new(ann_clip.left(), sr.bottom()), ann_clip.max), 0.0, veil);
+                        clipped_painter.rect_filled(Rect::from_min_max(Pos2::new(ann_clip.left(), sr.top()), Pos2::new(sr.left(), sr.bottom())), 0.0, veil);
+                        clipped_painter.rect_filled(Rect::from_min_max(Pos2::new(sr.right(), sr.top()), Pos2::new(ann_clip.right(), sr.bottom())), 0.0, veil);
+                    } else {
+                        let mut ys = vec![ann_clip.top(), ann_clip.bottom()];
+                        for r in &spot_rects {
+                            ys.push(r.top().clamp(ann_clip.top(), ann_clip.bottom()));
+                            ys.push(r.bottom().clamp(ann_clip.top(), ann_clip.bottom()));
+                        }
+                        ys.sort_by(|a, b| a.total_cmp(b));
+                        ys.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+                        for band in ys.windows(2) {
+                            let (y0, y1) = (band[0], band[1]);
+                            let ym = (y0 + y1) * 0.5;
+                            let mut spans: Vec<(f32, f32)> = spot_rects
+                                .iter()
+                                .filter(|r| r.top() <= ym && r.bottom() >= ym)
+                                .map(|r| (r.left().max(ann_clip.left()), r.right().min(ann_clip.right())))
+                                .filter(|(a, b)| b > a)
+                                .collect();
+                            spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+                            let mut cur = ann_clip.left();
+                            for (a, b) in spans {
+                                if a > cur {
+                                    clipped_painter.rect_filled(Rect::from_min_max(Pos2::new(cur, y0), Pos2::new(a, y1)), 0.0, veil);
+                                }
+                                cur = cur.max(b);
+                            }
+                            if cur < ann_clip.right() {
+                                clipped_painter.rect_filled(Rect::from_min_max(Pos2::new(cur, y0), Pos2::new(ann_clip.right(), y1)), 0.0, veil);
+                            }
+                        }
+                    }
+                    for sr in &spot_rects {
+                        clipped_painter.rect_stroke(
+                            *sr,
+                            0.0,
+                            Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 255, 255, 210)),
+                            StrokeKind::Outside,
+                        );
+                    }
+                }
+                for (idx, ann) in session.annotations.iter().enumerate() {
+                    if state.editing_text_index == Some(idx) {
+                        continue;
+                    }
+                    paint_vector_annotation(&clipped_painter, ann, state, img_rect);
+                }
+            }
+        }
+
+        // Standalone Editor Top Floating Zoom/Navigation Bar + Interactive Right-Edge Vertical Scrollbar
+        if state.is_standalone_image {
+            let dims_opt = state
+                .session
+                .as_ref()
+                .map(|s| (s.base_image.width, s.base_image.height));
+            if let (Some(img_rect), Some((base_w, base_h))) = (img_rect_opt, dims_opt) {
+                let disp_h = img_rect.height();
+                if disp_h > stage_rect.height() + 4.0 {
+                    let track_x = viewport_rect.right() - 16.0;
+                    let track_r = Rect::from_min_max(
+                        Pos2::new(track_x, stage_rect.top() + 4.0),
+                        Pos2::new(track_x + 8.0, stage_rect.bottom() - 4.0),
+                    );
+                    let max_pan_y = (disp_h - stage_rect.height()) * 0.5 + 18.0;
+                    // progress 0.0 = top of image, 1.0 = bottom of image
+                    let progress = ((max_pan_y - state.editor_pan.y) / (max_pan_y * 2.0).max(1.0)).clamp(0.0, 1.0);
+                    let thumb_h = ((stage_rect.height() / disp_h) * track_r.height()).clamp(36.0, track_r.height() * 0.85);
+                    let thumb_top = track_r.top() + progress * (track_r.height() - thumb_h);
+                    let thumb_r = Rect::from_min_size(
+                        Pos2::new(track_r.left(), thumb_top),
+                        Vec2::new(track_r.width(), thumb_h),
+                    );
+
+                    ui.painter().rect_filled(
+                        track_r,
+                        CornerRadius::same(4),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+                    );
+                    let sb_resp = ui.interact(
+                        track_r.expand2(Vec2::new(6.0, 0.0)),
+                        ui.scope_id().with("nullshot_editor_scrollbar"),
+                        Sense::click_and_drag(),
+                    );
+                    if sb_resp.dragged() || sb_resp.clicked() {
+                        if let Some(pt) = sb_resp.interact_pointer_pos() {
+                            let p_norm = ((pt.y - track_r.top() - thumb_h * 0.5)
+                                / (track_r.height() - thumb_h).max(1.0))
+                                .clamp(0.0, 1.0);
+                            state.editor_pan.y = max_pan_y - p_norm * (max_pan_y * 2.0);
+                            state.clamp_standalone_pan(viewport_rect);
+                            state.sync_standalone_selection(viewport_rect);
+                        }
+                    }
+                    ui.painter().rect_filled(
+                        thumb_r,
+                        CornerRadius::same(4),
+                        if sb_resp.hovered() || sb_resp.dragged() {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 195)
+                        } else {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 125)
+                        },
+                    );
+                }
+
+                // Bottom-right compact Zoom & Viewport Bar (pairs cleanly with bottom-left editing toolbar; zero top-notch clutter!)
+                let crop_now = state.current_crop_physical(img_rect);
+                let is_cropped = crop_now.x != 0
+                    || crop_now.y != 0
+                    || crop_now.width != base_w
+                    || crop_now.height != base_h;
+                let zoom_pct = (state.editor_zoom * 100.0).round() as i32;
+                egui::Area::new(egui::Id::unique("nullshot_standalone_top_bar"))
+                    .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-20.0, -18.0))
+                    .order(egui::Order::Foreground)
+                    .show(&vp_ctx, |ui| {
+                        egui::Frame::new()
+                            .fill(p.pill_bg)
+                            .corner_radius(CornerRadius::same(10))
+                            .stroke(Stroke::new(0.8, p.pill_border))
+                            .shadow(Shadow {
+                                offset: [0, 4],
+                                blur: 16,
+                                spread: 0,
+                                color: Color32::from_rgba_unmultiplied(0, 0, 0, 42),
+                            })
+                            .inner_margin(egui::Margin::symmetric(10, 5))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.label(
+                                        egui::RichText::new(format!("{} × {}", crop_now.width, crop_now.height))
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(p.text_secondary),
+                                    )
+                                    .on_hover_text(t("滚轮上下翻页 · ⌘滚轮缩放 · 空格拖拽画布", "Scroll to pan · ⌘+Scroll to zoom · Space to drag"));
+                                    toolbar_divider(ui, &p);
+                                    if sub_pill_chip(ui, "−", false, &p) {
+                                        state.standalone_set_zoom_at(
+                                            state.editor_zoom / 1.25,
+                                            stage_rect.center(),
+                                            viewport_rect,
+                                        );
+                                    }
+                                    if sub_pill_chip(ui, &format!("{zoom_pct}%"), (state.editor_zoom - 1.0).abs() < 0.02, &p) {
+                                        state.standalone_set_zoom_at(1.0, stage_rect.center(), viewport_rect);
+                                    }
+                                    if sub_pill_chip(ui, "+", false, &p) {
+                                        state.standalone_set_zoom_at(
+                                            state.editor_zoom * 1.25,
+                                            stage_rect.center(),
+                                            viewport_rect,
+                                        );
+                                    }
+                                    toolbar_divider(ui, &p);
+                                    if sub_pill_chip(ui, t("适应宽度", "Fit Width"), false, &p) {
+                                        state.editor_zoom = state.standalone_fit_width_zoom(stage_rect);
+                                        let disp_h = state.standalone_natural_size().y * state.editor_zoom;
+                                        state.editor_pan = Vec2::new(
+                                            0.0,
+                                            (stage_rect.top() + 14.0 + disp_h * 0.5) - stage_rect.center().y,
+                                        );
+                                        state.clamp_standalone_pan(viewport_rect);
+                                        state.sync_standalone_selection(viewport_rect);
+                                    }
+                                    if sub_pill_chip(ui, t("全览", "Fit All"), false, &p) {
+                                        state.editor_zoom = state.standalone_fit_all_zoom(stage_rect);
+                                        state.editor_pan = Vec2::ZERO;
+                                        state.clamp_standalone_pan(viewport_rect);
+                                        state.sync_standalone_selection(viewport_rect);
+                                    }
+                                    if is_cropped && sub_pill_chip(ui, t("重置裁剪", "Reset Crop"), false, &p) {
+                                        state.standalone_crop = Some(PhysicalRect::new(
+                                            0,
+                                            0,
+                                            base_w,
+                                            base_h,
+                                        ));
+                                        state.sync_standalone_selection(viewport_rect);
+                                    }
+                                });
+                            });
+                    });
             }
         }
 
@@ -1955,8 +1789,19 @@ pub fn show_capture_overlay(
                             );
                             ui.painter().add(shape);
                         }
-                        ToolKind::Line | ToolKind::Arrow => {
+                        ToolKind::Line => {
                             ui.painter().line_segment([p0, p1], Stroke::new(state.stroke_width, c));
+                        }
+                        ToolKind::Arrow => {
+                            paint_polished_arrow(ui.painter(), p0, p1, c, state.stroke_width);
+                        }
+                        ToolKind::Spotlight => {
+                            ui.painter().rect_stroke(
+                                live_r,
+                                0.0,
+                                Stroke::new(1.6, Color32::from_rgba_unmultiplied(255, 255, 255, 230)),
+                                StrokeKind::Outside,
+                            );
                         }
                         ToolKind::Freehand => {
                             let pts: Vec<Pos2> = state
@@ -2090,11 +1935,22 @@ pub fn show_capture_overlay(
                                         .desired_width(190.0),
                                 );
                                 resp.request_focus();
-                                if ui.button(t("确认", "Done")).clicked()
+                                if mac_button(ui, t("确认", "Done"), MacBtnStyle::Primary, &p).clicked()
                                     || ui.input(|i| i.key_pressed(egui::Key::Enter))
                                 {
                                     let txt = state.pending_text.trim().to_string();
-                                    if !txt.is_empty() {
+                                    if let Some(edit_idx) = state.editing_text_index.take() {
+                                        if let Some(session) = &mut state.session {
+                                            if txt.is_empty() {
+                                                session.remove_annotation(edit_idx);
+                                                state.selected_annotation = None;
+                                            } else if let Some(Annotation::Text { content, .. }) =
+                                                session.annotations.get_mut(edit_idx)
+                                            {
+                                                *content = txt;
+                                            }
+                                        }
+                                    } else if !txt.is_empty() {
                                         if let Some(session) = &mut state.session {
                                             let scale = session.base_image.scale().max(1.0);
                                             session.push_annotation(Annotation::Text {
@@ -2108,9 +1964,10 @@ pub fn show_capture_overlay(
                                     }
                                     state.pending_text_pos = None;
                                 }
-                                if ui.button("×").clicked()
+                                if mac_button(ui, "×", MacBtnStyle::Ghost, &p).clicked()
                                     || ui.input(|i| i.key_pressed(egui::Key::Escape))
                                 {
+                                    state.editing_text_index = None;
                                     state.pending_text_pos = None;
                                 }
                             });
@@ -2556,16 +2413,25 @@ pub fn show_capture_overlay(
         // ── Adaptive Frosted Pill Toolbar (shown once region is captured, hidden during Pre-Record Setup) ────
         if let (Some(sel), Some(_)) = (state.selection, &state.session) {
             if !state.record_setup_mode {
-            let toolbar_w = 890.0;
-            let base_x = (sel.right() - toolbar_w)
-                .clamp(14.0, (viewport_rect.width() - toolbar_w - 14.0).max(14.0));
-            let below_y = sel.bottom() + 12.0;
-            let base_y = if below_y + 96.0 < viewport_rect.bottom() {
-                below_y
-            } else if sel.top() - 58.0 > 14.0 {
-                sel.top() - 54.0
+            let toolbar_w = if state.is_standalone_image { 740.0 } else { 890.0 };
+            let (base_x, base_y) = if state.is_standalone_image {
+                let bx = 20.0;
+                let has_sub = CaptureOverlayState::is_redaction_tool(state.active_tool)
+                    || state.active_tool != ToolKind::Select;
+                let by = viewport_rect.bottom() - if has_sub { 96.0 } else { 58.0 };
+                (bx, by.max(60.0))
             } else {
-                (viewport_rect.bottom() - 98.0).max(14.0)
+                let bx = (sel.right() - toolbar_w)
+                    .clamp(14.0, (viewport_rect.width() - toolbar_w - 14.0).max(14.0));
+                let below_y = sel.bottom() + 12.0;
+                let by = if below_y + 96.0 < viewport_rect.bottom() {
+                    below_y
+                } else if sel.top() - 58.0 > 14.0 {
+                    sel.top() - 54.0
+                } else {
+                    (viewport_rect.bottom() - 98.0).max(14.0)
+                };
+                (bx, by)
             };
             let bar_pos = Pos2::new(
                 (base_x + state.toolbar_drag_offset.x).clamp(8.0, (viewport_rect.width() - 260.0).max(8.0)),
@@ -2618,8 +2484,9 @@ pub fn show_capture_overlay(
                                     (IconKind::Arrow, ToolKind::Arrow, t("箭头", "Arrow")),
                                     (IconKind::Brush, ToolKind::Freehand, t("画笔", "Pen")),
                                     (IconKind::Highlighter, ToolKind::Highlighter, t("荧光笔（半透明高亮）", "Highlighter")),
-                                    (IconKind::Text, ToolKind::Text, t("文字标注", "Text")),
+                                    (IconKind::Text, ToolKind::Text, t("文字标注（双击可改字）", "Text (double-click to edit)")),
                                     (IconKind::StepTag, ToolKind::StepTag, t("序号标签", "Step Number")),
+                                    (IconKind::Spotlight, ToolKind::Spotlight, t("聚光灯（压暗周围高亮重点）", "Spotlight (highlight focus area)")),
                                 ] {
                                     if tool_icon_button(ui, icon, state.active_tool == tool, true, &p, tip).clicked() {
                                         state.active_tool = if state.active_tool == tool {
@@ -2643,7 +2510,7 @@ pub fn show_capture_overlay(
                                     state.active_tool == ToolKind::FakeMosaic,
                                     true,
                                     &p,
-                                    t("防 AI 伪马赛克（零互信息随机色块）", "Anti-AI Fake Mosaic (zero mutual information)"),
+                                    t("防 AI 马赛克打码（无法被 AI 还原）", "Anti-AI Mosaic (cannot be reversed)"),
                                 )
                                 .clicked()
                                 {
@@ -2656,7 +2523,7 @@ pub fn show_capture_overlay(
                                     state.active_tool == ToolKind::SmartErase,
                                     true,
                                     &p,
-                                    t("防 AI 无痕擦除（外围背景色重构）", "Anti-AI Smart Erase (edge background fill)"),
+                                    t("背景无痕擦除（用周围底色覆盖）", "Smart Erase (covers with background color)"),
                                 )
                                 .clicked()
                                 {
@@ -2672,7 +2539,7 @@ pub fn show_capture_overlay(
                                     ),
                                     true,
                                     &p,
-                                    t("防 AI 硬遮盖 / 语义斜纹", "Anti-AI Solid / Hatched Mask"),
+                                    t("斜纹 / 纯色遮挡", "Striped / Solid Mask"),
                                 )
                                 .clicked()
                                 {
@@ -2857,7 +2724,7 @@ pub fn show_capture_overlay(
                                         session.redo();
                                     }
                                 }
-                                if tool_icon_button(ui, IconKind::Save, false, true, &p, t("保存无痕净图", "Save Clean Image")).clicked() {
+                                if tool_icon_button(ui, IconKind::Save, false, true, &p, t("保存图片", "Save Image")).clicked() {
                                     if let Some(img_rect) = img_rect_opt {
                                         let crop = state.current_crop_physical(img_rect);
                                         if let Some(session) = &mut state.session {
@@ -2893,7 +2760,7 @@ pub fn show_capture_overlay(
                                 if tool_icon_button(ui, IconKind::Cancel, false, true, &p, t("取消 (Esc)", "Cancel (Esc)")).clicked() {
                                     outcome = OverlayOutcome::Cancelled;
                                 }
-                                if tool_icon_button(ui, IconKind::Confirm, false, true, &p, t("复制无痕净图 (Enter)", "Copy Clean Image (Enter)")).clicked() {
+                                if tool_icon_button(ui, IconKind::Confirm, false, true, &p, t("复制图片 (Enter)", "Copy Image (Enter)")).clicked() {
                                     if let Some(img_rect) = img_rect_opt {
                                         let crop = state.current_crop_physical(img_rect);
                                         if let Some(session) = &mut state.session {
@@ -2904,7 +2771,7 @@ pub fn show_capture_overlay(
                                                     outcome = OverlayOutcome::CopiedToClipboard {
                                                         message: format!(
                                                             "{} ({}×{} px)",
-                                                            t("已复制无痕净图", "Copied clean PNG"),
+                                                            t("已复制图片", "Copied image"),
                                                             flat.width, flat.height
                                                         ),
                                                         image: flat,
@@ -2935,11 +2802,11 @@ pub fn show_capture_overlay(
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 5.0;
                                     for (lbl, tool, mode) in [
-                                        (t("伪马赛克", "Fake Mosaic"), ToolKind::FakeMosaic, RedactionMode::FakeMosaic),
-                                        (t("无痕擦除", "Smart Erase"), ToolKind::SmartErase, RedactionMode::SmartErase),
-                                        (t("伪磨砂", "Frosted"), ToolKind::FrostedNoise, RedactionMode::FrostedNoise),
-                                        (t("语义斜纹", "Hatched"), ToolKind::SemanticMask, RedactionMode::SemanticMask),
-                                        (t("纯色", "Solid"), ToolKind::SolidRedact, RedactionMode::SolidBlock),
+                                        (t("马赛克", "Mosaic"), ToolKind::FakeMosaic, RedactionMode::FakeMosaic),
+                                        (t("背景擦除", "Erase"), ToolKind::SmartErase, RedactionMode::SmartErase),
+                                        (t("磨砂", "Frosted"), ToolKind::FrostedNoise, RedactionMode::FrostedNoise),
+                                        (t("斜纹遮挡", "Striped"), ToolKind::SemanticMask, RedactionMode::SemanticMask),
+                                        (t("纯色块", "Solid"), ToolKind::SolidRedact, RedactionMode::SolidBlock),
                                     ] {
                                         let active = state.active_tool == tool;
                                         if sub_pill_chip(ui, lbl, active, &p) {
@@ -2950,14 +2817,14 @@ pub fn show_capture_overlay(
 
                                     toolbar_divider(ui, &p);
 
-                                    ui.label(egui::RichText::new(t("防漏字", "Snap")).size(11.5).color(p.text_secondary));
+                                    ui.label(egui::RichText::new(t("贴合文字", "Snap Text")).size(11.5).color(p.text_secondary));
                                     mac_toggle(ui, &mut state.redact_settings.snap_to_ocr, &p);
 
                                     ui.add_space(4.0);
-                                    ui.label(egui::RichText::new(t("长度扰动", "Jitter")).size(11.5).color(p.text_secondary));
+                                    ui.label(egui::RichText::new(t("隐藏字长", "Hide Length")).size(11.5).color(p.text_secondary));
                                     let mut jitter_on = state.redact_settings.length_jitter_px > 0;
                                     if mac_toggle(ui, &mut jitter_on, &p).changed() {
-                                        state.redact_settings.length_jitter_px = if jitter_on { 16 } else { 0 };
+                                        state.redact_settings.length_jitter_px = if jitter_on { 48 } else { 0 };
                                     }
                                 });
                             });
@@ -3037,7 +2904,8 @@ pub fn show_capture_overlay(
                 let p0 = state.img_to_ui(ar.x as f32, ar.y as f32, img_rect);
                 let p1 = state.img_to_ui(ar.right() as f32, ar.bottom() as f32, img_rect);
                 let ui_r = Rect::from_two_pos(p0, p1).expand(3.0);
-                ui.painter().rect_stroke(
+                let sel_painter = ui.painter().with_clip_rect(stage_clip.expand(6.0));
+                sel_painter.rect_stroke(
                     ui_r,
                     CornerRadius::same(3),
                     Stroke::new(1.5, overlay_palette::APPLE_BLUE),
@@ -3049,8 +2917,8 @@ pub fn show_capture_overlay(
                     ui_r.left_bottom(),
                     ui_r.right_bottom(),
                 ] {
-                    ui.painter().circle_filled(hp, 4.5, Color32::WHITE);
-                    ui.painter()
+                    sel_painter.circle_filled(hp, 4.5, Color32::WHITE);
+                    sel_painter
                         .circle_stroke(hp, 4.5, Stroke::new(1.5, overlay_palette::APPLE_BLUE));
                 }
             }
@@ -3067,11 +2935,17 @@ pub fn show_capture_overlay(
         if state.show_beautify_panel {
             if let Some(sel) = state.selection {
                 let panel_w = 340.0;
-                let px = (sel.center().x - panel_w * 0.5)
-                    .clamp(14.0, (viewport_rect.right() - panel_w - 14.0).max(14.0));
-                let py = (sel.bottom() + 60.0)
-                    .min(viewport_rect.bottom() - 210.0)
-                    .max(60.0);
+                let (px, py) = if state.is_standalone_image {
+                    (20.0, (viewport_rect.bottom() - 302.0).max(60.0))
+                } else {
+                    (
+                        (sel.center().x - panel_w * 0.5)
+                            .clamp(14.0, (viewport_rect.right() - panel_w - 14.0).max(14.0)),
+                        (sel.bottom() + 60.0)
+                            .min(viewport_rect.bottom() - 210.0)
+                            .max(60.0),
+                    )
+                };
                 egui::Area::new(egui::Id::unique("nullshot_beautify_popover"))
                     .fixed_pos(Pos2::new(px, py))
                     .order(egui::Order::Foreground)
@@ -3098,7 +2972,7 @@ pub fn show_capture_overlay(
                                     );
                                     mac_toggle(ui, &mut state.beautify.enabled, &p);
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if ui.small_button(t("收起", "Close")).clicked() {
+                                        if mac_button(ui, t("收起", "Close"), MacBtnStyle::Ghost, &p).clicked() {
                                             state.show_beautify_panel = false;
                                         }
                                     });
@@ -3144,9 +3018,15 @@ pub fn show_capture_overlay(
         if state.show_watermark_panel {
             if let Some(sel) = state.selection {
                 let panel_w = 372.0;
-                let px = (sel.center().x - panel_w * 0.5)
-                    .clamp(14.0, (viewport_rect.right() - panel_w - 14.0).max(14.0));
-                let py = (sel.bottom() + 60.0).min(viewport_rect.bottom() - 256.0).max(60.0);
+                let (px, py) = if state.is_standalone_image {
+                    (20.0, (viewport_rect.bottom() - 346.0).max(60.0))
+                } else {
+                    (
+                        (sel.center().x - panel_w * 0.5)
+                            .clamp(14.0, (viewport_rect.right() - panel_w - 14.0).max(14.0)),
+                        (sel.bottom() + 60.0).min(viewport_rect.bottom() - 256.0).max(60.0),
+                    )
+                };
                 egui::Area::new(egui::Id::unique("nullshot_wm_popover"))
                     .fixed_pos(Pos2::new(px, py))
                     .order(egui::Order::Foreground)
@@ -3172,7 +3052,7 @@ pub fn show_capture_overlay(
                                             .color(p.text_primary),
                                     );
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if ui.small_button(t("收起", "Close")).clicked() {
+                                        if mac_button(ui, t("收起", "Close"), MacBtnStyle::Ghost, &p).clicked() {
                                             state.show_watermark_panel = false;
                                         }
                                     });
@@ -3205,6 +3085,36 @@ pub fn show_capture_overlay(
                                         }
                                     }
                                 });
+                                if !state.custom_watermark_presets.is_empty() {
+                                    ui.add_space(5.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                                        ui.label(
+                                            egui::RichText::new(t("我的预设", "My Presets"))
+                                                .size(10.5)
+                                                .color(p.text_muted),
+                                        );
+                                        for cp in &state.custom_watermark_presets {
+                                            let active = state.watermark.active_preset_id == cp.id;
+                                            let btn = egui::Button::new(
+                                                egui::RichText::new(&cp.name)
+                                                    .size(11.0)
+                                                    .color(if active { Color32::WHITE } else { p.text_primary }),
+                                            )
+                                            .fill(if active { p.green } else { p.track_bg })
+                                            .corner_radius(CornerRadius::same(6));
+                                            if ui.add(btn).clicked() {
+                                                state.watermark = cp.settings.clone();
+                                                state.watermark.active_preset_id = cp.id.clone();
+                                                state.toast = Some(format!(
+                                                    "{}: {}",
+                                                    t("已切换自定义水印", "Applied custom preset"),
+                                                    cp.name
+                                                ));
+                                            }
+                                        }
+                                    });
+                                }
                                 ui.add_space(7.0);
 
                                 // Visible & Blind dual switches
@@ -3277,14 +3187,12 @@ pub fn show_capture_overlay(
                                     }
                                     if state.watermark.style == WatermarkStyle::FooterFrame {
                                         let is_dark = state.watermark.footer_theme == FooterTheme::Dark;
-                                        if ui
-                                            .small_button(if is_dark {
-                                                t("深色栏", "Dark")
-                                            } else {
-                                                t("浅色栏", "Light")
-                                            })
-                                            .clicked()
-                                        {
+                                        if sub_pill_chip(
+                                            ui,
+                                            if is_dark { t("深色栏", "Dark") } else { t("浅色栏", "Light") },
+                                            false,
+                                            &p,
+                                        ) {
                                             state.watermark.footer_theme = if is_dark {
                                                 FooterTheme::Light
                                             } else {
@@ -3293,14 +3201,12 @@ pub fn show_capture_overlay(
                                         }
                                     } else if state.watermark.style == WatermarkStyle::ImageWatermark {
                                         let is_tiled = state.watermark.image_layout == ImageWatermarkLayout::Tiled;
-                                        if ui
-                                            .small_button(if is_tiled {
-                                                t("平铺", "Tiled")
-                                            } else {
-                                                t("单图", "Single")
-                                            })
-                                            .clicked()
-                                        {
+                                        if sub_pill_chip(
+                                            ui,
+                                            if is_tiled { t("平铺", "Tiled") } else { t("单图", "Single") },
+                                            false,
+                                            &p,
+                                        ) {
                                             state.watermark.image_layout = if is_tiled {
                                                 ImageWatermarkLayout::Single
                                             } else {
@@ -3319,7 +3225,7 @@ pub fn show_capture_overlay(
                                         mac_slider(ui, &mut sc, 25, 250, "%", &p);
                                         state.watermark.logo_scale = sc as f32 / 100.0;
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            if ui.small_button(t("上传 PNG…", "Upload PNG…")).clicked() {
+                                            if mac_button(ui, t("上传 PNG…", "Upload PNG…"), MacBtnStyle::Secondary, &p).clicked() {
                                                 if let Some(path) = rfd::FileDialog::new()
                                                     .set_title(t("选择 PNG 水印图片", "Select PNG Watermark Image"))
                                                     .add_filter(t("PNG / 图片", "PNG / Image"), &["png", "jpg", "jpeg"])
@@ -3352,7 +3258,7 @@ pub fn show_capture_overlay(
                                     state.watermark.opacity = pct as f32 / 100.0;
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         if state.watermark.style != WatermarkStyle::ImageWatermark
-                                            && ui.small_button(t("上传 PNG…", "Upload PNG…")).clicked()
+                                            && mac_button(ui, t("上传 PNG…", "Upload PNG…"), MacBtnStyle::Secondary, &p).clicked()
                                         {
                                             if let Some(path) = rfd::FileDialog::new()
                                                 .set_title(t("选择 PNG 水印图片", "Select PNG Watermark Image"))
@@ -3371,39 +3277,251 @@ pub fn show_capture_overlay(
             }
         }
 
-        // OCR Floating Result Drawer
+        // OCR Frosted Side-Card — docked cleanly next to the right edge of the screenshot!
         if state.show_ocr_panel {
             let line_count = state.session.as_ref().map_or(0, |s| s.ocr_blocks.len());
-            egui::Window::new(t("离线 OCR 文本提取", "Offline OCR Text"))
-                .default_pos(Pos2::new(28.0, 48.0))
-                .default_size(Vec2::new(360.0, 280.0))
-                .collapsible(false)
+            let card_w = 340.0f32;
+            let visible_anchor = state
+                .selection
+                .map(|s| s.intersect(stage_clip))
+                .filter(|r| r.is_positive())
+                .or(state.selection)
+                .unwrap_or(stage_clip);
+            let max_card_h = (viewport_rect.height() - 156.0).clamp(240.0, 520.0);
+            let card_h = visible_anchor.height().clamp(260.0, max_card_h);
+
+            // Preferred: right beside screenshot right edge; fallback: left edge or right edge of screen
+            let margin = 14.0;
+            let base_x = if visible_anchor.right() + margin + card_w <= viewport_rect.right() - margin {
+                visible_anchor.right() + margin
+            } else if visible_anchor.left() - margin - card_w >= viewport_rect.left() + margin {
+                visible_anchor.left() - margin - card_w
+            } else {
+                (viewport_rect.right() - card_w - 22.0).max(margin)
+            };
+            let base_y = visible_anchor
+                .top()
+                .clamp(48.0, (viewport_rect.bottom() - card_h - 104.0).max(48.0));
+            let card_pos = Pos2::new(
+                (base_x + state.ocr_panel_drag_offset.x)
+                    .clamp(12.0, (viewport_rect.right() - card_w - 12.0).max(12.0)),
+                (base_y + state.ocr_panel_drag_offset.y)
+                    .clamp(44.0, (viewport_rect.bottom() - card_h - 16.0).max(44.0)),
+            );
+
+            let area_resp = egui::Area::new(egui::Id::unique("nullshot_ocr_side_card"))
+                .fixed_pos(card_pos)
+                .order(egui::Order::Foreground)
                 .show(&vp_ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        let ocr_sub = match current_lang() {
-                            Lang::Zh => format!("Apple Vision · 共 {line_count} 行"),
-                            Lang::En => format!("Apple Vision · {line_count} lines"),
-                        };
-                        ui.label(egui::RichText::new(ocr_sub).size(12.0).color(p.text_secondary));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button(t("关闭", "Close")).clicked() {
-                                state.show_ocr_panel = false;
+                    egui::Frame::new()
+                        .fill(p.pill_bg)
+                        .corner_radius(CornerRadius::same(13))
+                        .stroke(Stroke::new(0.9, p.pill_border))
+                        .shadow(Shadow {
+                            offset: [0, 10],
+                            blur: 28,
+                            spread: 0,
+                            color: Color32::from_rgba_unmultiplied(0, 0, 0, 56),
+                        })
+                        .inner_margin(egui::Margin::symmetric(14, 12))
+                        .show(ui, |ui| {
+                            ui.set_width(card_w - 28.0);
+
+                            // 1. Sleek Draggable Header (Icon + Title + Count Badge + Circular Close)
+                            let hdr_resp = ui.horizontal(|ui| {
+                                let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                                draw_icon(ui.painter(), ic_r, IconKind::Ocr, p.accent);
+                                ui.add_space(2.0);
+                                ui.label(
+                                    egui::RichText::new(t("提取文本", "Extracted Text"))
+                                        .size(13.5)
+                                        .strong()
+                                        .color(p.text_primary),
+                                );
+                                let count_txt = match current_lang() {
+                                    Lang::Zh => format!("{line_count} 行"),
+                                    Lang::En => format!("{line_count} lines"),
+                                };
+                                egui::Frame::new()
+                                    .fill(p.track_bg)
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(egui::Margin::symmetric(7, 2))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(count_txt)
+                                                .size(10.5)
+                                                .color(p.text_secondary),
+                                        );
+                                    });
+
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let (cls_r, cls_resp) =
+                                        ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+                                    if cls_resp.hovered() {
+                                        ui.painter().circle_filled(cls_r.center(), 11.0, p.row_hover);
+                                    }
+                                    ui.painter().text(
+                                        cls_r.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "×",
+                                        FontId::proportional(14.5),
+                                        if cls_resp.hovered() {
+                                            p.text_primary
+                                        } else {
+                                            p.text_muted
+                                        },
+                                    );
+                                    if cls_resp.on_hover_text(t("关闭", "Close")).clicked() {
+                                        state.show_ocr_panel = false;
+                                    }
+                                });
+                            });
+                            let drag_zone = ui.interact(
+                                hdr_resp.response.rect.shrink2(Vec2::new(26.0, 0.0)),
+                                ui.scope_id().with("ocr_card_hdr_drag"),
+                                Sense::drag(),
+                            );
+                            if drag_zone.dragged() {
+                                state.ocr_panel_drag_offset += drag_zone.drag_delta();
                             }
-                            if ui.button(t("复制全部", "Copy All")).clicked() {
-                                let _ = platform.copy_text_to_clipboard(&state.ocr_text_joined);
-                                state.toast = Some(t("已复制全部 OCR 文本", "Copied all OCR text").into());
+
+                            ui.add_space(8.0);
+                            let sep_y = ui.cursor().min.y;
+                            ui.painter().line_segment(
+                                [
+                                    Pos2::new(ui.min_rect().left(), sep_y),
+                                    Pos2::new(ui.min_rect().right(), sep_y),
+                                ],
+                                Stroke::new(0.7, p.border),
+                            );
+                            ui.add_space(8.0);
+
+                            // 2. Clean Recessed Text Canvas (Selectable, Editable, Smooth Scrolling, Zero Ugly Border)
+                            let body_h = (card_h - 102.0).max(140.0);
+                            egui::Frame::new()
+                                .fill(p.track_bg)
+                                .corner_radius(CornerRadius::same(9))
+                                .stroke(Stroke::new(0.7, p.border))
+                                .inner_margin(egui::Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.set_min_height(body_h);
+                                    if state.ocr_text_joined.is_empty() {
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(ui.available_width(), body_h),
+                                            egui::Layout::centered_and_justified(egui::Direction::TopDown),
+                                            |ui| {
+                                                ui.label(
+                                                    egui::RichText::new(t("选区内未识别到文字", "No text detected in selection"))
+                                                        .size(12.5)
+                                                        .color(p.text_muted),
+                                                );
+                                            },
+                                        );
+                                    } else {
+                                        egui::ScrollArea::vertical()
+                                            .auto_shrink([false, false])
+                                            .max_height(body_h)
+                                            .show(ui, |ui| {
+                                                ui.add(
+                                                    egui::TextEdit::multiline(&mut state.ocr_text_joined)
+                                                        .frame(egui::Frame::NONE)
+                                                        .font(FontId::proportional(13.0))
+                                                        .text_color(p.text_primary)
+                                                        .desired_width(f32::INFINITY),
+                                                );
+                                            });
+                                    }
+                                });
+
+                            ui.add_space(10.0);
+
+                            // 3. Refined Footer Actions (Apple Vision caption + Join Lines + Primary Copy Button)
+                            let just_copied = state
+                                .ocr_copied_at
+                                .is_some_and(|t0| t0.elapsed() < Duration::from_secs(2));
+                            if just_copied {
+                                vp_ctx.request_repaint_after(Duration::from_millis(250));
                             }
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(t("Apple Vision · 本地离线", "Apple Vision · Offline"))
+                                        .size(10.5)
+                                        .color(p.text_muted),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let copy_bg = if just_copied {
+                                        overlay_palette::APPLE_GREEN
+                                    } else {
+                                        p.accent
+                                    };
+                                    let copy_lbl = if just_copied {
+                                        t("已复制 ✓", "Copied ✓")
+                                    } else {
+                                        t("复制全部", "Copy All")
+                                    };
+                                    let copy_btn = egui::Button::new(
+                                        egui::RichText::new(copy_lbl)
+                                            .size(12.0)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(copy_bg)
+                                    .corner_radius(CornerRadius::same(7))
+                                    .min_size(Vec2::new(78.0, 27.0));
+                                    if ui
+                                        .add_enabled(!state.ocr_text_joined.is_empty(), copy_btn)
+                                        .clicked()
+                                    {
+                                        if platform.copy_text_to_clipboard(&state.ocr_text_joined).is_ok() {
+                                            let msg = t("已复制全部 OCR 文本", "Copied all OCR text").to_string();
+                                            match state.ocr_copy_action {
+                                                OcrCopyAction::KeepOpen => {
+                                                    state.ocr_copied_at = Some(Instant::now());
+                                                    state.toast = Some(msg);
+                                                }
+                                                OcrCopyAction::CloseOcrPanel => {
+                                                    state.show_ocr_panel = false;
+                                                    state.toast = Some(msg);
+                                                }
+                                                OcrCopyAction::ExitCapture => {
+                                                    state.show_ocr_panel = false;
+                                                    outcome = OverlayOutcome::CopiedText { message: msg };
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    let join_btn = egui::Button::new(
+                                        egui::RichText::new(t("合并换行", "Join Lines"))
+                                            .size(11.5)
+                                            .color(p.text_secondary),
+                                    )
+                                    .fill(p.track_bg)
+                                    .stroke(Stroke::new(0.7, p.border))
+                                    .corner_radius(CornerRadius::same(7))
+                                    .min_size(Vec2::new(66.0, 27.0));
+                                    if ui
+                                        .add_enabled(state.ocr_text_joined.contains('\n'), join_btn)
+                                        .on_hover_text(t("将多行识别结果合并为连续段落", "Merge line breaks into a single paragraph"))
+                                        .clicked()
+                                    {
+                                        let joined = state
+                                            .ocr_text_joined
+                                            .lines()
+                                            .map(str::trim)
+                                            .filter(|l| !l.is_empty())
+                                            .collect::<Vec<_>>()
+                                            .join(" ");
+                                        state.ocr_text_joined = joined;
+                                    }
+                                });
+                            });
                         });
-                    });
-                    ui.separator();
-                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::multiline(&mut state.ocr_text_joined)
-                                .desired_width(f32::INFINITY)
-                                .desired_rows(10),
-                        );
-                    });
                 });
+            state.ocr_panel_rect = Some(area_resp.response.rect);
+        } else {
+            state.ocr_panel_rect = None;
         }
 
         // Non-blocking Busy / Toast pill at top-center
@@ -3416,7 +3534,13 @@ pub fn show_capture_overlay(
                 Color32::from_rgb(236, 240, 248),
             );
             let extra_w = if is_busy { 22.0 } else { 0.0 };
-            let banner_y = if state.session.is_none() { 94.0 } else { 54.0 };
+            let banner_y = if state.session.is_none() {
+                94.0
+            } else if state.is_standalone_image {
+                64.0
+            } else {
+                54.0
+            };
             let banner = Rect::from_center_size(
                 Pos2::new(viewport_rect.center().x, banner_y),
                 galley.size() + Vec2::new(28.0 + extra_w, 14.0),
@@ -3463,344 +3587,3 @@ pub fn show_capture_overlay(
     outcome
 }
 
-fn sub_pill_chip(ui: &mut egui::Ui, label: &str, active: bool, p: &Palette) -> bool {
-    let fg = if active { p.accent } else { p.pill_icon };
-    let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(11.5), fg);
-    let (rect, resp) = ui.allocate_exact_size(galley.size() + Vec2::new(14.0, 8.0), Sense::click());
-    if active {
-        ui.painter().rect_filled(
-            rect,
-            CornerRadius::same(6),
-            Color32::from_rgba_unmultiplied(0, 122, 255, 26),
-        );
-        ui.painter().rect_stroke(
-            rect,
-            CornerRadius::same(6),
-            Stroke::new(0.8, Color32::from_rgba_unmultiplied(0, 122, 255, 90)),
-            StrokeKind::Inside,
-        );
-    } else if resp.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::same(6), p.pill_hover);
-    }
-    ui.painter().galley(rect.center() - galley.size() * 0.5, galley, fg);
-    resp.clicked()
-}
-
-fn draw_record_toggle_tile(
-    painter: &egui::Painter,
-    rect: Rect,
-    icon: IconKind,
-    label: &str,
-    enabled: bool,
-    has_dropdown: bool,
-    hovered: bool,
-    p: &Palette,
-) {
-    if hovered {
-        painter.rect_filled(rect.shrink2(Vec2::new(2.0, 0.0)), CornerRadius::same(8), p.row_hover);
-    }
-    let icon_col = if enabled {
-        Color32::from_rgb(16, 68, 214)
-    } else {
-        p.text_muted
-    };
-    let icon_rect = Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + 14.0), Vec2::splat(22.0));
-    draw_icon(painter, icon_rect, icon, icon_col);
-
-    // Signature red diagonal slash when OFF (matches reference design!)
-    if !enabled {
-        let slash = Stroke::new(1.7, Color32::from_rgb(220, 53, 69));
-        painter.line_segment(
-            [
-                Pos2::new(icon_rect.left() + 3.5, icon_rect.top() + 3.5),
-                Pos2::new(icon_rect.right() - 3.5, icon_rect.bottom() - 3.5),
-            ],
-            slash,
-        );
-    }
-
-    // Small downward chevron next to icon when device/options menu is available
-    if has_dropdown {
-        let cx = icon_rect.right() + 5.5;
-        let cy = icon_rect.center().y + 1.0;
-        let cs = Stroke::new(1.2, p.text_muted);
-        painter.line_segment([Pos2::new(cx - 2.8, cy - 1.5), Pos2::new(cx, cy + 1.5)], cs);
-        painter.line_segment([Pos2::new(cx, cy + 1.5), Pos2::new(cx + 2.8, cy - 1.5)], cs);
-    }
-
-    painter.text(
-        Pos2::new(rect.center().x, rect.bottom() - 9.0),
-        egui::Align2::CENTER_CENTER,
-        label,
-        FontId::proportional(11.0),
-        if enabled { p.text_primary } else { p.text_secondary },
-    );
-}
-
-fn toolbar_divider(ui: &mut egui::Ui, p: &Palette) {
-    let (r, _) = ui.allocate_exact_size(Vec2::new(8.0, 22.0), Sense::hover());
-    ui.painter().line_segment(
-        [Pos2::new(r.center().x, r.top() + 3.0), Pos2::new(r.center().x, r.bottom() - 3.0)],
-        Stroke::new(1.0, p.pill_divider),
-    );
-}
-
-fn paint_vector_annotation(
-    painter: &egui::Painter,
-    ann: &Annotation,
-    state: &CaptureOverlayState,
-    img_rect: Rect,
-) {
-    let Some(session) = &state.session else {
-        return;
-    };
-    let scale_x = img_rect.width() / session.base_image.width.max(1) as f32;
-    match ann {
-        Annotation::Rect { rect, color, stroke_width, filled } => {
-            let p0 = state.img_to_ui(rect.x as f32, rect.y as f32, img_rect);
-            let p1 = state.img_to_ui(rect.right() as f32, rect.bottom() as f32, img_rect);
-            let r = Rect::from_two_pos(p0, p1);
-            let c = Color32::from_rgba_unmultiplied(color[0], color[1], color[2], color[3]);
-            if *filled {
-                painter.rect_filled(r, 0.0, c);
-            } else {
-                painter.rect_stroke(r, 0.0, Stroke::new((stroke_width * scale_x).max(1.2), c), StrokeKind::Middle);
-            }
-        }
-        Annotation::Ellipse { rect, color, stroke_width, filled } => {
-            let p0 = state.img_to_ui(rect.x as f32, rect.y as f32, img_rect);
-            let p1 = state.img_to_ui(rect.right() as f32, rect.bottom() as f32, img_rect);
-            let r = Rect::from_two_pos(p0, p1);
-            let c = Color32::from_rgba_unmultiplied(color[0], color[1], color[2], color[3]);
-            if *filled {
-                painter.add(egui::Shape::ellipse_filled(r.center(), r.size() * 0.5, c));
-            } else {
-                painter.add(egui::Shape::ellipse_stroke(
-                    r.center(),
-                    r.size() * 0.5,
-                    Stroke::new((stroke_width * scale_x).max(1.2), c),
-                ));
-            }
-        }
-        Annotation::Line { start, end, color, stroke_width } => {
-            let p0 = state.img_to_ui(start.0, start.1, img_rect);
-            let p1 = state.img_to_ui(end.0, end.1, img_rect);
-            let c = Color32::from_rgba_unmultiplied(color[0], color[1], color[2], color[3]);
-            painter.line_segment([p0, p1], Stroke::new((stroke_width * scale_x).max(1.2), c));
-        }
-        Annotation::Arrow { start, end, color, stroke_width } => {
-            let p0 = state.img_to_ui(start.0, start.1, img_rect);
-            let p1 = state.img_to_ui(end.0, end.1, img_rect);
-            let c = Color32::from_rgba_unmultiplied(color[0], color[1], color[2], color[3]);
-            let sw = (stroke_width * scale_x).max(1.5);
-            painter.line_segment([p0, p1], Stroke::new(sw, c));
-            let dir = p1 - p0;
-            let len = dir.length();
-            if len > 4.0 {
-                let u = dir / len;
-                let perp = Vec2::new(-u.y, u.x);
-                let head = (sw * 4.0).clamp(10.0, 22.0);
-                let base = p1 - u * head;
-                painter.add(egui::Shape::convex_polygon(
-                    vec![p1, base + perp * (head * 0.52), base - perp * (head * 0.52)],
-                    c,
-                    Stroke::NONE,
-                ));
-            }
-        }
-        Annotation::Freehand { points, color, stroke_width } => {
-            let pts: Vec<Pos2> = points
-                .iter()
-                .map(|(x, y)| state.img_to_ui(*x, *y, img_rect))
-                .collect();
-            let c = Color32::from_rgba_unmultiplied(color[0], color[1], color[2], color[3]);
-            if pts.len() >= 2 {
-                painter.add(egui::Shape::line(pts, Stroke::new((stroke_width * scale_x).max(1.2), c)));
-            }
-        }
-        Annotation::Highlighter { points, color, stroke_width } => {
-            let pts: Vec<Pos2> = points
-                .iter()
-                .map(|(x, y)| state.img_to_ui(*x, *y, img_rect))
-                .collect();
-            let c = Color32::from_rgba_unmultiplied(color[0], color[1], color[2], color[3].min(115));
-            if pts.len() >= 2 {
-                painter.add(egui::Shape::line(pts, Stroke::new((stroke_width * scale_x).max(10.0), c)));
-            }
-        }
-        Annotation::Text { x, y, content, color, font_size } => {
-            let p = state.img_to_ui(*x, *y, img_rect);
-            let c = Color32::from_rgba_unmultiplied(color[0], color[1], color[2], color[3]);
-            painter.text(
-                p,
-                egui::Align2::LEFT_TOP,
-                content,
-                FontId::proportional((font_size * scale_x).max(10.0)),
-                c,
-            );
-        }
-        Annotation::StepTag { cx, cy, number, bg_color, text_color, radius } => {
-            let center = state.img_to_ui(*cx, *cy, img_rect);
-            let r = (radius * scale_x).max(8.0);
-            let bg = Color32::from_rgb(bg_color[0], bg_color[1], bg_color[2]);
-            let fg = Color32::from_rgb(text_color[0], text_color[1], text_color[2]);
-            painter.circle_filled(center, r, bg);
-            painter.circle_stroke(center, r, Stroke::new(1.5, Color32::WHITE));
-            painter.text(
-                center,
-                egui::Align2::CENTER_CENTER,
-                number.to_string(),
-                FontId::proportional(r * 1.2),
-                fg,
-            );
-        }
-        Annotation::Redaction(_) | Annotation::WatermarkRegion(_) => {}
-    }
-}
-
-fn sample_loupe_pixel(
-    state: &CaptureOverlayState,
-    pos: Pos2,
-    win_origin: Pos2,
-    img_rect: Option<Rect>,
-) -> Option<[u8; 4]> {
-    if let (Some(sess), Some(ir)) = (&state.session, img_rect) {
-        if !ir.contains(pos) {
-            return None;
-        }
-        let (ix, iy) = state.ui_to_img(pos, ir);
-        let px = (ix.floor() as i32).clamp(0, sess.base_image.width as i32 - 1) as u32;
-        let py = (iy.floor() as i32).clamp(0, sess.base_image.height as i32 - 1) as u32;
-        return Some(sess.base_image.get_pixel(px, py));
-    }
-    let snap = state.loupe_snapshot.as_ref()?;
-    let disp_x = (win_origin.x - state.display.logical_x) + pos.x;
-    let disp_y = (win_origin.y - state.display.logical_y) + pos.y;
-    let scale = snap.scale().max(state.display.scale_factor).max(1.0);
-    let px = ((disp_x * scale).floor() as i32).clamp(0, snap.width as i32 - 1) as u32;
-    let py = ((disp_y * scale).floor() as i32).clamp(0, snap.height as i32 - 1) as u32;
-    Some(snap.get_pixel(px, py))
-}
-
-fn draw_pixel_loupe(
-    painter: &egui::Painter,
-    state: &CaptureOverlayState,
-    pos: Pos2,
-    win_origin: Pos2,
-    viewport_rect: Rect,
-) {
-    let Some(snap) = state.loupe_snapshot.as_ref() else {
-        return;
-    };
-    let disp_x = (win_origin.x - state.display.logical_x) + pos.x;
-    let disp_y = (win_origin.y - state.display.logical_y) + pos.y;
-    let scale = snap.scale().max(state.display.scale_factor).max(1.0);
-    let cx = ((disp_x * scale).floor() as i32).clamp(0, snap.width as i32 - 1);
-    let cy = ((disp_y * scale).floor() as i32).clamp(0, snap.height as i32 - 1);
-
-    let grid = 11i32;
-    let half = grid / 2;
-    let cell = 11.0f32;
-    let grid_px = grid as f32 * cell;
-    let box_w = grid_px + 12.0;
-    let box_h = grid_px + 54.0;
-
-    // Smart placement near cursor (auto-flips near right/bottom screen edges)
-    let mut bx = pos.x + 22.0;
-    let mut by = pos.y + 22.0;
-    if bx + box_w + 10.0 > viewport_rect.right() {
-        bx = pos.x - box_w - 22.0;
-    }
-    if by + box_h + 10.0 > viewport_rect.bottom() {
-        by = pos.y - box_h - 22.0;
-    }
-    let card = Rect::from_min_size(Pos2::new(bx.max(8.0), by.max(8.0)), Vec2::new(box_w, box_h));
-
-    painter.rect_filled(
-        card,
-        CornerRadius::same(10),
-        Color32::from_rgba_unmultiplied(16, 18, 24, 236),
-    );
-    painter.rect_stroke(
-        card,
-        CornerRadius::same(10),
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 38)),
-        StrokeKind::Inside,
-    );
-
-    let grid_origin = Pos2::new(card.left() + 6.0, card.top() + 6.0);
-    for dy in -half..=half {
-        for dx in -half..=half {
-            let sx = (cx + dx).clamp(0, snap.width as i32 - 1) as u32;
-            let sy = (cy + dy).clamp(0, snap.height as i32 - 1) as u32;
-            let rgba = snap.get_pixel(sx, sy);
-            let r = Rect::from_min_size(
-                Pos2::new(
-                    grid_origin.x + (dx + half) as f32 * cell,
-                    grid_origin.y + (dy + half) as f32 * cell,
-                ),
-                Vec2::splat(cell),
-            );
-            painter.rect_filled(r, 0.0, Color32::from_rgb(rgba[0], rgba[1], rgba[2]));
-        }
-    }
-
-    // Center pixel crosshair box
-    let center_r = Rect::from_min_size(
-        Pos2::new(
-            grid_origin.x + half as f32 * cell,
-            grid_origin.y + half as f32 * cell,
-        ),
-        Vec2::splat(cell),
-    );
-    painter.rect_stroke(center_r, 0.0, Stroke::new(1.5, overlay_palette::APPLE_BLUE), StrokeKind::Outside);
-    painter.rect_stroke(center_r.shrink(0.8), 0.0, Stroke::new(1.0, Color32::WHITE), StrokeKind::Inside);
-
-    let grid_rect = Rect::from_min_size(grid_origin, Vec2::splat(grid_px));
-    painter.rect_stroke(
-        grid_rect,
-        CornerRadius::same(3),
-        Stroke::new(0.8, Color32::from_rgba_unmultiplied(255, 255, 255, 45)),
-        StrokeKind::Inside,
-    );
-
-    let center_rgba = snap.get_pixel(cx as u32, cy as u32);
-    let info_y = grid_rect.bottom() + 6.0;
-    let swatch_r = Rect::from_min_size(Pos2::new(card.left() + 8.0, info_y + 1.0), Vec2::splat(13.0));
-    painter.rect_filled(
-        swatch_r,
-        CornerRadius::same(3),
-        Color32::from_rgb(center_rgba[0], center_rgba[1], center_rgba[2]),
-    );
-    painter.rect_stroke(
-        swatch_r,
-        CornerRadius::same(3),
-        Stroke::new(0.8, Color32::from_rgba_unmultiplied(255, 255, 255, 90)),
-        StrokeKind::Inside,
-    );
-
-    let color_str = if state.loupe_rgb_mode {
-        format!("{},{},{}", center_rgba[0], center_rgba[1], center_rgba[2])
-    } else {
-        format!("#{:02X}{:02X}{:02X}", center_rgba[0], center_rgba[1], center_rgba[2])
-    };
-    painter.text(
-        Pos2::new(swatch_r.right() + 6.0, swatch_r.center().y),
-        egui::Align2::LEFT_CENTER,
-        color_str,
-        FontId::monospace(11.0),
-        Color32::WHITE,
-    );
-    painter.text(
-        Pos2::new(card.left() + 8.0, info_y + 20.0),
-        egui::Align2::LEFT_TOP,
-        format!(
-            "({},{})  {}",
-            disp_x.round() as i32,
-            disp_y.round() as i32,
-            t("C复制 · R切换", "C Copy · R Mode")
-        ),
-        FontId::proportional(9.5),
-        Color32::from_rgb(168, 176, 192),
-    );
-}

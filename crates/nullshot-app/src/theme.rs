@@ -175,12 +175,12 @@ pub fn apply_global_style(ctx: &egui::Context, appearance: Appearance) {
     visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(0, 122, 255, 50);
     visuals.selection.stroke = Stroke::new(1.0, p.accent);
 
-    ctx.set_visuals(visuals);
     let theme = match appearance {
         Appearance::Light => egui::Theme::Light,
         Appearance::Dark => egui::Theme::Dark,
     };
     ctx.set_theme(theme);
+    ctx.set_visuals_of(theme, visuals);
     ctx.style_mut_of(theme, |s| {
         s.spacing.item_spacing = Vec2::new(8.0, 6.0);
         s.spacing.button_padding = Vec2::new(10.0, 4.0);
@@ -252,7 +252,7 @@ pub fn segmented_control<T: PartialEq + Copy>(
         sum + pad * 2.0 + gap * (count.saturating_sub(1) as f32)
     };
     let track_h = 26.0;
-    let (track_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, track_h), Sense::hover());
+    let (track_rect, track_resp) = ui.allocate_exact_size(Vec2::new(total_w, track_h), Sense::hover());
 
     ui.painter()
         .rect_filled(track_rect, CornerRadius::same(7), p.track_bg);
@@ -271,7 +271,7 @@ pub fn segmented_control<T: PartialEq + Copy>(
             Pos2::new(cur_x, track_rect.top() + pad),
             Vec2::new(seg_w, seg_h),
         );
-        let resp = ui.interact(seg_rect, ui.scope_id().with(("seg", idx)), Sense::click());
+        let resp = ui.interact(seg_rect, track_resp.id.with(("seg", idx)), Sense::click());
 
         if selected {
             ui.painter().rect_filled(
@@ -315,12 +315,12 @@ pub fn mac_slider(
 ) {
     let total_w = 158.0;
     let track_w = 110.0;
-    let (full_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, 20.0), Sense::hover());
+    let (full_rect, full_resp) = ui.allocate_exact_size(Vec2::new(total_w, 20.0), Sense::hover());
 
     let track_rect = Rect::from_min_size(full_rect.min, Vec2::new(track_w, 20.0));
     let resp = ui.interact(
         track_rect,
-        ui.scope_id().with(("mac_slider", min, max, suffix)),
+        full_resp.id.with("mac_slider"),
         Sense::click_and_drag(),
     );
     if resp.dragged() || resp.clicked() {
@@ -379,7 +379,145 @@ pub fn inset_group(ui: &mut Ui, p: &Palette, add_contents: impl FnOnce(&mut Ui))
         });
 }
 
-/// Single clean horizontal setting row (label + optional subtle subtitle on left, control on right).
+/// Clean Apple HIG button variants (replaces clunky default egui oval pill buttons).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacBtnStyle {
+    Primary,
+    Secondary,
+    Ghost,
+    Danger,
+}
+
+pub fn mac_button(ui: &mut Ui, label: &str, style: MacBtnStyle, p: &Palette) -> Response {
+    mac_button_enabled(ui, true, label, style, p)
+}
+
+pub fn mac_button_enabled(
+    ui: &mut Ui,
+    enabled: bool,
+    label: &str,
+    style: MacBtnStyle,
+    p: &Palette,
+) -> Response {
+    let font = FontId::proportional(11.5);
+    let measure = ui.painter().layout_no_wrap(label.to_string(), font.clone(), p.text_primary);
+    let w = (measure.size().x + 20.0).max(46.0);
+    let h = 26.0;
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), sense);
+    let hovered = enabled && resp.hovered();
+
+    let (bg, border, fg) = match style {
+        MacBtnStyle::Primary => {
+            let fill = if !enabled {
+                p.track_bg
+            } else if hovered {
+                p.accent.gamma_multiply(0.90)
+            } else {
+                p.accent
+            };
+            let text_col = if enabled { Color32::WHITE } else { p.text_muted };
+            (fill, Stroke::NONE, text_col)
+        }
+        MacBtnStyle::Secondary => {
+            let fill = if hovered { p.row_hover } else { p.track_bg };
+            let text_col = if enabled { p.text_primary } else { p.text_muted };
+            (fill, Stroke::new(0.8, p.border), text_col)
+        }
+        MacBtnStyle::Ghost => {
+            let fill = if hovered { p.row_hover } else { Color32::TRANSPARENT };
+            let text_col = if !enabled {
+                p.text_muted
+            } else if hovered {
+                p.text_primary
+            } else {
+                p.text_secondary
+            };
+            (fill, Stroke::NONE, text_col)
+        }
+        MacBtnStyle::Danger => {
+            let red = overlay_palette::APPLE_RED;
+            let fill = if hovered {
+                Color32::from_rgba_unmultiplied(235, 64, 52, 26)
+            } else {
+                Color32::from_rgba_unmultiplied(235, 64, 52, 12)
+            };
+            let stroke = Stroke::new(0.75, Color32::from_rgba_unmultiplied(235, 64, 52, 55));
+            (fill, stroke, if enabled { red } else { p.text_muted })
+        }
+    };
+
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
+    }
+    if border != Stroke::NONE {
+        ui.painter()
+            .rect_stroke(rect, CornerRadius::same(6), border, StrokeKind::Inside);
+    }
+    ui.painter()
+        .text(rect.center(), egui::Align2::CENTER_CENTER, label, font, fg);
+
+    resp
+}
+
+/// Soft tinted Apple status / category pill badge.
+pub fn mac_badge(ui: &mut Ui, label: &str, fg: Color32, bg: Color32) {
+    let font = FontId::proportional(10.5);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
+    let size = galley.size() + Vec2::new(12.0, 5.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
+    ui.painter()
+        .galley(rect.center() - galley.size() * 0.5, galley, fg);
+}
+
+/// Pixel-aligned tinted Apple pill badge with leading vector icon (guaranteed vertical centering).
+pub fn mac_icon_badge(
+    ui: &mut Ui,
+    icon: crate::icons::IconKind,
+    label: &str,
+    fg: Color32,
+    bg: Color32,
+    border: Color32,
+) {
+    let font = FontId::proportional(10.5);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
+    let icon_box = 14.0;
+    let gap = 4.0;
+    let pad_x = 8.0;
+    let h = 22.0;
+    let w = pad_x + icon_box + gap + galley.size().x + pad_x;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::same(11), bg);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(11),
+        Stroke::new(0.75, border),
+        StrokeKind::Inside,
+    );
+    let icon_rect = Rect::from_center_size(
+        Pos2::new(rect.left() + pad_x + icon_box * 0.5, rect.center().y),
+        Vec2::splat(icon_box),
+    );
+    crate::icons::draw_icon(ui.painter(), icon_rect, icon, fg);
+    let text_pos = Pos2::new(
+        rect.left() + pad_x + icon_box + gap,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    ui.painter().galley(text_pos, galley, fg);
+}
+
+/// Clean macOS Settings section header.
+pub fn section_header(ui: &mut Ui, title: &str, p: &Palette) {
+    ui.label(
+        egui::RichText::new(title)
+            .size(11.5)
+            .strong()
+            .color(p.text_secondary),
+    );
+}
+
+/// Single clean horizontal setting row (collision-proof: measures right control FIRST so left text NEVER overlaps it!).
 pub fn setting_row(
     ui: &mut Ui,
     title: &str,
@@ -387,26 +525,62 @@ pub fn setting_row(
     p: &Palette,
     right_control: impl FnOnce(&mut Ui),
 ) {
-    ui.add_space(7.0);
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            ui.label(
-                egui::RichText::new(title)
-                    .size(12.5)
-                    .color(p.text_primary),
-            );
-            if let Some(sub) = subtitle {
-                ui.label(
-                    egui::RichText::new(sub)
-                        .size(10.5)
-                        .color(p.text_muted),
-                );
-            }
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), right_control);
+    ui.push_id(title, |ui| {
+        ui.add_space(7.0);
+        let row_w = ui.available_width().max(120.0);
+        let min_h = if subtitle.is_some() { 36.0 } else { 26.0 };
+        ui.allocate_ui_with_layout(
+            Vec2::new(row_w, min_h),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                right_control(ui);
+                ui.add_space(12.0);
+                let left_w = ui.available_width().max(100.0);
+                if let Some(sub) = subtitle {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(left_w, min_h),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.set_width(left_w);
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(title)
+                                        .size(12.5)
+                                        .color(p.text_primary),
+                                )
+                                .wrap(),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(sub)
+                                        .size(10.5)
+                                        .color(p.text_muted),
+                                )
+                                .wrap(),
+                            );
+                        },
+                    );
+                } else {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(left_w, min_h),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(title)
+                                        .size(12.5)
+                                        .color(p.text_primary),
+                                )
+                                .wrap(),
+                            );
+                        },
+                    );
+                }
+            },
+        );
+        ui.add_space(7.0);
     });
-    ui.add_space(7.0);
 }
 
 pub fn inset_divider(ui: &mut Ui, p: &Palette) {

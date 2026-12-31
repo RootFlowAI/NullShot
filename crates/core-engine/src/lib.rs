@@ -34,6 +34,7 @@ pub enum ToolKind {
     Highlighter,
     Text,
     StepTag,
+    Spotlight,
     FakeMosaic,
     SmartErase,
     SolidRedact,
@@ -158,6 +159,9 @@ pub enum Annotation {
         text_color: [u8; 4],
         radius: f32,
     },
+    Spotlight {
+        rect: PhysicalRect,
+    },
     Redaction(RedactionRegion),
     WatermarkRegion(RegionWatermark),
 }
@@ -165,7 +169,9 @@ pub enum Annotation {
 impl Annotation {
     pub fn bounding_rect(&self) -> PhysicalRect {
         match self {
-            Annotation::Rect { rect, .. } | Annotation::Ellipse { rect, .. } => *rect,
+            Annotation::Rect { rect, .. }
+            | Annotation::Ellipse { rect, .. }
+            | Annotation::Spotlight { rect } => *rect,
             Annotation::Line { start, end, .. } | Annotation::Arrow { start, end, .. } => {
                 let x0 = start.0.min(end.0).floor() as i32;
                 let y0 = start.1.min(end.1).floor() as i32;
@@ -258,7 +264,9 @@ impl Annotation {
         let idx = dx.round() as i32;
         let idy = dy.round() as i32;
         match self {
-            Annotation::Rect { rect, .. } | Annotation::Ellipse { rect, .. } => {
+            Annotation::Rect { rect, .. }
+            | Annotation::Ellipse { rect, .. }
+            | Annotation::Spotlight { rect } => {
                 rect.x += idx;
                 rect.y += idy;
             }
@@ -299,7 +307,9 @@ impl Annotation {
         }
         let old = self.bounding_rect();
         match self {
-            Annotation::Rect { rect, .. } | Annotation::Ellipse { rect, .. } => {
+            Annotation::Rect { rect, .. }
+            | Annotation::Ellipse { rect, .. }
+            | Annotation::Spotlight { rect } => {
                 *rect = new_rect;
             }
             Annotation::Redaction(r) => {
@@ -436,13 +446,28 @@ impl CaptureSession {
     }
 
     /// Removes a specific annotation by index and pushes it to the redo stack.
+    /// If a StepTag is removed, remaining StepTags are cleanly renumbered (1, 2, 3...).
     pub fn remove_annotation(&mut self, idx: usize) -> Option<Annotation> {
         if idx < self.annotations.len() {
             let removed = self.annotations.remove(idx);
+            let was_step = matches!(removed, Annotation::StepTag { .. });
             self.redo_stack.push(removed.clone());
+            if was_step {
+                self.renumber_step_tags();
+            }
             Some(removed)
         } else {
             None
+        }
+    }
+
+    pub fn renumber_step_tags(&mut self) {
+        let mut next = 1u32;
+        for ann in &mut self.annotations {
+            if let Annotation::StepTag { number, .. } = ann {
+                *number = next;
+                next += 1;
+            }
         }
     }
 
@@ -475,11 +500,26 @@ impl CaptureSession {
             }
         }
 
+        // Pass 1.5: Spotlight veil (dims everything outside spotlight rects while keeping focus bright!)
+        let spotlights: Vec<PhysicalRect> = self
+            .annotations
+            .iter()
+            .filter_map(|ann| match ann {
+                Annotation::Spotlight { rect } if !rect.is_empty() => Some(*rect),
+                _ => None,
+            })
+            .collect();
+        if !spotlights.is_empty() {
+            raster::apply_spotlights(&mut full, &spotlights);
+        }
+
         // Pass 2: Rasterize vector annotations
         for ann in &self.annotations {
             if !matches!(
                 ann,
-                Annotation::Redaction(_) | Annotation::WatermarkRegion(_)
+                Annotation::Redaction(_)
+                    | Annotation::WatermarkRegion(_)
+                    | Annotation::Spotlight { .. }
             ) {
                 raster::draw_annotation(&mut full, ann);
             }

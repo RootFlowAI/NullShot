@@ -44,8 +44,8 @@ fn main() -> eframe::Result<()> {
     let cfg = config::AppConfig::load();
     let mut vp = egui::ViewportBuilder::default()
         .with_title("NullShot")
-        .with_inner_size([680.0, 488.0])
-        .with_min_inner_size([620.0, 440.0])
+        .with_inner_size([760.0, 540.0])
+        .with_min_inner_size([690.0, 480.0])
         .with_resizable(true)
         .with_transparent(true)
         .with_fullsize_content_view(true)

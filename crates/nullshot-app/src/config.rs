@@ -21,6 +21,20 @@ impl Default for ImageExportFormat {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OcrCopyAction {
+    KeepOpen,
+    CloseOcrPanel,
+    ExitCapture,
+}
+
+impl Default for OcrCopyAction {
+    fn default() -> Self {
+        Self::ExitCapture
+    }
+}
+
 pub fn default_downloads_dir() -> PathBuf {
     directories::UserDirs::new()
         .and_then(|u| u.download_dir().map(|d| d.to_path_buf()))
@@ -36,6 +50,13 @@ pub fn config_file_path() -> Option<PathBuf> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomWatermarkPreset {
+    pub id: String,
+    pub name: String,
+    pub settings: WatermarkSettings,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub save_dir: PathBuf,
@@ -46,6 +67,7 @@ pub struct AppConfig {
     pub redact_safe_padding_px: i32,
     pub redact_snap_to_ocr: bool,
     pub redact_length_jitter_px: u32,
+    pub custom_redact_keywords: String,
     pub record_format: RecordingFormat,
     pub record_fps: u32,
     pub record_audio: bool,
@@ -59,6 +81,7 @@ pub struct AppConfig {
     pub record_show_keystrokes: bool,
     pub record_countdown_secs: u8,
     pub watermark: WatermarkSettings,
+    pub custom_watermark_presets: Vec<CustomWatermarkPreset>,
     pub beautify: BeautifySettings,
     pub close_to_tray: bool,
     pub start_minimized: bool,
@@ -66,6 +89,7 @@ pub struct AppConfig {
     pub jpeg_quality: u8,
     pub filename_template: String,
     pub max_history_items: usize,
+    pub ocr_copy_action: OcrCopyAction,
     pub hotkeys: HotkeyConfig,
 }
 
@@ -81,6 +105,7 @@ impl Default for AppConfig {
             redact_safe_padding_px: r.safe_padding_px,
             redact_snap_to_ocr: r.snap_to_ocr,
             redact_length_jitter_px: r.length_jitter_px,
+            custom_redact_keywords: String::new(),
             record_format: RecordingFormat::Mp4,
             record_fps: 30,
             record_audio: false,
@@ -94,6 +119,7 @@ impl Default for AppConfig {
             record_show_keystrokes: false,
             record_countdown_secs: 0,
             watermark: WatermarkSettings::default(),
+            custom_watermark_presets: Vec::new(),
             beautify: BeautifySettings::default(),
             close_to_tray: true,
             start_minimized: false,
@@ -101,6 +127,7 @@ impl Default for AppConfig {
             jpeg_quality: 92,
             filename_template: "NullShot_{date}_{time}".into(),
             max_history_items: 50,
+            ocr_copy_action: OcrCopyAction::default(),
             hotkeys: HotkeyConfig::default(),
         }
     }
@@ -200,6 +227,7 @@ impl AppConfig {
             snap_to_ocr: self.redact_snap_to_ocr,
             length_jitter_px: self.redact_length_jitter_px,
             solid_color: [16, 18, 24, 255],
+            custom_keywords: self.custom_redact_keywords.clone(),
         }
     }
 }

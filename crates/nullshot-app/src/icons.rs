@@ -14,6 +14,7 @@ pub enum IconKind {
     Highlighter,
     Text,
     StepTag,
+    Spotlight,
     FakeMosaic,
     SmartErase,
     SolidHatch,
@@ -37,6 +38,10 @@ pub enum IconKind {
     Mic,
     Camera,
     CursorClick,
+    Folder,
+    Trash,
+    Copy,
+    ClickThrough,
 }
 
 fn svg_markup(kind: IconKind) -> &'static str {
@@ -85,6 +90,10 @@ fn svg_markup(kind: IconKind) -> &'static str {
         IconKind::StepTag => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
             <path d="M12.6 3.2A1.8 1.8 0 0 0 11.3 2.7H5a2 2 0 0 0-2 2v6.3c0 .5.2 1 .5 1.3l8.2 8.2a2.2 2.2 0 0 0 3.1 0l5.7-5.7a2.2 2.2 0 0 0 0-3.1z"/>
             <circle cx="7.6" cy="7.6" r="1.1" fill="#FFFFFF" stroke="none"/>
+        </svg>"##,
+        IconKind::Spotlight => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="4" width="18" height="16" rx="2.5" stroke-opacity="0.45"/>
+            <rect x="7" y="8" width="10" height="8" rx="1.5"/>
         </svg>"##,
         IconKind::FakeMosaic => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
             <rect x="4" y="4" width="16" height="16" rx="2"/>
@@ -196,6 +205,24 @@ fn svg_markup(kind: IconKind) -> &'static str {
             <path d="M5.5 4.5 11.2 19l2.4-5.2L19 11.4z"/>
             <path d="M14.2 14.2 19.5 19.5"/>
         </svg>"##,
+        IconKind::Folder => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 6.5A2.5 2.5 0 0 1 5.5 4H9l2 2.5h7.5A2.5 2.5 0 0 1 21 9v8.5a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5z"/>
+        </svg>"##,
+        IconKind::Trash => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3.5 6h17"/>
+            <path d="M8.5 6V4.2A1.2 1.2 0 0 1 9.7 3h4.6a1.2 1.2 0 0 1 1.2 1.2V6"/>
+            <path d="M6 6l1 13.2A2 2 0 0 0 9 21h6a2 2 0 0 0 2-1.8L18 6"/>
+            <line x1="10" y1="10.5" x2="10" y2="16.5"/>
+            <line x1="14" y1="10.5" x2="14" y2="16.5"/>
+        </svg>"##,
+        IconKind::Copy => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="9" y="9" width="11" height="11" rx="2"/>
+            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+        </svg>"##,
+        IconKind::ClickThrough => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" stroke-dasharray="3 2.5"/>
+            <path d="M10 9.5l5.5 3.2-2.4.9-.9 2.4z"/>
+        </svg>"##,
     }
 }
 
@@ -238,6 +265,34 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, kind: IconKind, color: Col
         Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
         color,
     );
+}
+
+/// Crisp Apple-style 26x26 icon-only action button for Hub lists & cards.
+pub fn mac_icon_btn(
+    ui: &mut egui::Ui,
+    kind: IconKind,
+    tooltip: &str,
+    danger: bool,
+    p: &Palette,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(26.0), egui::Sense::click());
+    if resp.hovered() {
+        let bg = if danger {
+            Color32::from_rgba_unmultiplied(235, 64, 52, 24)
+        } else {
+            p.row_hover
+        };
+        ui.painter().rect_filled(rect, egui::CornerRadius::same(6), bg);
+    }
+    let fg = if danger && resp.hovered() {
+        overlay_palette::APPLE_RED
+    } else if resp.hovered() {
+        p.text_primary
+    } else {
+        p.text_secondary
+    };
+    draw_icon(ui.painter(), rect, kind, fg);
+    resp.on_hover_text(tooltip)
 }
 
 /// Delicate minimalist toolbar icon button adapting to macOS Light / Dark mode.

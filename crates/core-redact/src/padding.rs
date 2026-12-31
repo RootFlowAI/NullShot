@@ -87,6 +87,7 @@ mod tests {
             text: "sk-secret-key".into(),
             rect: PhysicalRect::new(100, 50, 120, 20),
             confidence: 0.99,
+            spans: Vec::new(),
         }];
         // User drew slightly too tight vertically & covered >75% horizontally
         let drawn = PhysicalRect::new(105, 54, 110, 12);
@@ -101,16 +102,19 @@ mod tests {
                 text: "Line above should NEVER be touched".into(),
                 rect: PhysicalRect::new(20, 20, 400, 22),
                 confidence: 0.99,
+                spans: Vec::new(),
             },
             OcrTextBlock {
                 text: "Prefix SECRET_123 Suffix on a very long line".into(),
                 rect: PhysicalRect::new(20, 44, 500, 22),
                 confidence: 0.99,
+                spans: Vec::new(),
             },
             OcrTextBlock {
                 text: "Line below should NEVER be touched".into(),
                 rect: PhysicalRect::new(20, 68, 400, 22),
                 confidence: 0.99,
+                spans: Vec::new(),
             },
         ];
         // User boxes ONLY a small word in the middle of line 2 (grazing 2px into line 1 & line 3)

@@ -136,6 +136,8 @@ NsRecordingStatus ns_gif_recording_status(void);
 void ns_enhance_overlay_windows(void);
 void ns_enhance_overlay_windows_for_display(uint32_t display_id);
 void ns_activate_app(void);
+void ns_save_previous_front_app(void);
+void ns_restore_previous_front_app(void);
 void ns_show_main_window(void);
 void ns_set_dock_icon_visible(bool visible);
 bool ns_is_launch_at_login(void);

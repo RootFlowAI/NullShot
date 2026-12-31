@@ -161,6 +161,8 @@ mod ffi {
         pub fn ns_enhance_overlay_windows();
         pub fn ns_enhance_overlay_windows_for_display(display_id: u32);
         pub fn ns_activate_app();
+        pub fn ns_save_previous_front_app();
+        pub fn ns_restore_previous_front_app();
         pub fn ns_show_main_window();
         pub fn ns_set_dock_icon_visible(visible: bool);
         pub fn ns_is_launch_at_login() -> bool;
@@ -424,6 +426,12 @@ impl PlatformBackend for MacOsPlatform {
                 b.rect.y *= factor as i32;
                 b.rect.width *= factor;
                 b.rect.height *= factor;
+                for s in &mut b.spans {
+                    s.rect.x *= factor as i32;
+                    s.rect.y *= factor as i32;
+                    s.rect.width *= factor;
+                    s.rect.height *= factor;
+                }
             }
         }
         Ok(blocks)
@@ -454,6 +462,12 @@ impl PlatformBackend for MacOsPlatform {
                 b.rect.y *= factor as i32;
                 b.rect.width *= factor;
                 b.rect.height *= factor;
+                for s in &mut b.spans {
+                    s.rect.x *= factor as i32;
+                    s.rect.y *= factor as i32;
+                    s.rect.width *= factor;
+                    s.rect.height *= factor;
+                }
             }
         }
         Ok(blocks)
@@ -747,6 +761,14 @@ impl PlatformBackend for MacOsPlatform {
 
     fn activate_app(&self) {
         unsafe { ffi::ns_activate_app() };
+    }
+
+    fn save_previous_front_app(&self) {
+        unsafe { ffi::ns_save_previous_front_app() };
+    }
+
+    fn restore_previous_front_app(&self) {
+        unsafe { ffi::ns_restore_previous_front_app() };
     }
 
     fn show_main_window(&self) {

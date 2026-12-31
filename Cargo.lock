@@ -755,7 +755,7 @@ dependencies = [
 
 [[package]]
 name = "core-engine"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "ab_glyph",
  "core-redact",
@@ -811,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "core-redact"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "platform-api",
  "rand",
@@ -822,7 +822,7 @@ dependencies = [
 
 [[package]]
 name = "core-stitch"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "platform-api",
  "rayon",
@@ -831,7 +831,7 @@ dependencies = [
 
 [[package]]
 name = "core-watermark"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "ab_glyph",
  "chrono",
@@ -2575,7 +2575,7 @@ dependencies = [
 
 [[package]]
 name = "nullshot-app"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "core-engine",
@@ -3201,7 +3201,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "platform-api"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "serde",
  "thiserror 2.0.27",
@@ -3209,7 +3209,7 @@ dependencies = [
 
 [[package]]
 name = "platform-macos"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "cc",
  "core-engine",
@@ -3222,7 +3222,7 @@ dependencies = [
 
 [[package]]
 name = "platform-windows"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "platform-api",
 ]

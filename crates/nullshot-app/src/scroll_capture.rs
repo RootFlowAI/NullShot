@@ -31,6 +31,7 @@ pub struct ActiveScrollSession {
     stats: Arc<Mutex<ScrollHudStats>>,
     result: Arc<Mutex<Option<RgbaImage>>>,
     worker: Option<thread::JoinHandle<()>>,
+    scroll_worker: Option<thread::JoinHandle<()>>,
 }
 
 impl ActiveScrollSession {
@@ -84,19 +85,54 @@ impl ActiveScrollSession {
         let stats_c = stats.clone();
         let result_c = result.clone();
 
+        // Dedicated 60Hz continuous smooth-scroll ticker (completely decoupled from capture & stitching
+        // so the target page glides like silk with ZERO stop-and-go pauses!).
+        let scroll_stop = stop_flag.clone();
+        let scroll_auto = auto_scroll_flag.clone();
+        let scroll_stats = stats.clone();
+        let scroll_plat = platform.clone();
+        let scroll_cx = global_x + logical_w * 0.5;
+        let scroll_cy = global_y + logical_h * 0.5;
+        let scroll_worker = thread::spawn(move || {
+            let mut next_tick = std::time::Instant::now();
+            while !scroll_stop.load(Ordering::Relaxed) {
+                if scroll_auto.load(Ordering::Acquire) {
+                    if scroll_plat.inject_scroll(scroll_cx, scroll_cy, -7).is_err() {
+                        scroll_auto.store(false, Ordering::Relaxed);
+                        if let Ok(mut s) = scroll_stats.lock() {
+                            s.last_status = t(
+                                "需要辅助功能权限才能自动滚动（也可手动滚轮）",
+                                "Accessibility permission required for auto-scroll (or scroll manually)",
+                            )
+                            .into();
+                        }
+                        thread::sleep(Duration::from_millis(80));
+                        next_tick = std::time::Instant::now();
+                        continue;
+                    }
+                    next_tick += Duration::from_millis(16); // smooth 60fps (~437 px/s)
+                    let now = std::time::Instant::now();
+                    if next_tick > now {
+                        thread::sleep(next_tick - now);
+                    } else {
+                        next_tick = now;
+                    }
+                } else {
+                    thread::sleep(Duration::from_millis(35));
+                    next_tick = std::time::Instant::now();
+                }
+            }
+        });
+
         let worker = thread::spawn(move || {
             let mut stitcher = ScrollStitcher::new(first, StitchConfig::default());
             let mut idle_ticks = 0u32;
 
             while !stop_c.load(Ordering::Relaxed) {
-                if auto_c.load(Ordering::Relaxed) {
-                    let cx = global_x + logical_w * 0.5;
-                    let cy = global_y + logical_h * 0.5;
-                    let _ = platform.inject_scroll(cx, cy, -5);
-                    thread::sleep(Duration::from_millis(160));
-                } else {
-                    thread::sleep(Duration::from_millis(90));
+                if !auto_c.load(Ordering::Relaxed) {
+                    idle_ticks = 0;
                 }
+                thread::sleep(Duration::from_millis(85));
 
                 if stop_c.load(Ordering::Relaxed) {
                     break;
@@ -127,7 +163,7 @@ impl ActiveScrollSession {
                         StitchEvent::NoMovement => {
                             if auto_c.load(Ordering::Relaxed) {
                                 idle_ticks += 1;
-                                if idle_ticks >= 6 {
+                                if idle_ticks >= 11 {
                                     auto_c.store(false, Ordering::Relaxed);
                                     if let Ok(mut s) = stats_c.lock() {
                                         s.last_status = t(
@@ -173,12 +209,36 @@ impl ActiveScrollSession {
             stats,
             result,
             worker: Some(worker),
+            scroll_worker: Some(scroll_worker),
         })
     }
 
-    pub fn toggle_auto_scroll(&self) -> bool {
+    pub fn toggle_auto_scroll(&self, platform: &Arc<dyn PlatformBackend>) -> bool {
         let next = !self.auto_scroll_flag.load(Ordering::Relaxed);
-        self.auto_scroll_flag.store(next, Ordering::Relaxed);
+        if next && !platform.check_accessibility_permission() {
+            platform.request_accessibility_permission();
+            if let Ok(mut s) = self.stats.lock() {
+                s.last_status = t(
+                    "请先授予辅助功能权限（已弹窗）· 也可手动滚轮",
+                    "Grant Accessibility permission to auto-scroll (or scroll manually)",
+                )
+                .into();
+            }
+            return false;
+        }
+        if let Ok(mut s) = self.stats.lock() {
+            s.last_status = if next {
+                t("自动滚动中 · 鼠标移回此栏即可暂停/完成", "Auto-scrolling · Hover HUD to pause/finish").into()
+            } else {
+                t("已暂停自动滚动 · 可手动滚轮继续拼接", "Auto-scroll paused · Scroll manually to continue").into()
+            };
+        }
+        if next && self.native_mode {
+            // Sync HUD BEFORE enabling worker flag so gScrollNeedInitialWarp is armed first!
+            let s = self.stats.lock().unwrap().clone();
+            platform.update_native_scroll_hud(s.width, s.total_height, s.frames_appended, &s.last_status, true);
+        }
+        self.auto_scroll_flag.store(next, Ordering::Release);
         next
     }
 
@@ -210,6 +270,9 @@ impl ActiveScrollSession {
 
     pub fn finish_and_take(mut self) -> Option<RgbaImage> {
         self.stop_flag.store(true, Ordering::Relaxed);
+        if let Some(sw) = self.scroll_worker.take() {
+            let _ = sw.join();
+        }
         if let Some(w) = self.worker.take() {
             let _ = w.join();
         }
@@ -218,6 +281,9 @@ impl ActiveScrollSession {
 
     pub fn cancel(mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
+        if let Some(sw) = self.scroll_worker.take() {
+            let _ = sw.join();
+        }
         if let Some(w) = self.worker.take() {
             let _ = w.join();
         }

@@ -195,11 +195,24 @@ pub struct WindowInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OcrWordSpan {
+    /// Start offset in UTF-16 code units within `OcrTextBlock::text`.
+    pub start_utf16: usize,
+    /// Exclusive end offset in UTF-16 code units within `OcrTextBlock::text`.
+    pub end_utf16: usize,
+    /// Exact bounding box in image physical pixel coordinates (top-left origin).
+    pub rect: PhysicalRect,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OcrTextBlock {
     pub text: String,
     /// Bounding box in image physical pixel coordinates (top-left origin).
     pub rect: PhysicalRect,
     pub confidence: f32,
+    /// Optional word/token-level sub-boxes for surgical word-precise redaction.
+    #[serde(default)]
+    pub spans: Vec<OcrWordSpan>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -368,6 +381,14 @@ pub trait PlatformBackend: Send + Sync {
 
     /// Brings the application to the foreground when triggered via global hotkey or menu bar tray.
     fn activate_app(&self) {}
+
+    /// Records the currently frontmost external application (if not NullShot) before opening
+    /// a capture overlay so the Hub window never jumps in front and focus can return seamlessly.
+    fn save_previous_front_app(&self) {}
+
+    /// Returns focus to the previously active external application after a capture overlay closes,
+    /// keeping any open Hub/settings window tucked behind instead of popping up.
+    fn restore_previous_front_app(&self) {}
 
     /// Restores and brings the main non-borderless window to front (handles hidden/minimized states).
     fn show_main_window(&self) {}

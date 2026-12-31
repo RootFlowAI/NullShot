@@ -324,7 +324,7 @@ pub fn show_pin_window(
                                 PinTool::Redact
                             };
                         }
-                        if pin_micro_icon(ui, IconKind::Confirm, false, t("复制贴图", "Copy pin")) {
+                        if pin_micro_icon(ui, IconKind::Copy, false, t("复制贴图", "Copy pin")) {
                             if let Ok(png) = export_clean_png(&pin.image) {
                                 let _ = platform.copy_image_to_clipboard(&png);
                                 pin.status_hint = Some(t("已复制", "Copied").into());
@@ -388,29 +388,15 @@ pub fn show_pin_window(
                                 1.0
                             };
                         }
-                        let (pt_r, pt_resp) =
-                            ui.allocate_exact_size(Vec2::new(30.0, 22.0), Sense::click());
-                        if pt_resp.hovered() {
-                            ui.painter().rect_filled(
-                                pt_r,
-                                6.0,
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 20),
-                            );
-                        }
-                        ui.painter().text(
-                            pt_r.center(),
-                            egui::Align2::CENTER_CENTER,
-                            t("穿透", "Pass"),
-                            FontId::proportional(10.0),
-                            overlay_palette::TEXT_LIGHT_SECONDARY,
-                        );
-                        if pt_resp
-                            .on_hover_text(t(
-                                "开启鼠标穿透（可在主界面或重启恢复）",
+                        if pin_micro_icon(
+                            ui,
+                            IconKind::ClickThrough,
+                            pin.click_through,
+                            t(
+                                "开启鼠标穿透（可在主界面恢复）",
                                 "Enable click-through (restore from main window)",
-                            ))
-                            .clicked()
-                        {
+                            ),
+                        ) {
                             pin.click_through = true;
                             pin.opacity = pin.opacity.min(0.65);
                             platform.set_pin_window_click_through(&title, true);

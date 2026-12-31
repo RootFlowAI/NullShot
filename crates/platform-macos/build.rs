@@ -2,10 +2,15 @@ fn main() {
     #[cfg(target_os = "macos")]
     {
         println!("cargo:rerun-if-changed=src/native/macos_bridge.h");
-        println!("cargo:rerun-if-changed=src/native/macos_bridge.m");
+        println!("cargo:rerun-if-changed=src/native/bridge_internal.h");
+        println!("cargo:rerun-if-changed=src/native/bridge_capture_ocr.m");
+        println!("cargo:rerun-if-changed=src/native/bridge_recording.m");
+        println!("cargo:rerun-if-changed=src/native/bridge_panels.m");
 
         cc::Build::new()
-            .file("src/native/macos_bridge.m")
+            .file("src/native/bridge_capture_ocr.m")
+            .file("src/native/bridge_recording.m")
+            .file("src/native/bridge_panels.m")
             .flag("-fobjc-arc")
             .flag("-fmodules")
             .flag("-Wno-deprecated-declarations")

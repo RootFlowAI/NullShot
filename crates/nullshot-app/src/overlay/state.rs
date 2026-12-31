@@ -1,0 +1,941 @@
+use super::*;
+
+impl CaptureOverlayState {
+    /// Opens an instant selection overlay (freezes pre-focus backdrop for Standard/QuickOcr so
+    /// dropdown menus never close; stays 100% live transparent for Record/ScrollCapture).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_live_selector(
+        session_seq: u64,
+        display: DisplayInfo,
+        all_displays: Vec<DisplayInfo>,
+        windows: Vec<WindowInfo>,
+        intent: CaptureIntent,
+        frozen_backdrop: Option<RgbaImage>,
+        display_backdrops: HashMap<u32, RgbaImage>,
+        default_redact: RedactionUiSettings,
+        default_watermark: WatermarkSettings,
+        custom_watermark_presets: Vec<CustomWatermarkPreset>,
+        default_beautify: BeautifySettings,
+        mut default_record: RecordSetupSettings,
+        save_dir: std::path::PathBuf,
+        export_format: ImageExportFormat,
+        jpeg_quality: u8,
+        filename_template: String,
+        ocr_copy_action: OcrCopyAction,
+    ) -> Self {
+        let record_format_choice = match intent {
+            CaptureIntent::Record(fmt) => {
+                default_record.format = fmt;
+                fmt
+            }
+            _ => default_record.format,
+        };
+        let mut watermark = default_watermark;
+        watermark.visible_enabled = watermark.auto_visible_on_capture;
+        Self {
+            viewport_id: ViewportId::from_hash_of(format!("nullshot_capture_overlay_{session_seq}")),
+            display,
+            all_displays,
+            windows,
+            session: None,
+            is_standalone_image: false,
+            editor_zoom: 0.0,
+            editor_pan: Vec2::ZERO,
+            standalone_crop: None,
+            intent,
+            selection: None,
+            capture_origin_rect: None,
+            hovered_target: None,
+            last_ax_probe: Instant::now() - Duration::from_secs(1),
+            last_ax_pos: None,
+            cached_ax_rect: None,
+            ax_rx: None,
+            ax_in_flight: false,
+            active_tool: ToolKind::Select,
+            stroke_color: [239, 68, 68, 255],
+            stroke_width: 3.5,
+            redact_settings: default_redact,
+            pending_text: String::new(),
+            pending_text_pos: None,
+            editing_text_index: None,
+            freehand_pts: Vec::new(),
+            live_drag_end: None,
+            drag_mode: DragMode::None,
+            texture: None,
+            redaction_patches: HashMap::new(),
+            toolbar_drag_offset: Vec2::ZERO,
+            capture_gen: 0,
+            cached_full_ocr: false,
+            speculative_ocr_in_flight: false,
+            pending_full_ocr_ui: None,
+            cached_fast_blocks: Vec::new(),
+            ocr_rx: None,
+            busy_status: None,
+            show_ocr_panel: false,
+            ocr_text_joined: String::new(),
+            ocr_copy_action,
+            pending_copied_text_exit: None,
+            ocr_panel_drag_offset: Vec2::ZERO,
+            ocr_panel_rect: None,
+            ocr_copied_at: None,
+            barcode_summary: None,
+            toast: None,
+            record_format_choice,
+            record_setup: default_record,
+            record_setup_mode: false,
+            record_setup_menu: RecordSetupMenu::None,
+            available_mics: Vec::new(),
+            available_cameras: Vec::new(),
+            devices_loaded: false,
+            save_dir,
+            watermark,
+            custom_watermark_presets,
+            show_watermark_panel: false,
+            wm_preview_tex: None,
+            wm_preview_hash: 0,
+            beautify: default_beautify,
+            show_beautify_panel: false,
+            export_format,
+            jpeg_quality,
+            filename_template,
+            selected_annotation: None,
+            frozen_backdrop,
+            frozen_backdrop_tex: None,
+            display_backdrops,
+            last_display_poll: Instant::now(),
+            loupe_snapshot: None,
+            loupe_rx: None,
+            loupe_rgb_mode: false,
+            window_enhanced: false,
+        }
+    }
+
+    pub fn start_background_loupe_snapshot(
+        &mut self,
+        platform: &Arc<dyn PlatformBackend>,
+        ctx: &egui::Context,
+    ) {
+        if self.is_standalone_image
+            || self.frozen_backdrop.is_some()
+            || self.loupe_snapshot.is_some()
+            || self.loupe_rx.is_some()
+        {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.loupe_rx = Some(rx);
+        let plat = platform.clone();
+        let disp_id = self.display.id;
+        let ctx_c = ctx.clone();
+        thread::spawn(move || {
+            if let Ok(img) = plat.capture_display(disp_id) {
+                let _ = tx.send(img);
+                ctx_c.request_repaint();
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_stitched_editor(
+        session_seq: u64,
+        display: DisplayInfo,
+        stitched_image: RgbaImage,
+        default_redact: RedactionUiSettings,
+        default_watermark: WatermarkSettings,
+        custom_watermark_presets: Vec<CustomWatermarkPreset>,
+        default_beautify: BeautifySettings,
+        default_record: RecordSetupSettings,
+        save_dir: std::path::PathBuf,
+        export_format: ImageExportFormat,
+        jpeg_quality: u8,
+        filename_template: String,
+        ocr_copy_action: OcrCopyAction,
+    ) -> Self {
+        let mut s = Self::new_live_selector(
+            session_seq,
+            display.clone(),
+            vec![display],
+            Vec::new(),
+            CaptureIntent::Standard,
+            None,
+            HashMap::new(),
+            default_redact,
+            default_watermark,
+            custom_watermark_presets,
+            default_beautify,
+            default_record,
+            save_dir,
+            export_format,
+            jpeg_quality,
+            filename_template,
+            ocr_copy_action,
+        );
+        let full_crop = PhysicalRect::new(0, 0, stitched_image.width, stitched_image.height);
+        let mut session = CaptureSession::new(stitched_image);
+        session.watermark = s.watermark.clone();
+        session.beautify = s.beautify.clone();
+        s.session = Some(session);
+        s.is_standalone_image = true;
+        s.standalone_crop = Some(full_crop);
+        s.editor_zoom = 0.0;
+        s.editor_pan = Vec2::ZERO;
+        s.toast = None;
+        s
+    }
+
+    /// Captures ONLY the exact selected region (`sel` in viewport-local logical points),
+    /// compensating for the actual OS window origin (`win_origin`) so coordinates are 0.0px exact
+    /// even across notched MacBook Pro displays and multi-monitor setups.
+    pub(super) fn capture_selected_region(
+        &mut self,
+        platform: &Arc<dyn PlatformBackend>,
+        sel: Rect,
+        win_origin: Pos2,
+    ) -> bool {
+        if sel.width() < 4.0 || sel.height() < 4.0 {
+            return false;
+        }
+        let disp_x = (win_origin.x - self.display.logical_x) + sel.left();
+        let disp_y = (win_origin.y - self.display.logical_y) + sel.top();
+        let captured: Result<RgbaImage, String> = if let Some(backdrop) = &self.frozen_backdrop {
+            let sx = if self.display.logical_width > 0.0 {
+                backdrop.width as f32 / self.display.logical_width
+            } else {
+                backdrop.scale().max(1.0)
+            };
+            let sy = if self.display.logical_height > 0.0 {
+                backdrop.height as f32 / self.display.logical_height
+            } else {
+                backdrop.scale().max(1.0)
+            };
+            let px = (disp_x * sx)
+                .round()
+                .clamp(0.0, backdrop.width.saturating_sub(1) as f32) as i32;
+            let py = (disp_y * sy)
+                .round()
+                .clamp(0.0, backdrop.height.saturating_sub(1) as f32) as i32;
+            let pw = (sel.width() * sx).round().max(1.0) as u32;
+            let ph = (sel.height() * sy).round().max(1.0) as u32;
+            Ok(backdrop.crop(PhysicalRect::new(px, py, pw, ph)))
+        } else {
+            platform
+                .capture_region(
+                    self.display.id,
+                    disp_x,
+                    disp_y,
+                    sel.width(),
+                    sel.height(),
+                )
+                .map_err(|e| e.to_string())
+        };
+        match captured {
+            Ok(img) => {
+                let win_label = self
+                    .hovered_target
+                    .as_ref()
+                    .map(|t| t.label.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "NullShot".into());
+                let mut session = CaptureSession::new(img);
+                session.watermark = self.watermark.clone();
+                session.beautify = self.beautify.clone();
+                session.watermark_ctx = WatermarkContext::new(
+                    win_label,
+                    session.base_image.width,
+                    session.base_image.height,
+                    session.base_image.scale(),
+                );
+                self.session = Some(session);
+                self.capture_origin_rect = Some(sel);
+                self.selection = Some(sel);
+                self.texture = None;
+                self.wm_preview_tex = None;
+                self.wm_preview_hash = 0;
+                self.redaction_patches.clear();
+                self.capture_gen = self.capture_gen.wrapping_add(1);
+                self.cached_full_ocr = false;
+                self.speculative_ocr_in_flight = false;
+                self.pending_full_ocr_ui = None;
+                self.cached_fast_blocks.clear();
+                self.ocr_rx = None;
+                self.busy_status = None;
+                self.show_ocr_panel = false;
+                self.ocr_text_joined.clear();
+                self.ocr_panel_drag_offset = Vec2::ZERO;
+                self.ocr_panel_rect = None;
+                self.ocr_copied_at = None;
+                true
+            }
+            Err(e) => {
+                self.toast = Some(format!("{}: {e}", t("区域抓图失败", "Region capture failed")));
+                false
+            }
+        }
+    }
+
+    /// Central safe canvas area in standalone editor mode (clear of macOS notch/menu bar & bottom dock bars).
+    pub(super) fn standalone_stage_rect(viewport_rect: Rect) -> Rect {
+        Rect::from_min_max(
+            Pos2::new(viewport_rect.left() + 18.0, viewport_rect.top() + 46.0),
+            Pos2::new(
+                (viewport_rect.right() - 28.0).max(viewport_rect.left() + 120.0),
+                (viewport_rect.bottom() - 102.0).max(viewport_rect.top() + 180.0),
+            ),
+        )
+    }
+
+    pub(super) fn standalone_natural_size(&self) -> Vec2 {
+        let Some(session) = &self.session else {
+            return Vec2::new(100.0, 100.0);
+        };
+        let scale = session.base_image.scale().max(1.0);
+        Vec2::new(
+            (session.base_image.width as f32 / scale).max(1.0),
+            (session.base_image.height as f32 / scale).max(1.0),
+        )
+    }
+
+    pub(super) fn standalone_fit_all_zoom(&self, stage: Rect) -> f32 {
+        let nat = self.standalone_natural_size();
+        let avail_w = (stage.width() - 32.0).max(80.0);
+        let avail_h = (stage.height() - 24.0).max(80.0);
+        (avail_w / nat.x).min(avail_h / nat.y).clamp(0.12, 1.0)
+    }
+
+    pub(super) fn standalone_fit_width_zoom(&self, stage: Rect) -> f32 {
+        let nat = self.standalone_natural_size();
+        let avail_w = (stage.width() * 0.78).max(120.0);
+        (avail_w / nat.x).clamp(0.30, 1.0)
+    }
+
+    pub(super) fn clamp_standalone_pan(&mut self, viewport_rect: Rect) {
+        let stage = Self::standalone_stage_rect(viewport_rect);
+        let disp = self.standalone_natural_size() * self.editor_zoom.max(0.1);
+        let pad_x = 24.0;
+        let pad_y = 18.0;
+        if disp.x <= stage.width() - pad_x * 2.0 {
+            self.editor_pan.x = 0.0;
+        } else {
+            let max_x = (disp.x - stage.width()) * 0.5 + pad_x;
+            self.editor_pan.x = self.editor_pan.x.clamp(-max_x, max_x);
+        }
+        if disp.y <= stage.height() - pad_y * 2.0 {
+            self.editor_pan.y = 0.0;
+        } else {
+            let max_y = (disp.y - stage.height()) * 0.5 + pad_y;
+            self.editor_pan.y = self.editor_pan.y.clamp(-max_y, max_y);
+        }
+    }
+
+    pub(super) fn init_standalone_view_if_needed(&mut self, viewport_rect: Rect) {
+        if !self.is_standalone_image || self.session.is_none() {
+            return;
+        }
+        let stage = Self::standalone_stage_rect(viewport_rect);
+        if self.editor_zoom <= 0.0 {
+            let nat = self.standalone_natural_size();
+            let fit_all = self.standalone_fit_all_zoom(stage);
+            let fit_w = self.standalone_fit_width_zoom(stage);
+            // Tall / scrolling screenshots open at crisp readable width, scrolled cleanly to top!
+            if nat.y > stage.height() * 1.12 {
+                self.editor_zoom = fit_w.max(fit_all).clamp(0.35, 1.0);
+                let disp_h = nat.y * self.editor_zoom;
+                self.editor_pan = Vec2::new(
+                    0.0,
+                    (stage.top() + 14.0 + disp_h * 0.5) - stage.center().y,
+                );
+            } else {
+                self.editor_zoom = fit_all;
+                self.editor_pan = Vec2::ZERO;
+            }
+        }
+        self.clamp_standalone_pan(viewport_rect);
+        self.sync_standalone_selection(viewport_rect);
+    }
+
+    pub(super) fn standalone_set_zoom_at(&mut self, new_zoom: f32, anchor: Pos2, viewport_rect: Rect) {
+        let stage = Self::standalone_stage_rect(viewport_rect);
+        let old_zoom = self.editor_zoom.max(0.1);
+        let clamped = new_zoom.clamp(0.12, 4.0);
+        if (clamped - old_zoom).abs() < 0.0005 {
+            return;
+        }
+        let ratio = clamped / old_zoom;
+        let rel = anchor - stage.center();
+        self.editor_pan = rel - (rel - self.editor_pan) * ratio;
+        self.editor_zoom = clamped;
+        self.clamp_standalone_pan(viewport_rect);
+        self.sync_standalone_selection(viewport_rect);
+    }
+
+    pub(super) fn sync_standalone_selection(&mut self, viewport_rect: Rect) {
+        if !self.is_standalone_image {
+            return;
+        }
+        let Some(img_rect) = self.active_image_rect(viewport_rect) else {
+            return;
+        };
+        let Some(session) = &self.session else {
+            return;
+        };
+        let crop = self
+            .standalone_crop
+            .unwrap_or_else(|| PhysicalRect::new(0, 0, session.base_image.width, session.base_image.height))
+            .clamp_to(session.base_image.width, session.base_image.height);
+        self.standalone_crop = Some(crop);
+        let p0 = self.img_to_ui(crop.x as f32, crop.y as f32, img_rect);
+        let p1 = self.img_to_ui(crop.right() as f32, crop.bottom() as f32, img_rect);
+        self.selection = Some(Rect::from_two_pos(p0, p1));
+    }
+
+    /// On-screen UI rect of the full locked `session.base_image` (used for 1:1 coordinate mapping).
+    pub(super) fn active_image_rect(&self, viewport_rect: Rect) -> Option<Rect> {
+        let _session = self.session.as_ref()?;
+        if !self.is_standalone_image {
+            return self.capture_origin_rect.or(self.selection);
+        }
+        let stage = Self::standalone_stage_rect(viewport_rect);
+        let zoom = if self.editor_zoom > 0.0 {
+            self.editor_zoom
+        } else {
+            self.standalone_fit_all_zoom(stage)
+        };
+        let disp = self.standalone_natural_size() * zoom;
+        Some(Rect::from_center_size(stage.center() + self.editor_pan, disp))
+    }
+
+    pub(super) fn current_crop_physical(&self, img_rect: Rect) -> PhysicalRect {
+        let Some(session) = &self.session else {
+            return PhysicalRect::default();
+        };
+        if self.is_standalone_image {
+            if let Some(crop) = self.standalone_crop {
+                return crop.clamp_to(session.base_image.width, session.base_image.height);
+            }
+        }
+        let Some(sel) = self.selection else {
+            return PhysicalRect::new(0, 0, session.base_image.width, session.base_image.height);
+        };
+        let (x0, y0) = self.ui_to_img(sel.min, img_rect);
+        let (x1, y1) = self.ui_to_img(sel.max, img_rect);
+        let rx = x0.min(x1).round() as i32;
+        let ry = y0.min(y1).round() as i32;
+        let rw = (x1 - x0).abs().round().max(1.0) as u32;
+        let rh = (y1 - y0).abs().round().max(1.0) as u32;
+        PhysicalRect::new(rx, ry, rw, rh)
+            .clamp_to(session.base_image.width, session.base_image.height)
+    }
+
+    pub(super) fn ui_to_img(&self, pos: Pos2, img_rect: Rect) -> (f32, f32) {
+        let Some(session) = &self.session else {
+            return (0.0, 0.0);
+        };
+        let u = ((pos.x - img_rect.left()) / img_rect.width().max(1.0)).clamp(0.0, 1.0);
+        let v = ((pos.y - img_rect.top()) / img_rect.height().max(1.0)).clamp(0.0, 1.0);
+        (
+            u * session.base_image.width as f32,
+            v * session.base_image.height as f32,
+        )
+    }
+
+    pub(super) fn img_to_ui(&self, x: f32, y: f32, img_rect: Rect) -> Pos2 {
+        let Some(session) = &self.session else {
+            return img_rect.min;
+        };
+        let u = x / session.base_image.width.max(1) as f32;
+        let v = y / session.base_image.height.max(1) as f32;
+        Pos2::new(
+            img_rect.left() + u * img_rect.width(),
+            img_rect.top() + v * img_rect.height(),
+        )
+    }
+
+    pub(super) fn update_hover_snap(
+        &mut self,
+        platform: &Arc<dyn PlatformBackend>,
+        pos: Pos2,
+        win_origin: Pos2,
+        viewport_rect: Rect,
+    ) {
+        let global_x = win_origin.x + pos.x;
+        let global_y = win_origin.y + pos.y;
+
+        // 1. Find top-most OS window under cursor
+        let win_match = self
+            .windows
+            .iter()
+            .find(|w| {
+                global_x >= w.logical_x
+                    && global_x <= w.logical_x + w.logical_width
+                    && global_y >= w.logical_y
+                    && global_y <= w.logical_y + w.logical_height
+            })
+            .map(|w| {
+                let r = Rect::from_min_size(
+                    Pos2::new(w.logical_x - win_origin.x, w.logical_y - win_origin.y),
+                    Vec2::new(w.logical_width, w.logical_height),
+                )
+                .intersect(viewport_rect);
+                let label = if !w.app_name.is_empty() {
+                    w.app_name.clone()
+                } else {
+                    w.title.clone()
+                };
+                SnapTarget { rect: r, label }
+            });
+
+        // 2. Non-blocking UI-element probe via Accessibility API (runs off the UI thread so cursor & drag stay 120fps!)
+        if let Some(rx) = &self.ax_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.ax_in_flight = false;
+                self.ax_rx = None;
+                self.cached_ax_rect = res
+                    .map(|(x, y, w, h)| {
+                        Rect::from_min_size(
+                            Pos2::new(x - win_origin.x, y - win_origin.y),
+                            Vec2::new(w, h),
+                        )
+                        .intersect(viewport_rect)
+                    })
+                    .filter(|r| r.width() >= 36.0 && r.height() >= 24.0);
+            }
+        }
+        let moved = self.last_ax_pos.is_none_or(|p| p.distance(pos) > 5.0);
+        if moved && !self.ax_in_flight && self.last_ax_probe.elapsed() >= Duration::from_millis(75) {
+            self.last_ax_probe = Instant::now();
+            self.last_ax_pos = Some(pos);
+            self.ax_in_flight = true;
+            let (tx, rx) = mpsc::channel();
+            self.ax_rx = Some(rx);
+            let plat = platform.clone();
+            thread::spawn(move || {
+                let r = plat.element_rect_at(global_x, global_y);
+                let _ = tx.send(r);
+            });
+        }
+
+        // Prefer a sensible UI element inside the hovered window if it's cleanly smaller than the whole window
+        if let Some(ax_r) = self.cached_ax_rect {
+            if let Some(win) = &win_match {
+                let ax_area = ax_r.width() * ax_r.height();
+                let win_area = (win.rect.width() * win.rect.height()).max(1.0);
+                if ax_area > 1200.0 && ax_area < win_area * 0.92 {
+                    self.hovered_target = Some(SnapTarget {
+                        rect: ax_r,
+                        label: win.label.clone(),
+                    });
+                    return;
+                }
+            }
+        }
+
+        self.hovered_target = win_match;
+    }
+
+    /// Formats OCR blocks (filtered to active crop if resized) into clean top-to-bottom text.
+    pub(super) fn format_ocr_text_for_crop(&self, viewport_rect: Rect) -> (String, usize) {
+        let Some(session) = &self.session else {
+            return (String::new(), 0);
+        };
+        let crop = self
+            .active_image_rect(viewport_rect)
+            .map(|r| self.current_crop_physical(r));
+
+        let mut lines: Vec<&OcrTextBlock> = session
+            .ocr_blocks
+            .iter()
+            .filter(|b| {
+                if let Some(c) = crop {
+                    let cx = b.rect.x + (b.rect.width as i32) / 2;
+                    let cy = b.rect.y + (b.rect.height as i32) / 2;
+                    cx >= c.x && cx <= c.right() && cy >= c.y && cy <= c.bottom()
+                } else {
+                    true
+                }
+            })
+            .collect();
+        lines.sort_by_key(|b| (b.rect.y / 12, b.rect.x));
+        let count = lines.len();
+        let joined = lines
+            .into_iter()
+            .map(|b| b.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        (joined, count)
+    }
+
+    /// Quietly runs Apple Vision OCR on the Neural Engine right after selection finishes,
+    /// while the user moves their mouse toward the toolbar -> 0 ms instant OCR & Auto-Redact!
+    pub(super) fn start_speculative_ocr(
+        &mut self,
+        platform: &Arc<dyn PlatformBackend>,
+        vp_ctx: &egui::Context,
+    ) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        let px_count = (session.base_image.width as u64) * (session.base_image.height as u64);
+        if self.cached_full_ocr || self.ocr_rx.is_some() || px_count == 0 || px_count > 6_000_000 {
+            return;
+        }
+        let img = session.base_image.clone();
+        let platform_c = platform.clone();
+        let ctx_c = vp_ctx.clone();
+        let capture_gen = self.capture_gen;
+        let (tx, rx) = mpsc::channel();
+        self.ocr_rx = Some(rx);
+        self.speculative_ocr_in_flight = true;
+
+        thread::spawn(move || {
+            let blocks = platform_c.recognize_text(&img).unwrap_or_default();
+            let _ = tx.send(AsyncOcrResult::FullOcr {
+                capture_gen,
+                blocks,
+                speculative: true,
+                auto_copy: false,
+            });
+            ctx_c.request_repaint();
+        });
+    }
+
+    pub(super) fn trigger_async_full_ocr(
+        &mut self,
+        platform: &Arc<dyn PlatformBackend>,
+        vp_ctx: &egui::Context,
+        viewport_rect: Rect,
+        auto_copy: bool,
+    ) {
+        if self.session.is_none() {
+            return;
+        }
+        // 0 ms instant cache hit (including speculative pre-scan that finished while moving mouse!)
+        if self.cached_full_ocr {
+            let (joined, count) = self.format_ocr_text_for_crop(viewport_rect);
+            self.ocr_text_joined = joined;
+            self.show_ocr_panel = true;
+            if auto_copy && !self.ocr_text_joined.is_empty() {
+                let _ = platform.copy_text_to_clipboard(&self.ocr_text_joined);
+                let msg = match current_lang() {
+                    Lang::Zh => format!("OCR 已提取 {count} 行并复制到剪贴板"),
+                    Lang::En => format!("Extracted {count} lines & copied to clipboard"),
+                };
+                match self.ocr_copy_action {
+                    OcrCopyAction::ExitCapture => {
+                        self.show_ocr_panel = false;
+                        self.pending_copied_text_exit = Some(msg);
+                    }
+                    OcrCopyAction::CloseOcrPanel => {
+                        self.show_ocr_panel = false;
+                        self.toast = Some(msg);
+                    }
+                    OcrCopyAction::KeepOpen => {
+                        self.toast = Some(msg);
+                    }
+                }
+            } else if self.ocr_text_joined.is_empty() {
+                self.toast = Some(t("选区内未识别到文字", "No text detected in selection").into());
+            } else {
+                self.toast = Some(match current_lang() {
+                    Lang::Zh => format!("OCR 已提取 {count} 行文字"),
+                    Lang::En => format!("Extracted {count} lines of text"),
+                });
+            }
+            return;
+        }
+        // If speculative OCR is already running on ANE, attach to it instead of launching a 2nd job!
+        if self.speculative_ocr_in_flight && self.ocr_rx.is_some() {
+            self.pending_full_ocr_ui = Some(auto_copy);
+            self.busy_status = Some(t("正在离线提取文字…", "Extracting text offline…").into());
+            self.toast = None;
+            return;
+        }
+        if self.ocr_rx.is_some() {
+            return;
+        }
+        let Some(session) = &self.session else {
+            return;
+        };
+        let img = session.base_image.clone();
+        let platform_c = platform.clone();
+        let ctx_c = vp_ctx.clone();
+        let capture_gen = self.capture_gen;
+        let (tx, rx) = mpsc::channel();
+        self.ocr_rx = Some(rx);
+        self.busy_status = Some(t("正在离线提取文字…", "Extracting text offline…").into());
+        self.toast = None;
+
+        thread::spawn(move || {
+            let blocks = platform_c.recognize_text(&img).unwrap_or_default();
+            let _ = tx.send(AsyncOcrResult::FullOcr {
+                capture_gen,
+                blocks,
+                speculative: false,
+                auto_copy,
+            });
+            ctx_c.request_repaint();
+        });
+    }
+
+    pub(super) fn trigger_async_auto_redact(
+        &mut self,
+        platform: &Arc<dyn PlatformBackend>,
+        vp_ctx: &egui::Context,
+    ) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        let pad = self.redact_settings.safe_padding_px;
+        let custom_kws = parse_custom_keywords(&self.redact_settings.custom_keywords);
+        let has_non_ascii_kw = custom_kws.iter().any(|k| !k.is_ascii());
+
+        if self.cached_full_ocr && !session.ocr_blocks.is_empty() {
+            let hits = detect_sensitive_blocks_with_keywords(&session.ocr_blocks, pad, &custom_kws);
+            self.apply_sensitive_hits(hits, 0);
+            return;
+        }
+        if !has_non_ascii_kw && !self.cached_fast_blocks.is_empty() {
+            let hits =
+                detect_sensitive_blocks_with_keywords(&self.cached_fast_blocks, pad, &custom_kws);
+            self.apply_sensitive_hits(hits, 0);
+            return;
+        }
+        if self.ocr_rx.is_some() && !self.speculative_ocr_in_flight {
+            return;
+        }
+
+        let img = session.base_image.clone();
+        let platform_c = platform.clone();
+        let ctx_c = vp_ctx.clone();
+        let capture_gen = self.capture_gen;
+        let (tx, rx) = mpsc::channel();
+        self.ocr_rx = Some(rx);
+        self.speculative_ocr_in_flight = false;
+        self.busy_status = Some(t("正在极速扫描敏感信息…", "Scanning for sensitive data…").into());
+        self.toast = None;
+
+        thread::spawn(move || {
+            let t0 = Instant::now();
+            let blocks = if has_non_ascii_kw {
+                platform_c.recognize_text(&img).unwrap_or_default()
+            } else {
+                platform_c.recognize_text_fast(&img).unwrap_or_default()
+            };
+            let hits = detect_sensitive_blocks_with_keywords(&blocks, pad, &custom_kws);
+            let elapsed_ms = t0.elapsed().as_millis();
+            let _ = tx.send(AsyncOcrResult::AutoRedact {
+                capture_gen,
+                blocks,
+                hits,
+                elapsed_ms,
+            });
+            ctx_c.request_repaint();
+        });
+    }
+
+    pub(super) fn apply_sensitive_hits(&mut self, hits: Vec<SensitiveMatch>, _elapsed_ms: u128) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        if hits.is_empty() {
+            self.toast = Some(t("未检测到敏感信息", "No sensitive information detected").into());
+            return;
+        }
+        let count = hits.len();
+        let mut by_cat: BTreeMap<&'static str, usize> = BTreeMap::new();
+        let opts = RedactionOptions {
+            mode: self.redact_settings.mode,
+            block_size: self.redact_settings.block_size,
+            fill_color: self.redact_settings.solid_color,
+            safe_padding_px: 0,
+            max_length_jitter_px: self.redact_settings.length_jitter_px,
+        };
+        for hit in hits {
+            *by_cat.entry(hit.category.label()).or_insert(0) += 1;
+            session.push_annotation(Annotation::Redaction(RedactionRegion::new(
+                hit.rect,
+                opts.clone(),
+            )));
+        }
+        let breakdown = by_cat
+            .into_iter()
+            .map(|(k, v)| format!("{v} {k}"))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        self.toast = Some(match current_lang() {
+            Lang::Zh => format!("已销毁 {count} 处敏感信息（{breakdown}，⌘Z 可撤销）"),
+            Lang::En => format!("Redacted {count} sensitive items ({breakdown}, ⌘Z to undo)"),
+        });
+    }
+
+    pub(super) fn poll_async_ocr(
+        &mut self,
+        platform: &Arc<dyn PlatformBackend>,
+        vp_ctx: &egui::Context,
+        viewport_rect: Rect,
+    ) {
+        let Some(rx) = &self.ocr_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(AsyncOcrResult::AutoRedact {
+                capture_gen,
+                blocks,
+                hits,
+                elapsed_ms,
+            }) => {
+                self.ocr_rx = None;
+                self.speculative_ocr_in_flight = false;
+                self.busy_status = None;
+                if capture_gen == self.capture_gen {
+                    self.cached_fast_blocks = blocks;
+                    self.apply_sensitive_hits(hits, elapsed_ms);
+                }
+            }
+            Ok(AsyncOcrResult::FullOcr {
+                capture_gen,
+                blocks,
+                speculative,
+                auto_copy,
+            }) => {
+                self.ocr_rx = None;
+                self.speculative_ocr_in_flight = false;
+                self.busy_status = None;
+                if capture_gen != self.capture_gen {
+                    return;
+                }
+                self.cached_full_ocr = true;
+                if let Some(session) = &mut self.session {
+                    session.ocr_blocks = blocks;
+                }
+                let pending_ui = self.pending_full_ocr_ui.take();
+                let should_show = !speculative || pending_ui.is_some();
+                if should_show {
+                    let do_copy = auto_copy || pending_ui == Some(true);
+                    let (joined, count) = self.format_ocr_text_for_crop(viewport_rect);
+                    self.ocr_text_joined = joined;
+                    self.show_ocr_panel = true;
+                    if do_copy && !self.ocr_text_joined.is_empty() {
+                        let _ = platform.copy_text_to_clipboard(&self.ocr_text_joined);
+                        let msg = match current_lang() {
+                            Lang::Zh => format!("OCR 已提取 {count} 行并复制到剪贴板"),
+                            Lang::En => format!("Extracted {count} lines & copied to clipboard"),
+                        };
+                        match self.ocr_copy_action {
+                            OcrCopyAction::ExitCapture => {
+                                self.show_ocr_panel = false;
+                                self.pending_copied_text_exit = Some(msg);
+                            }
+                            OcrCopyAction::CloseOcrPanel => {
+                                self.show_ocr_panel = false;
+                                self.toast = Some(msg);
+                            }
+                            OcrCopyAction::KeepOpen => {
+                                self.toast = Some(msg);
+                            }
+                        }
+                    } else if self.ocr_text_joined.is_empty() {
+                        self.toast = Some(t("选区内未识别到文字", "No text detected in selection").into());
+                    } else {
+                        self.toast = Some(match current_lang() {
+                            Lang::Zh => format!("OCR 已提取 {count} 行文字"),
+                            Lang::En => format!("Extracted {count} lines of text"),
+                        });
+                    }
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                vp_ctx.request_repaint_after(Duration::from_millis(40));
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.ocr_rx = None;
+                self.speculative_ocr_in_flight = false;
+                self.busy_status = None;
+            }
+        }
+    }
+
+    pub(super) fn is_redaction_tool(tool: ToolKind) -> bool {
+        matches!(
+            tool,
+            ToolKind::FakeMosaic
+                | ToolKind::SmartErase
+                | ToolKind::SolidRedact
+                | ToolKind::FrostedNoise
+                | ToolKind::SemanticMask
+        )
+    }
+
+    pub(super) fn current_redaction_options(&self) -> RedactionOptions {
+        let mode = match self.active_tool {
+            ToolKind::FakeMosaic => RedactionMode::FakeMosaic,
+            ToolKind::SmartErase => RedactionMode::SmartErase,
+            ToolKind::SolidRedact => RedactionMode::SolidBlock,
+            ToolKind::FrostedNoise => RedactionMode::FrostedNoise,
+            ToolKind::SemanticMask => RedactionMode::SemanticMask,
+            _ => self.redact_settings.mode,
+        };
+        RedactionOptions {
+            mode,
+            block_size: self.redact_settings.block_size,
+            fill_color: self.redact_settings.solid_color,
+            safe_padding_px: self.redact_settings.safe_padding_px,
+            max_length_jitter_px: self.redact_settings.length_jitter_px,
+        }
+    }
+
+    pub(super) fn local_ocr_guard(
+        &self,
+        platform: &Arc<dyn PlatformBackend>,
+        phys_rect: PhysicalRect,
+    ) -> PhysicalRect {
+        let Some(session) = &self.session else {
+            return phys_rect;
+        };
+        if !session.ocr_blocks.is_empty() {
+            return expand_with_ocr_guard(phys_rect, &session.ocr_blocks, 0);
+        }
+        if !self.cached_fast_blocks.is_empty() {
+            return expand_with_ocr_guard(phys_rect, &self.cached_fast_blocks, 0);
+        }
+        let roi = phys_rect
+            .expanded(24)
+            .clamp_to(session.base_image.width, session.base_image.height);
+        let sub = session.base_image.crop(roi);
+        if let Ok(mut local_blocks) = platform.recognize_text_fast(&sub) {
+            for b in &mut local_blocks {
+                b.rect.x += roi.x;
+                b.rect.y += roi.y;
+            }
+            expand_with_ocr_guard(phys_rect, &local_blocks, 0)
+        } else {
+            phys_rect
+        }
+    }
+
+    pub(super) fn collect_live_redactions(&self) -> Vec<LiveRedactionZone> {
+        let Some(session) = &self.session else {
+            return Vec::new();
+        };
+        let mut zones = Vec::new();
+        for ann in &session.annotations {
+            if let Annotation::Redaction(reg) = ann {
+                let rel = reg
+                    .rect
+                    .expanded(reg.options.safe_padding_px)
+                    .clamp_to(session.base_image.width, session.base_image.height);
+                if !rel.is_empty() {
+                    zones.push(LiveRedactionZone {
+                        rect: rel,
+                        rgba: reg.options.fill_color,
+                        fake_mosaic: matches!(
+                            reg.options.mode,
+                            RedactionMode::FakeMosaic | RedactionMode::FrostedNoise
+                        ),
+                    });
+                }
+            }
+        }
+        zones
+    }
+}
+

@@ -3887,23 +3887,13 @@ pub fn show_capture_overlay(
 
                             ui.add_space(10.0);
 
-                            // 3. Refined Footer Actions (Apple Vision caption + Open URL / Join Lines + Primary Copy Button)
+                            // 3. Refined Footer Actions (Apple Vision caption + Join Lines [OCR] + Primary Copy Button)
                             let just_copied = state
                                 .ocr_copied_at
                                 .is_some_and(|t0| t0.elapsed() < Duration::from_secs(2));
                             if just_copied {
                                 vp_ctx.request_repaint_after(Duration::from_millis(250));
                             }
-                            let first_url = if is_qr_mode {
-                                state
-                                    .ocr_text_joined
-                                    .lines()
-                                    .map(str::trim)
-                                    .find(|l| l.starts_with("http://") || l.starts_with("https://"))
-                                    .map(str::to_string)
-                            } else {
-                                None
-                            };
                             ui.horizontal(|ui| {
                                 ui.label(
                                     egui::RichText::new(t("Apple Vision · 本地离线", "Apple Vision · Offline"))
@@ -3960,25 +3950,7 @@ pub fn show_capture_overlay(
                                         }
                                     }
 
-                                    if let Some(url) = first_url {
-                                        let open_btn = egui::Button::new(
-                                            egui::RichText::new(t("打开链接", "Open URL"))
-                                                .size(11.5)
-                                                .color(p.text_primary),
-                                        )
-                                        .fill(p.track_bg)
-                                        .stroke(Stroke::new(0.7, p.border))
-                                        .corner_radius(CornerRadius::same(7))
-                                        .min_size(Vec2::new(66.0, 27.0));
-                                        if ui
-                                            .add(open_btn)
-                                            .on_hover_text(t("在默认浏览器中打开二维码链接", "Open decoded URL in browser"))
-                                            .clicked()
-                                        {
-                                            let _ = std::process::Command::new("open").arg(&url).spawn();
-                                            state.toast = Some(t("已在浏览器打开链接", "Opened URL in browser").into());
-                                        }
-                                    } else if !is_qr_mode {
+                                    if !is_qr_mode {
                                         let join_btn = egui::Button::new(
                                             egui::RichText::new(t("合并换行", "Join Lines"))
                                                 .size(11.5)

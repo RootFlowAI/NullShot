@@ -581,6 +581,47 @@ static bool ax_read_element_rect(AXUIElementRef elem, CGRect *outRect) {
     return ok;
 }
 
+static bool ax_is_structural_container(AXUIElementRef elem, CGRect r) {
+    CFTypeRef roleVal = NULL;
+    NSString *role = nil;
+    if (AXUIElementCopyAttributeValue(elem, kAXRoleAttribute, &roleVal) == kAXErrorSuccess && roleVal) {
+        if (CFGetTypeID(roleVal) == CFStringGetTypeID()) {
+            role = (__bridge NSString *)roleVal;
+        }
+    }
+
+    bool keep = false;
+    if (role) {
+        // Explicit macOS popups / menus / dialogs / toolbars
+        if ([role isEqualToString:@"AXMenu"] ||
+            [role isEqualToString:@"AXPopover"] ||
+            [role isEqualToString:@"AXSheet"] ||
+            [role isEqualToString:@"AXDialog"] ||
+            [role isEqualToString:@"AXDrawer"] ||
+            [role isEqualToString:@"AXToolbar"]) {
+            keep = (r.size.width >= 120.0 && r.size.height >= 40.0);
+        }
+        // Major structural content panes (browser viewport, sidebar outline, scroll panes, tables, split views)
+        else if ([role isEqualToString:@"AXWebArea"] ||
+                 [role isEqualToString:@"AXScrollArea"] ||
+                 [role isEqualToString:@"AXOutline"] ||
+                 [role isEqualToString:@"AXTable"] ||
+                 [role isEqualToString:@"AXList"] ||
+                 [role isEqualToString:@"AXTabGroup"] ||
+                 [role isEqualToString:@"AXSplitGroup"]) {
+            keep = (r.size.width >= 150.0 && r.size.height >= 90.0);
+        }
+        // Generic AXGroup (Electron / React / SwiftUI panels & cards): require substantial layout size
+        // so tiny icons, text rows, buttons, and wrapper divs are NEVER snapped!
+        else if ([role isEqualToString:@"AXGroup"] || [role isEqualToString:@"AXWindow"]) {
+            keep = (r.size.width >= 200.0 && r.size.height >= 120.0);
+        }
+    }
+
+    if (roleVal) CFRelease(roleVal);
+    return keep;
+}
+
 char *ns_element_hierarchy_at_json(int32_t owner_pid, float x, float y) {
     @autoreleasepool {
         if (!AXIsProcessTrusted() || owner_pid <= 0) {
@@ -589,7 +630,7 @@ char *ns_element_hierarchy_at_json(int32_t owner_pid, float x, float y) {
         // Query the target app PID directly so we 100% penetrate NullShot's own fullscreen overlay!
         AXUIElementRef appElem = AXUIElementCreateApplication((pid_t)owner_pid);
         if (!appElem) return strdup("[]");
-        AXUIElementSetMessagingTimeout(appElem, 0.12f);
+        AXUIElementSetMessagingTimeout(appElem, 0.10f);
 
         AXUIElementRef hitElem = NULL;
         AXError err = AXUIElementCopyElementAtPosition(appElem, x, y, &hitElem);
@@ -603,17 +644,17 @@ char *ns_element_hierarchy_at_json(int32_t owner_pid, float x, float y) {
         BOOL hasPrev = NO;
 
         AXUIElementRef cur = hitElem; // ownership held; released at end of loop step
-        for (int depth = 0; depth < 18 && cur != NULL; depth++) {
+        for (int depth = 0; depth < 20 && cur != NULL; depth++) {
             CGRect r = CGRectZero;
-            if (ax_read_element_rect(cur, &r)) {
-                // Keep only elements that enclose the cursor (within 4px) and meaningfully grow from previous level
+            if (ax_read_element_rect(cur, &r) && ax_is_structural_container(cur, r)) {
+                // Keep only structural containers that enclose the cursor and meaningfully differ from previous level
                 if (x >= r.origin.x - 4.0 && x <= r.origin.x + r.size.width + 4.0 &&
                     y >= r.origin.y - 4.0 && y <= r.origin.y + r.size.height + 4.0) {
                     BOOL distinct = !hasPrev
-                        || fabs(r.origin.x - prevRect.origin.x) > 7.0
-                        || fabs(r.origin.y - prevRect.origin.y) > 7.0
-                        || fabs(r.size.width - prevRect.size.width) > 10.0
-                        || fabs(r.size.height - prevRect.size.height) > 10.0;
+                        || fabs(r.origin.x - prevRect.origin.x) > 14.0
+                        || fabs(r.origin.y - prevRect.origin.y) > 14.0
+                        || fabs(r.size.width - prevRect.size.width) > 20.0
+                        || fabs(r.size.height - prevRect.size.height) > 20.0;
                     if (distinct) {
                         [rects addObject:@{
                             @"x": @(r.origin.x),

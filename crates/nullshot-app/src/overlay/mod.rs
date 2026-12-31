@@ -1630,24 +1630,10 @@ pub fn show_capture_overlay(
             };
             let dim_label = if state.session.is_none() {
                 if let Some(t_hit) = &state.hovered_target {
-                    let level_hint = if state.snap_candidates.len() > 1 && state.selection.is_none() {
-                        if state.snap_level == 0 {
-                            format!(" · {}", t("Tab/滚轮选子区", "Tab/Scroll panels"))
-                        } else {
-                            format!(
-                                " · {}/{} {}",
-                                state.snap_level + 1,
-                                state.snap_candidates.len(),
-                                t("Tab/滚轮", "Tab/Scroll")
-                            )
-                        }
-                    } else {
-                        String::new()
-                    };
                     if !t_hit.label.is_empty() && state.selection.is_none() {
-                        format!("{} · {} × {}{}", t_hit.label, pw, ph, level_hint)
+                        format!("{} · {} × {}", t_hit.label, pw, ph)
                     } else {
-                        format!("{pw} × {ph}{level_hint}")
+                        format!("{pw} × {ph}")
                     }
                 } else {
                     format!("{pw} × {ph}")
@@ -1677,18 +1663,31 @@ pub fn show_capture_overlay(
             ui.painter().rect_filled(viewport_rect, 0.0, scrim);
         }
 
-        // Crosshair guides during Live Transparent Selection
-        if state.session.is_none() {
+        // High-contrast dual-layer crosshair guides during Live Selection (crisp on BOTH pure white & pure black!)
+        if state.session.is_none() && !state.record_setup_mode {
             if let Some(pos) = pointer_pos {
-                let guide_stroke = Stroke::new(0.75, Color32::from_rgba_unmultiplied(255, 255, 255, 110));
-                ui.painter().line_segment(
-                    [Pos2::new(viewport_rect.left(), pos.y), Pos2::new(viewport_rect.right(), pos.y)],
-                    guide_stroke,
-                );
-                ui.painter().line_segment(
-                    [Pos2::new(pos.x, viewport_rect.top()), Pos2::new(pos.x, viewport_rect.bottom())],
-                    guide_stroke,
-                );
+                let cx = pos.x.floor() + 0.5;
+                let cy = pos.y.floor() + 0.5;
+                let shadow_stroke = Stroke::new(2.2, Color32::from_rgba_unmultiplied(0, 0, 0, 145));
+                let core_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 235));
+                let h_line = [
+                    Pos2::new(viewport_rect.left(), cy),
+                    Pos2::new(viewport_rect.right(), cy),
+                ];
+                let v_line = [
+                    Pos2::new(cx, viewport_rect.top()),
+                    Pos2::new(cx, viewport_rect.bottom()),
+                ];
+                ui.painter().line_segment(h_line, shadow_stroke);
+                ui.painter().line_segment(v_line, shadow_stroke);
+                ui.painter().line_segment(h_line, core_stroke);
+                ui.painter().line_segment(v_line, core_stroke);
+
+                // Crisp precision center reticle accent right at cursor intersection
+                let arm = 12.0;
+                let accent = Stroke::new(1.5, overlay_palette::APPLE_BLUE);
+                ui.painter().line_segment([Pos2::new(cx - arm, cy), Pos2::new(cx + arm, cy)], accent);
+                ui.painter().line_segment([Pos2::new(cx, cy - arm), Pos2::new(cx, cy + arm)], accent);
             }
         }
 

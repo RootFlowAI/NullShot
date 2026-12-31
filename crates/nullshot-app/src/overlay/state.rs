@@ -482,15 +482,15 @@ impl CaptureOverlayState {
         let top_win = matching_wins.first().copied();
         let top_win_id = top_win.map(|w| w.id);
 
-        // 2. Non-blocking PID-targeted UI-element hierarchy probe via Accessibility API
-        //    (queries target app PID directly so it 100% penetrates NullShot's own fullscreen overlay!)
-        //    Keep snapping CALM: default always locks steadily onto the whole Window / Popup / Menu,
-        //    while Tab / Scroll Wheel lets the user intentionally step into clean structural sub-panels.
+        // 2. Non-blocking PID-targeted structural container probe via Accessibility API:
+        //    Only semantic major layout containers (web viewport, sidebar, scroll pane, panel, popup)
+        //    are returned by native AX — zero noisy icons/text/buttons, ZERO extra keys required!
         if top_win_id != self.last_snap_win_id {
             self.last_snap_win_id = top_win_id;
             self.snap_level = 0;
             self.snap_scroll_accum = 0.0;
             self.cached_ax_rects.clear();
+            self.last_ax_pos = None;
         } else if self.snap_level > 0 && self.last_ax_pos.is_some_and(|p| p.distance(pos) > 42.0) {
             self.snap_level = 0;
             self.snap_scroll_accum = 0.0;
@@ -509,19 +509,29 @@ impl CaptureOverlayState {
                         )
                         .intersect(viewport_rect)
                     })
-                    .filter(|r| r.width() >= 90.0 && r.height() >= 64.0)
+                    .filter(|r| r.width() >= 150.0 && r.height() >= 80.0)
                     .collect();
             }
         }
-        let moved_for_ax = self.last_ax_pos.is_none_or(|p| p.distance(pos) > 16.0);
-        if moved_for_ax
+
+        // Probe smoothly when pointer settles or crosses into a different structural zone
+        // (avoids flashing random panels mid-sweep, while snapping effortlessly on hover!)
+        let cursor_left_current = self
+            .hovered_target
+            .as_ref()
+            .is_none_or(|t| !t.rect.contains(pos));
+        let moved_enough = self
+            .last_ax_pos
+            .is_none_or(|p| p.distance(pos) > if cursor_left_current { 8.0 } else { 28.0 });
+        if moved_enough
             && !self.ax_in_flight
-            && self.last_ax_probe.elapsed() >= Duration::from_millis(120)
+            && self.last_ax_probe.elapsed() >= Duration::from_millis(85)
         {
             self.last_ax_probe = Instant::now();
             self.last_ax_pos = Some(pos);
             if let Some(tw) = top_win {
-                if tw.owner_pid > 0 {
+                // Skip AX probing for popups/menus (layer > 0) — snap the whole popup directly!
+                if tw.owner_pid > 0 && tw.layer == 0 {
                     self.ax_in_flight = true;
                     let (tx, rx) = mpsc::channel();
                     self.ax_rx = Some(rx);
@@ -541,11 +551,12 @@ impl CaptureOverlayState {
             }
         }
 
-        // 3. Assemble calm, deduplicated hierarchy stack:
-        //    [0] Topmost Window / Popup / Dropdown (calm default — zero micro-element jitter!)
-        //    [1..] Clean structural sub-panels inside that window (largest -> smaller, via Tab/Scroll)
-        //    [..] Underlying OS windows beneath cursor
-        //    [last] Full Screen
+        // 3. Effortless auto-snap stack (ZERO extra operations needed):
+        //    - Over popup / dropdown / menu (layer > 0) -> snaps exact Popup/Menu directly
+        //    - Near window titlebar (top 38px) or outer edge (16px) -> snaps Whole Window cleanly
+        //    - Inside window body over a major structural pane (sidebar / webpage / editor / card)
+        //      -> automatically locks onto that clean structural pane, with Whole Window right behind it
+        //    - Over desktop -> Full Screen
         let mut candidates: Vec<SnapTarget> = Vec::new();
         let mut push_unique = |rect: Rect, label: String, tol: f32| -> bool {
             if rect.width() < 24.0 || rect.height() < 24.0 {
@@ -577,48 +588,83 @@ impl CaptureOverlayState {
                 tw.title.clone()
             };
             let tw_area = (tw_rect.width() * tw_rect.height()).max(1.0);
-
-            // Default [0]: Topmost window / popup / dropdown itself (steady & predictable)
             let win_lbl = if tw.layer > 0 && !tw_name.is_empty() {
                 format!("{tw_name} · {}", t("弹窗/菜单", "Popup"))
             } else {
                 tw_name.clone()
             };
-            push_unique(tw_rect, win_lbl, 16.0);
 
-            // Clean structural sub-panels inside the hovered window (largest panel -> card, max 3)
-            let mut panels: Vec<Rect> = self
-                .cached_ax_rects
-                .iter()
-                .map(|r| r.intersect(tw_rect))
-                .filter(|r| {
-                    let area = r.width() * r.height();
-                    r.width() >= 90.0
-                        && r.height() >= 64.0
-                        && area >= 7_500.0
-                        && area < tw_area * 0.88
-                        && r.contains(pos)
-                })
-                .collect();
+            // Pointing at titlebar or window outer rim naturally selects the Whole Window
+            let on_window_chrome = tw.layer > 0
+                || (pos.y - tw_rect.top()) <= 38.0
+                || (pos.x - tw_rect.left()) <= 16.0
+                || (tw_rect.right() - pos.x) <= 16.0
+                || (tw_rect.bottom() - pos.y) <= 16.0;
+
+            let mut panels: Vec<Rect> = if tw.layer == 0 {
+                self.cached_ax_rects
+                    .iter()
+                    .map(|r| r.intersect(tw_rect))
+                    .filter(|r| {
+                        let area = r.width() * r.height();
+                        r.width() >= 150.0
+                            && r.height() >= 90.0
+                            && area >= 18_000.0
+                            && area >= tw_area * 0.06
+                            && area < tw_area * 0.90
+                            && r.contains(pos)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            // Prefer clean major structural pane (largest -> smaller, deduplicated with generous 24px gap)
             panels.sort_by(|a, b| {
                 (b.width() * b.height())
                     .partial_cmp(&(a.width() * a.height()))
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
 
-            let mut added_panels = 0usize;
-            for ax_clipped in panels {
-                if added_panels >= 3 {
-                    break;
+            if on_window_chrome || panels.is_empty() {
+                push_unique(tw_rect, win_lbl, 16.0);
+                for ax_clipped in panels.into_iter().take(2) {
+                    let lbl = if tw_name.is_empty() {
+                        t("区域", "Panel").to_string()
+                    } else {
+                        format!("{tw_name} · {}", t("区域", "Panel"))
+                    };
+                    push_unique(ax_clipped, lbl, 24.0);
                 }
-                let lbl = if tw_name.is_empty() {
-                    t("子区域", "Panel").to_string()
-                } else {
-                    format!("{tw_name} · {}", t("子区域", "Panel"))
-                };
-                if push_unique(ax_clipped, lbl, 24.0) {
-                    added_panels += 1;
+            } else {
+                // Inside window content: automatically snap the cleanest structural panel right under cursor!
+                // Pick the innermost major panel (last after descending sort) if there are 2 nested ones,
+                // capped to at most 2 clean structural levels so it never feels cluttered or jumpy.
+                let mut picked: Vec<Rect> = Vec::new();
+                for r in panels {
+                    let dup = picked.iter().any(|p| {
+                        (p.min.x - r.min.x).abs() <= 24.0
+                            && (p.min.y - r.min.y).abs() <= 24.0
+                            && (p.max.x - r.max.x).abs() <= 24.0
+                            && (p.max.y - r.max.y).abs() <= 24.0
+                    });
+                    if !dup {
+                        picked.push(r);
+                    }
+                    if picked.len() >= 2 {
+                        break;
+                    }
                 }
+                // Innermost major structural pane first (e.g. sidebar / chat pane / web viewport)
+                for ax_clipped in picked.into_iter().rev() {
+                    let lbl = if tw_name.is_empty() {
+                        t("区域", "Panel").to_string()
+                    } else {
+                        format!("{tw_name} · {}", t("区域", "Panel"))
+                    };
+                    push_unique(ax_clipped, lbl, 24.0);
+                }
+                push_unique(tw_rect, win_lbl, 16.0);
             }
         }
 

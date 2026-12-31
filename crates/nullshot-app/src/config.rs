@@ -1,3 +1,4 @@
+use crate::i18n::LanguagePreference;
 use crate::overlay::RedactionUiSettings;
 use crate::theme::AppearancePreference;
 use crate::tray_hotkeys::HotkeyConfig;
@@ -39,6 +40,7 @@ pub fn config_file_path() -> Option<PathBuf> {
 pub struct AppConfig {
     pub save_dir: PathBuf,
     pub appearance_pref: String,
+    pub language_pref: String,
     pub redact_mode: RedactionMode,
     pub redact_block_size: u32,
     pub redact_safe_padding_px: i32,
@@ -73,6 +75,7 @@ impl Default for AppConfig {
         Self {
             save_dir: default_downloads_dir(),
             appearance_pref: "system".into(),
+            language_pref: "system".into(),
             redact_mode: r.mode,
             redact_block_size: r.block_size,
             redact_safe_padding_px: r.safe_padding_px,
@@ -168,6 +171,23 @@ impl AppConfig {
             AppearancePreference::System => "system",
             AppearancePreference::Light => "light",
             AppearancePreference::Dark => "dark",
+        }
+        .into();
+    }
+
+    pub fn language_enum(&self) -> LanguagePreference {
+        match self.language_pref.as_str() {
+            "zh" => LanguagePreference::Zh,
+            "en" => LanguagePreference::En,
+            _ => LanguagePreference::System,
+        }
+    }
+
+    pub fn set_language_enum(&mut self, pref: LanguagePreference) {
+        self.language_pref = match pref {
+            LanguagePreference::System => "system",
+            LanguagePreference::Zh => "zh",
+            LanguagePreference::En => "en",
         }
         .into();
     }

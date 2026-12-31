@@ -165,7 +165,6 @@ enum AsyncOcrResult {
     FullOcr {
         capture_gen: u64,
         blocks: Vec<OcrTextBlock>,
-        elapsed_ms: u128,
         speculative: bool,
         auto_copy: bool,
     },
@@ -638,13 +637,10 @@ impl CaptureOverlayState {
         self.speculative_ocr_in_flight = true;
 
         thread::spawn(move || {
-            let t0 = Instant::now();
             let blocks = platform_c.recognize_text(&img).unwrap_or_default();
-            let elapsed_ms = t0.elapsed().as_millis();
             let _ = tx.send(AsyncOcrResult::FullOcr {
                 capture_gen,
                 blocks,
-                elapsed_ms,
                 speculative: true,
                 auto_copy: false,
             });
@@ -700,13 +696,10 @@ impl CaptureOverlayState {
         self.toast = None;
 
         thread::spawn(move || {
-            let t0 = Instant::now();
             let blocks = platform_c.recognize_text(&img).unwrap_or_default();
-            let elapsed_ms = t0.elapsed().as_millis();
             let _ = tx.send(AsyncOcrResult::FullOcr {
                 capture_gen,
                 blocks,
-                elapsed_ms,
                 speculative: false,
                 auto_copy,
             });
@@ -822,7 +815,6 @@ impl CaptureOverlayState {
             Ok(AsyncOcrResult::FullOcr {
                 capture_gen,
                 blocks,
-                elapsed_ms: _,
                 speculative,
                 auto_copy,
             }) => {

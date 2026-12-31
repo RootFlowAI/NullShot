@@ -7,3 +7,4 @@ dist/
 *.gif
 *.png
 !assets/*.png
+!docs/images/*.png

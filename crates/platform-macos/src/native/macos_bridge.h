@@ -142,6 +142,7 @@ bool ns_is_launch_at_login(void);
 bool ns_set_launch_at_login(bool enabled);
 bool ns_activate_existing_instance(void);
 void ns_set_pin_window_click_through(const char *title, bool click_through);
+bool ns_start_file_drag(const char *file_path);
 void ns_register_reopen_callback(void (*cb)(void));
 
 typedef void (*NsScrollHudActionCb)(uint8_t action); // 1 = toggle auto, 2 = finish, 3 = cancel

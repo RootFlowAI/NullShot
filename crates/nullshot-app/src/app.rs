@@ -3,6 +3,7 @@ use crate::config::{
     open_folder_in_file_manager, reveal_file_in_file_manager,
 };
 use crate::history::{HistoryKind, HistoryStore, load_rgba_from_file};
+use crate::i18n::{Lang, LanguagePreference, resolve_lang, tr};
 use crate::icons::{IconKind, draw_icon};
 use crate::overlay::{
     CaptureIntent, CaptureOverlayState, OverlayOutcome, RecordSetupSettings, RedactionUiSettings,
@@ -17,6 +18,9 @@ use crate::theme::{
 };
 use crate::tray_hotkeys::{
     AppCommand, HotkeyCaptureEvent, HotkeyConfig, HotkeySlot, TrayAndHotkeys, poll_hotkey_capture,
+};
+use crate::updater::{
+    CURRENT_VERSION, RELEASES_PAGE_URL, UpdateCheckState, open_url_in_browser, spawn_update_check,
 };
 use core_engine::{BeautifySettings, export_clean_png};
 use core_redact::{RedactionMode, RedactionOptions, RedactionRegion, render_redaction_patch};
@@ -88,6 +92,11 @@ pub struct NullShotApp {
     tray_hotkeys: TrayAndHotkeys,
     appearance_pref: AppearancePreference,
     appearance: Appearance,
+    language_pref: LanguagePreference,
+    lang: Lang,
+    update_state: UpdateCheckState,
+    update_rx: Option<mpsc::Receiver<UpdateCheckState>>,
+    pins_hidden: bool,
     active_tab: NavTab,
     hub_visible: bool,
     quitting: bool,
@@ -137,8 +146,10 @@ impl NullShotApp {
         let cfg = AppConfig::load();
         let appearance_pref = cfg.appearance_enum();
         let appearance = resolve_appearance(appearance_pref, &cc.egui_ctx);
+        let language_pref = cfg.language_enum();
+        let lang = resolve_lang(language_pref);
         apply_global_style(&cc.egui_ctx, appearance);
-        let tray_hotkeys = TrayAndHotkeys::init(cc.egui_ctx.clone(), &cfg.hotkeys);
+        let tray_hotkeys = TrayAndHotkeys::init(cc.egui_ctx.clone(), &cfg.hotkeys, lang);
 
         // Handle macOS Dock icon click / `open NullShot.app` reopen while hidden in menu bar!
         let reopen_tx = tray_hotkeys.tx.clone();
@@ -179,6 +190,11 @@ impl NullShotApp {
             tray_hotkeys,
             appearance_pref,
             appearance,
+            language_pref,
+            lang,
+            update_state: UpdateCheckState::Idle,
+            update_rx: None,
+            pins_hidden: false,
             active_tab: NavTab::Redaction,
             hub_visible: !start_minimized,
             quitting: false,
@@ -237,6 +253,7 @@ impl NullShotApp {
         let mut cfg = AppConfig {
             save_dir: self.save_dir.clone(),
             appearance_pref: String::new(),
+            language_pref: String::new(),
             redact_mode: self.default_redact.mode,
             redact_block_size: self.default_redact.block_size,
             redact_safe_padding_px: self.default_redact.safe_padding_px,
@@ -265,7 +282,47 @@ impl NullShotApp {
             hotkeys: self.hotkeys.clone(),
         };
         cfg.set_appearance_enum(self.appearance_pref);
+        cfg.set_language_enum(self.language_pref);
         cfg.save();
+    }
+
+    fn toggle_all_pins_visibility(&mut self, ctx: &egui::Context) {
+        if self.pins.is_empty() {
+            self.last_message = tr(self.lang, "当前没有打开的贴图", "No active pinned windows").into();
+            return;
+        }
+        self.pins_hidden = !self.pins_hidden;
+        for pin in &self.pins {
+            ctx.send_viewport_cmd_to(pin.viewport_id, ViewportCommand::Visible(!self.pins_hidden));
+        }
+        if !self.pins_hidden {
+            self.platform.enhance_overlay_windows();
+        }
+        self.last_message = if self.pins_hidden {
+            tr(self.lang, "已隐藏全部贴图（再按快捷键恢复）", "All pinned windows hidden").into()
+        } else {
+            tr(self.lang, "已恢复显示全部贴图", "All pinned windows restored").into()
+        };
+        ctx.request_repaint();
+    }
+
+    fn poll_update_checker(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.update_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(state) => {
+                self.update_rx = None;
+                self.update_state = state;
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(80));
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.update_rx = None;
+                self.update_state = UpdateCheckState::Idle;
+            }
+        }
     }
 
     fn hide_hub_to_tray(&mut self, ctx: &egui::Context) {
@@ -861,6 +918,7 @@ impl NullShotApp {
                 AppCommand::StartQuickOcr => self.launch_capture(ctx, CaptureIntent::QuickOcr),
                 AppCommand::StartScrollCapture => self.launch_capture(ctx, CaptureIntent::ScrollCapture),
                 AppCommand::PinClipboard => self.pin_from_clipboard(ctx),
+                AppCommand::TogglePins => self.toggle_all_pins_visibility(ctx),
                 AppCommand::StartRecordMp4 => {
                     if self.recording_hud.is_some() {
                         self.stop_active_recording(ctx);
@@ -1085,18 +1143,20 @@ impl NullShotApp {
             }
         }
 
-        let platform = self.platform.clone();
-        let save_dir = self.save_dir.clone();
-        let mut closed_pins = Vec::new();
-        self.pins.retain_mut(|pin| {
-            let keep = show_pin_window(ctx, pin, &platform, &save_dir);
-            if !keep {
-                closed_pins.push(pin.viewport_id);
+        if !self.pins_hidden {
+            let platform = self.platform.clone();
+            let save_dir = self.save_dir.clone();
+            let mut closed_pins = Vec::new();
+            self.pins.retain_mut(|pin| {
+                let keep = show_pin_window(ctx, pin, &platform, &save_dir);
+                if !keep {
+                    closed_pins.push(pin.viewport_id);
+                }
+                keep
+            });
+            for vp_id in closed_pins {
+                self.close_child_viewport(ctx, vp_id);
             }
-            keep
-        });
-        for vp_id in closed_pins {
-            self.close_child_viewport(ctx, vp_id);
         }
 
         if let Some(scroll) = self.scroll_session.take() {
@@ -1340,8 +1400,9 @@ impl eframe::App for NullShotApp {
                 ui.add_space(32.0);
 
                 // Single unified capture trigger (滚动截图 / 录屏 / 提取文本 are integrated right inside the screenshot toolbar!)
+                let l = self.lang;
                 let capture_hk = self.hotkeys.label_or_empty(HotkeySlot::Capture);
-                if sidebar_primary_capture_button(ui, "开始截图", &capture_hk, &p) {
+                if sidebar_primary_capture_button(ui, tr(l, "开始截图", "Capture"), &capture_hk, &p) {
                     self.launch_capture(&ctx, CaptureIntent::Standard);
                 }
                 ui.add_space(6.0);
@@ -1349,9 +1410,9 @@ impl eframe::App for NullShotApp {
                     ui.spacing_mut().item_spacing.x = 5.0;
                     let w3 = (ui.available_width() - 10.0) / 3.0;
                     for (lbl, tip, act) in [
-                        ("3s", "延时 3 秒截图（适合截右键/悬停菜单）", 0u8),
-                        ("5s", "延时 5 秒截图", 1u8),
-                        ("贴图", "把剪贴板里的图片一键置顶贴图", 2u8),
+                        ("3s", tr(l, "延时 3 秒截图（适合截右键/悬停菜单）", "Capture after 3s delay"), 0u8),
+                        ("5s", tr(l, "延时 5 秒截图", "Capture after 5s delay"), 1u8),
+                        (tr(l, "贴图", "Pin"), tr(l, "把剪贴板里的图片一键置顶贴图", "Pin clipboard image on top"), 2u8),
                     ] {
                         let (r, resp) = ui.allocate_exact_size(Vec2::new(w3, 24.0), Sense::click());
                         ui.painter().rect_filled(
@@ -1377,21 +1438,21 @@ impl eframe::App for NullShotApp {
                 });
 
                 ui.add_space(14.0);
-                sidebar_section_label(ui, "工作台", &p);
+                sidebar_section_label(ui, tr(l, "工作台", "WORKSPACE"), &p);
                 ui.add_space(4.0);
-                if sidebar_nav_row(ui, IconKind::History, "历史记录", self.active_tab == NavTab::History, &p) {
+                if sidebar_nav_row(ui, IconKind::History, tr(l, "历史记录", "History"), self.active_tab == NavTab::History, &p) {
                     self.active_tab = NavTab::History;
                 }
-                if sidebar_nav_row(ui, IconKind::AutoShield, "防 AI 打码", self.active_tab == NavTab::Redaction, &p) {
+                if sidebar_nav_row(ui, IconKind::AutoShield, tr(l, "防 AI 打码", "Redaction"), self.active_tab == NavTab::Redaction, &p) {
                     self.active_tab = NavTab::Redaction;
                 }
-                if sidebar_nav_row(ui, IconKind::Watermark, "水印与溯源", self.active_tab == NavTab::Watermark, &p) {
+                if sidebar_nav_row(ui, IconKind::Watermark, tr(l, "水印与溯源", "Watermark"), self.active_tab == NavTab::Watermark, &p) {
                     self.active_tab = NavTab::Watermark;
                 }
-                if sidebar_nav_row(ui, IconKind::Record, "录屏与长图", self.active_tab == NavTab::Recording, &p) {
+                if sidebar_nav_row(ui, IconKind::Record, tr(l, "录屏与长图", "Recording"), self.active_tab == NavTab::Recording, &p) {
                     self.active_tab = NavTab::Recording;
                 }
-                if sidebar_nav_row(ui, IconKind::Sliders, "通用与权限", self.active_tab == NavTab::General, &p) {
+                if sidebar_nav_row(ui, IconKind::Sliders, tr(l, "通用与权限", "General"), self.active_tab == NavTab::General, &p) {
                     self.active_tab = NavTab::General;
                 }
 
@@ -1432,7 +1493,7 @@ impl eframe::App for NullShotApp {
                             ui.painter().text(
                                 quit_r.center(),
                                 egui::Align2::CENTER_CENTER,
-                                "退出",
+                                tr(l, "退出", "Quit"),
                                 FontId::proportional(11.5),
                                 if quit_resp.hovered() {
                                     Color32::from_rgb(235, 64, 52)
@@ -1440,7 +1501,7 @@ impl eframe::App for NullShotApp {
                                     p.text_secondary
                                 },
                             );
-                            if quit_resp.on_hover_text("完全退出 NullShot (⌘Q)").clicked() {
+                            if quit_resp.on_hover_text(tr(l, "完全退出 NullShot (⌘Q)", "Quit NullShot (⌘Q)")).clicked() {
                                 self.quit_app(&ctx);
                             }
 
@@ -1452,12 +1513,16 @@ impl eframe::App for NullShotApp {
                             ui.painter().text(
                                 hide_r.center(),
                                 egui::Align2::CENTER_CENTER,
-                                "收起",
+                                tr(l, "收起", "Hide"),
                                 FontId::proportional(11.5),
                                 p.text_secondary,
                             );
                             if hide_resp
-                                .on_hover_text("收起到顶部菜单栏，并隐藏程序坞与 ⌘+Tab 图标")
+                                .on_hover_text(tr(
+                                    l,
+                                    "收起到顶部菜单栏，并隐藏程序坞与 ⌘+Tab 图标",
+                                    "Hide to menu bar (removes Dock & ⌘+Tab icon)",
+                                ))
                                 .clicked()
                             {
                                 self.hide_hub_to_tray(&ctx);
@@ -1541,6 +1606,7 @@ impl eframe::App for NullShotApp {
                 }
 
                 self.poll_forensic_decoder(&ctx);
+                self.poll_update_checker(&ctx);
 
                 // Drag-and-drop image anywhere onto the Hub window -> instant blind watermark forensic decode!
                 let dropped_path: Option<PathBuf> = ctx.input(|i| {
@@ -1665,6 +1731,8 @@ impl NullShotApp {
         let mut to_reveal: Option<PathBuf> = None;
         let mut to_delete: Option<String> = None;
 
+        let mut to_drag_out: Option<PathBuf> = None;
+
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .max_height((ui.available_height() - 24.0).max(160.0))
@@ -1697,19 +1765,28 @@ impl NullShotApp {
 
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            // Left thumbnail box (72x48)
-                            let (tr, _) = ui.allocate_exact_size(Vec2::new(72.0, 48.0), Sense::hover());
-                            ui.painter().rect_filled(tr, CornerRadius::same(6), p.track_bg);
+                            // Left thumbnail box (72x48) — drag directly out into WeChat / Lark / Browser / Finder!
+                            let (tr_r, tr_resp) =
+                                ui.allocate_exact_size(Vec2::new(72.0, 48.0), Sense::drag());
+                            if tr_resp.drag_started() {
+                                to_drag_out = Some(entry.file_path.clone());
+                            }
+                            let tr_resp = tr_resp.on_hover_text(tr(
+                                self.lang,
+                                "按住缩略图可直接拖进微信 / 飞书 / 浏览器 / 访达",
+                                "Drag thumbnail directly into Slack / Finder / Browser",
+                            ));
+                            ui.painter().rect_filled(tr_r, CornerRadius::same(6), p.track_bg);
                             if let Some(tex) = self.history_thumbs.get(&entry.id) {
                                 ui.painter().image(
                                     tex.id(),
-                                    tr,
+                                    tr_r,
                                     Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                                     Color32::WHITE,
                                 );
                             } else {
                                 ui.painter().text(
-                                    tr.center(),
+                                    tr_r.center(),
                                     egui::Align2::CENTER_CENTER,
                                     entry.kind.badge(),
                                     FontId::monospace(12.0),
@@ -1717,9 +1794,12 @@ impl NullShotApp {
                                 );
                             }
                             ui.painter().rect_stroke(
-                                tr,
+                                tr_r,
                                 CornerRadius::same(6),
-                                Stroke::new(0.7, p.border),
+                                Stroke::new(
+                                    if tr_resp.hovered() { 1.1 } else { 0.7 },
+                                    if tr_resp.hovered() { p.accent } else { p.border },
+                                ),
                                 egui::StrokeKind::Inside,
                             );
 
@@ -1824,6 +1904,16 @@ impl NullShotApp {
                     self.last_message = format!("已从历史记录贴图 #{id}");
                 }
                 Err(e) => self.last_message = format!("贴图失败: {e}"),
+            }
+        }
+        if let Some(p_drag) = to_drag_out {
+            if self.platform.start_file_drag(&p_drag) {
+                self.last_message = tr(
+                    self.lang,
+                    "正在拖拽文件到目标应用…",
+                    "Dragging file to target app…",
+                )
+                .into();
             }
         }
         if let Some(p_rev) = to_reveal {
@@ -2775,17 +2865,26 @@ impl NullShotApp {
     }
 
     fn render_general_tab(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let l = self.lang;
         ui.label(
-            egui::RichText::new("通用与权限")
+            egui::RichText::new(tr(l, "通用与权限", "General & Permissions"))
                 .size(17.0)
                 .strong()
                 .color(p.text_primary),
         );
         ui.add_space(2.0);
         ui.label(
-            egui::RichText::new("NullShot v0.2 · 原生 Rust + Metal GPU · 离线零模型体积")
-                .size(11.5)
-                .color(p.text_secondary),
+            egui::RichText::new(format!(
+                "NullShot v{} · {}",
+                CURRENT_VERSION,
+                tr(
+                    l,
+                    "原生 Rust + Metal GPU · 离线零模型体积",
+                    "Native Rust + Metal GPU · Offline Zero-Model Footprint"
+                )
+            ))
+            .size(11.5)
+            .color(p.text_secondary),
         );
         ui.add_space(12.0);
 
@@ -2834,7 +2933,7 @@ impl NullShotApp {
                         } else {
                             self.hotkeys.label(slot)
                         };
-                        setting_row(ui, slot.title(), Some(slot.subtitle()), p, |ui| {
+                        setting_row(ui, slot.title_l(l), Some(slot.subtitle_l(l)), p, |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             if bound && !is_recording {
                                 let (clr_r, clr_resp) =
@@ -3056,7 +3155,96 @@ impl NullShotApp {
                         },
                     );
                     inset_divider(ui, p);
-                    setting_row(ui, "外观主题", Some("默认自动跟随 macOS 深浅色切换"), p, |ui| {
+                    setting_row(
+                        ui,
+                        tr(l, "界面语言", "Language"),
+                        Some(tr(
+                            l,
+                            "支持即时切换简体中文与英文（含菜单栏）",
+                            "Switch between Chinese and English live (including menu bar)",
+                        )),
+                        p,
+                        |ui| {
+                            let mut pref = self.language_pref;
+                            if segmented_control(
+                                ui,
+                                &mut pref,
+                                &[
+                                    (tr(l, "跟随系统", "System"), LanguagePreference::System),
+                                    ("中文", LanguagePreference::Zh),
+                                    ("English", LanguagePreference::En),
+                                ],
+                                p,
+                                false,
+                            ) {
+                                self.language_pref = pref;
+                                self.lang = resolve_lang(pref);
+                                self.tray_hotkeys.apply_language(self.lang);
+                                self.persist_config();
+                            }
+                        },
+                    );
+                    inset_divider(ui, p);
+                    setting_row(
+                        ui,
+                        tr(l, "版本与更新", "Version & Updates"),
+                        Some(&match &self.update_state {
+                            UpdateCheckState::Idle => format!(
+                                "{} v{}",
+                                tr(l, "当前版本", "Current version"),
+                                CURRENT_VERSION
+                            ),
+                            UpdateCheckState::Checking => {
+                                tr(l, "正在检查 GitHub Releases 最新版本…", "Checking GitHub Releases…").into()
+                            }
+                            UpdateCheckState::UpToDate { latest } => format!(
+                                "{} ({latest})",
+                                tr(l, "已是最新版本", "You are up to date")
+                            ),
+                            UpdateCheckState::UpdateAvailable { latest, .. } => format!(
+                                "{} {latest}",
+                                tr(l, "发现新版本", "Update available:")
+                            ),
+                            UpdateCheckState::Error(err) => err.clone(),
+                        }),
+                        p,
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            match &self.update_state {
+                                UpdateCheckState::UpdateAvailable { url, .. } => {
+                                    let url_c = url.clone();
+                                    if ui
+                                        .button(tr(l, "前往下载", "Download"))
+                                        .clicked()
+                                    {
+                                        open_url_in_browser(&url_c);
+                                    }
+                                }
+                                _ => {
+                                    let busy = matches!(self.update_state, UpdateCheckState::Checking);
+                                    if ui
+                                        .add_enabled(
+                                            !busy,
+                                            egui::Button::new(tr(l, "检查更新", "Check for Updates")),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.update_state = UpdateCheckState::Checking;
+                                        self.update_rx = Some(spawn_update_check(ui.ctx().clone()));
+                                    }
+                                    if ui
+                                        .button("GitHub")
+                                        .on_hover_text(RELEASES_PAGE_URL)
+                                        .clicked()
+                                    {
+                                        open_url_in_browser(RELEASES_PAGE_URL);
+                                    }
+                                }
+                            }
+                        },
+                    );
+                    inset_divider(ui, p);
+                    setting_row(ui, tr(l, "外观主题", "Appearance"), Some(tr(l, "默认自动跟随 macOS 深浅色切换", "Follows macOS Light / Dark mode automatically")), p, |ui| {
                         let mut pref = self.appearance_pref;
                         if segmented_control(
                             ui,

@@ -1,3 +1,4 @@
+use crate::i18n::{Lang, tr};
 use global_hotkey::{
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
     hotkey::{Code, HotKey, Modifiers},
@@ -18,6 +19,7 @@ pub enum AppCommand {
     StartQuickOcr,
     StartScrollCapture,
     PinClipboard,
+    TogglePins,
     StartRecordMp4,
     StartRecordGif,
     TogglePauseRecording,
@@ -36,35 +38,67 @@ pub enum HotkeySlot {
     Record,
     Ocr,
     PinClipboard,
+    TogglePins,
 }
 
 impl HotkeySlot {
-    pub const ALL: [HotkeySlot; 5] = [
+    pub const ALL: [HotkeySlot; 6] = [
         HotkeySlot::Capture,
         HotkeySlot::Scroll,
         HotkeySlot::Record,
         HotkeySlot::Ocr,
         HotkeySlot::PinClipboard,
+        HotkeySlot::TogglePins,
     ];
 
-    pub fn title(self) -> &'static str {
+    pub fn title_l(self, lang: Lang) -> &'static str {
         match self {
-            HotkeySlot::Capture => "区域 / 窗口截图",
-            HotkeySlot::Scroll => "滚动长截图",
-            HotkeySlot::Record => "开始 / 停止录屏",
-            HotkeySlot::Ocr => "极速离线 OCR",
-            HotkeySlot::PinClipboard => "剪贴板一键贴图",
+            HotkeySlot::Capture => tr(lang, "区域 / 窗口截图", "Capture Area / Window"),
+            HotkeySlot::Scroll => tr(lang, "滚动长截图", "Scrolling Capture"),
+            HotkeySlot::Record => tr(lang, "开始 / 停止录屏", "Start / Stop Recording"),
+            HotkeySlot::Ocr => tr(lang, "极速离线 OCR", "Quick Offline OCR"),
+            HotkeySlot::PinClipboard => tr(lang, "剪贴板一键贴图", "Pin from Clipboard"),
+            HotkeySlot::TogglePins => tr(lang, "隐藏 / 显示全部贴图", "Toggle All Pins"),
         }
     }
 
-    pub fn subtitle(self) -> &'static str {
+    pub fn subtitle_l(self, lang: Lang) -> &'static str {
         match self {
-            HotkeySlot::Capture => "唤起实时透明选区并支持标注、打码与贴图",
-            HotkeySlot::Scroll => "自动或手动滚动拼接长网页 / 长聊天记录",
-            HotkeySlot::Record => "未录制时启动区域录屏，录制中再按立即停止并保存",
-            HotkeySlot::Ocr => "框选即刻提取文字并复制到剪贴板",
-            HotkeySlot::PinClipboard => "直接将系统剪贴板里的图片置顶贴在屏幕上",
+            HotkeySlot::Capture => tr(
+                lang,
+                "唤起实时透明选区并支持标注、打码与贴图",
+                "Open instant live selector with annotations, redaction & pin",
+            ),
+            HotkeySlot::Scroll => tr(
+                lang,
+                "自动或手动滚动拼接长网页 / 长聊天记录",
+                "Stitch long pages or chats automatically or manually",
+            ),
+            HotkeySlot::Record => tr(
+                lang,
+                "未录制时启动区域录屏，录制中再按立即停止并保存",
+                "Start area recording, or press again to stop & save",
+            ),
+            HotkeySlot::Ocr => tr(
+                lang,
+                "框选即刻提取文字并复制到剪贴板",
+                "Select any area to extract & copy text offline",
+            ),
+            HotkeySlot::PinClipboard => tr(
+                lang,
+                "直接将系统剪贴板里的图片置顶贴在屏幕上",
+                "Pin the current clipboard image floating on top",
+            ),
+            HotkeySlot::TogglePins => tr(
+                lang,
+                "一键隐藏或恢复所有置顶贴图窗口",
+                "Hide or restore all floating pinned windows at once",
+            ),
         }
+    }
+
+    pub fn title(self) -> &'static str {
+        self.title_l(Lang::Zh)
     }
 
     pub fn command(self) -> AppCommand {
@@ -74,6 +108,7 @@ impl HotkeySlot {
             HotkeySlot::Record => AppCommand::StartRecordMp4,
             HotkeySlot::Ocr => AppCommand::StartQuickOcr,
             HotkeySlot::PinClipboard => AppCommand::PinClipboard,
+            HotkeySlot::TogglePins => AppCommand::TogglePins,
         }
     }
 }
@@ -207,6 +242,7 @@ pub struct HotkeyConfig {
     pub record: Option<HotkeySpec>,
     pub ocr: Option<HotkeySpec>,
     pub pin_clipboard: Option<HotkeySpec>,
+    pub toggle_pins: Option<HotkeySpec>,
 }
 
 impl Default for HotkeyConfig {
@@ -217,6 +253,7 @@ impl Default for HotkeyConfig {
             record: Some(HotkeySpec::default_for_key("R")),
             ocr: Some(HotkeySpec::default_for_key("O")),
             pin_clipboard: Some(HotkeySpec::default_for_key("P")),
+            toggle_pins: Some(HotkeySpec::default_for_key("H")),
         }
     }
 }
@@ -229,6 +266,7 @@ impl HotkeyConfig {
             HotkeySlot::Record => self.record.as_ref(),
             HotkeySlot::Ocr => self.ocr.as_ref(),
             HotkeySlot::PinClipboard => self.pin_clipboard.as_ref(),
+            HotkeySlot::TogglePins => self.toggle_pins.as_ref(),
         }
     }
 
@@ -254,6 +292,7 @@ impl HotkeyConfig {
             HotkeySlot::Record => self.record = spec,
             HotkeySlot::Ocr => self.ocr = spec,
             HotkeySlot::PinClipboard => self.pin_clipboard = spec,
+            HotkeySlot::TogglePins => self.toggle_pins = spec,
         }
     }
 
@@ -460,13 +499,21 @@ pub struct TrayAndHotkeys {
     m_capture: MenuItem,
     m_scroll: MenuItem,
     m_rec_mp4: MenuItem,
+    m_rec_gif: MenuItem,
     m_ocr: MenuItem,
     m_pin_clip: MenuItem,
+    m_toggle_pins: MenuItem,
+    m_delay3: MenuItem,
+    m_delay5: MenuItem,
+    sub_delay: Option<Submenu>,
+    m_hub: MenuItem,
+    m_quit: MenuItem,
     m_stop_rec: MenuItem,
     m_pause_rec: MenuItem,
     m_rec_sep: PredefinedMenuItem,
     recording_rows_shown: bool,
     last_paused_label: bool,
+    lang: Lang,
     pub tx: mpsc::Sender<AppCommand>,
     pub rx: mpsc::Receiver<AppCommand>,
 }
@@ -510,7 +557,7 @@ fn build_tray_icon_rgba() -> Option<Icon> {
 }
 
 impl TrayAndHotkeys {
-    pub fn init(egui_ctx: egui::Context, hotkeys: &HotkeyConfig) -> Self {
+    pub fn init(egui_ctx: egui::Context, hotkeys: &HotkeyConfig, lang: Lang) -> Self {
         let (tx, rx) = mpsc::channel::<AppCommand>();
         let id_map: Arc<Mutex<HashMap<u32, AppCommand>>> = Arc::new(Mutex::new(HashMap::new()));
 
@@ -574,10 +621,18 @@ impl TrayAndHotkeys {
         let m_rec_sep = PredefinedMenuItem::separator();
 
         let m_pin_clip = MenuItem::new(
-            "剪贴板贴图",
+            tr(lang, "剪贴板贴图", "Pin from Clipboard"),
             true,
             hotkeys
                 .pin_clipboard
+                .as_ref()
+                .and_then(HotkeySpec::to_menu_accelerator),
+        );
+        let m_toggle_pins = MenuItem::new(
+            tr(lang, "隐藏 / 显示全部贴图", "Toggle All Pins"),
+            true,
+            hotkeys
+                .toggle_pins
                 .as_ref()
                 .and_then(HotkeySpec::to_menu_accelerator),
         );
@@ -592,8 +647,8 @@ impl TrayAndHotkeys {
         } else {
             None
         };
-        let m_hub = MenuItem::new("偏好设置…", true, prefs_accel);
-        let m_quit = MenuItem::new("退出 NullShot", true, quit_accel);
+        let m_hub = MenuItem::new(tr(lang, "偏好设置…", "Settings…"), true, prefs_accel);
+        let m_quit = MenuItem::new(tr(lang, "退出 NullShot", "Quit NullShot"), true, quit_accel);
 
         let id_m_capture: MenuId = m_capture.id().clone();
         let id_m_delay3: MenuId = m_delay3.id().clone();
@@ -605,6 +660,7 @@ impl TrayAndHotkeys {
         let id_m_stop_rec: MenuId = m_stop_rec.id().clone();
         let id_m_ocr: MenuId = m_ocr.id().clone();
         let id_m_pin_clip: MenuId = m_pin_clip.id().clone();
+        let id_m_toggle_pins: MenuId = m_toggle_pins.id().clone();
         let id_m_hub: MenuId = m_hub.id().clone();
         let id_m_quit: MenuId = m_quit.id().clone();
 
@@ -619,6 +675,7 @@ impl TrayAndHotkeys {
         let _ = menu.append(&m_rec_gif);
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&m_pin_clip);
+        let _ = menu.append(&m_toggle_pins);
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&m_hub);
         let _ = menu.append(&m_quit);
@@ -646,6 +703,8 @@ impl TrayAndHotkeys {
                 Some(AppCommand::StartQuickOcr)
             } else if ev.id == id_m_pin_clip {
                 Some(AppCommand::PinClipboard)
+            } else if ev.id == id_m_toggle_pins {
+                Some(AppCommand::TogglePins)
             } else if ev.id == id_m_hub {
                 Some(AppCommand::ShowHub)
             } else if ev.id == id_m_quit {
@@ -677,18 +736,53 @@ impl TrayAndHotkeys {
             m_capture,
             m_scroll,
             m_rec_mp4,
+            m_rec_gif,
             m_ocr,
             m_pin_clip,
+            m_toggle_pins,
+            m_delay3,
+            m_delay5,
+            sub_delay,
+            m_hub,
+            m_quit,
             m_stop_rec,
             m_pause_rec,
             m_rec_sep,
             recording_rows_shown: false,
             last_paused_label: false,
+            lang,
             tx,
             rx,
         };
+        this.apply_language(lang);
         let _ = this.apply_hotkeys(hotkeys);
         this
+    }
+
+    pub fn apply_language(&mut self, lang: Lang) {
+        self.lang = lang;
+        self.m_capture.set_text(tr(lang, "截取区域", "Capture Area"));
+        self.m_scroll.set_text(tr(lang, "滚动长图", "Scrolling Capture"));
+        self.m_ocr.set_text(tr(lang, "提取文字", "Extract Text (OCR)"));
+        self.m_delay3.set_text(tr(lang, "3 秒后截图", "Capture in 3s"));
+        self.m_delay5.set_text(tr(lang, "5 秒后截图", "Capture in 5s"));
+        if let Some(ref sub) = self.sub_delay {
+            sub.set_text(tr(lang, "延时截图", "Delayed Capture"));
+        }
+        self.m_rec_mp4.set_text(tr(lang, "录制视频", "Record Video"));
+        self.m_rec_gif.set_text(tr(lang, "录制 GIF", "Record GIF"));
+        self.m_pin_clip.set_text(tr(lang, "剪贴板贴图", "Pin from Clipboard"));
+        self.m_toggle_pins
+            .set_text(tr(lang, "隐藏 / 显示全部贴图", "Toggle All Pins"));
+        self.m_hub.set_text(tr(lang, "偏好设置…", "Settings…"));
+        self.m_quit.set_text(tr(lang, "退出 NullShot", "Quit NullShot"));
+        self.m_stop_rec
+            .set_text(tr(lang, "停止录制并保存", "Stop Recording & Save"));
+        self.m_pause_rec.set_text(if self.last_paused_label {
+            tr(lang, "继续录制", "Resume Recording")
+        } else {
+            tr(lang, "暂停录制", "Pause Recording")
+        });
     }
 
     /// Dynamically reveals/hides live recording controls at the top of the menu bar menu so
@@ -707,8 +801,11 @@ impl TrayAndHotkeys {
             self.recording_rows_shown = false;
         }
         if is_recording && self.last_paused_label != is_paused {
-            self.m_pause_rec
-                .set_text(if is_paused { "继续录制" } else { "暂停录制" });
+            self.m_pause_rec.set_text(if is_paused {
+                tr(self.lang, "继续录制", "Resume Recording")
+            } else {
+                tr(self.lang, "暂停录制", "Pause Recording")
+            });
             self.last_paused_label = is_paused;
         }
     }
@@ -744,6 +841,11 @@ impl TrayAndHotkeys {
             .set_accelerator(cfg.ocr.as_ref().and_then(HotkeySpec::to_menu_accelerator));
         let _ = self.m_pin_clip.set_accelerator(
             cfg.pin_clipboard
+                .as_ref()
+                .and_then(HotkeySpec::to_menu_accelerator),
+        );
+        let _ = self.m_toggle_pins.set_accelerator(
+            cfg.toggle_pins
                 .as_ref()
                 .and_then(HotkeySpec::to_menu_accelerator),
         );

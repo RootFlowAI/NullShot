@@ -390,6 +390,11 @@ pub trait PlatformBackend: Send + Sync {
     /// Toggles mouse click-through on a floating Pin window by title.
     fn set_pin_window_click_through(&self, _pin_title: &str, _click_through: bool) {}
 
+    /// Starts a native OS outbound file drag session (e.g. drag from History directly into WeChat/Lark/Finder).
+    fn start_file_drag(&self, _path: &std::path::Path) -> bool {
+        false
+    }
+
     /// Shows native OS non-activating scroll capture HUD + click-through green viewfinder frame.
     /// `on_action`: `1 = toggle auto-scroll`, `2 = finish`, `3 = cancel`.
     #[allow(clippy::too_many_arguments)]

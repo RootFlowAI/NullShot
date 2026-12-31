@@ -198,10 +198,19 @@ cat > "$ENTITLEMENTS_FILE" <<ENT
 ENT
 
 echo "[NullShot] Signing bundle with: $SIGN_ID"
-codesign --force --deep --options runtime --entitlements "$ENTITLEMENTS_FILE" --sign "$SIGN_ID" "$APP_DIR" 2>/dev/null \
-    || codesign --force --deep --entitlements "$ENTITLEMENTS_FILE" --sign "$SIGN_ID" "$APP_DIR"
+if [[ "$SIGN_ID" == "-" ]]; then
+    codesign --force --deep --entitlements "$ENTITLEMENTS_FILE" --sign "-" "$APP_DIR"
+else
+    # --timestamp + --options runtime are strictly required by Apple Notarization (notarytool)
+    codesign --force --deep --timestamp --options runtime \
+        --entitlements "$ENTITLEMENTS_FILE" \
+        --sign "$SIGN_ID" "$APP_DIR"
+fi
 rm -f "$ENTITLEMENTS_FILE"
-codesign -dv -r - "$APP_DIR" 2>&1 | grep -E "Identifier=|Authority=|designated =>" || true
+
+echo "[NullShot] Verifying code signature..."
+codesign --verify --deep --strict --verbose=2 "$APP_DIR" 2>&1 | tail -n 5 || true
+codesign -dv -r - "$APP_DIR" 2>&1 | grep -E "Identifier=|Authority=|TeamIdentifier=|Timestamp=|designated =>" || true
 
 echo "[NullShot] Done! Bundle size:"
 du -sh "$APP_DIR"

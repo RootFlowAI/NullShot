@@ -167,6 +167,7 @@ mod ffi {
         pub fn ns_set_launch_at_login(enabled: bool) -> bool;
         pub fn ns_activate_existing_instance() -> bool;
         pub fn ns_set_pin_window_click_through(title: *const c_char, click_through: bool);
+        pub fn ns_start_file_drag(file_path: *const c_char) -> bool;
         pub fn ns_register_reopen_callback(cb: extern "C" fn());
 
         pub fn ns_show_scroll_panels(
@@ -779,6 +780,13 @@ impl PlatformBackend for MacOsPlatform {
         if let Ok(c) = CString::new(pin_title) {
             unsafe { ffi::ns_set_pin_window_click_through(c.as_ptr(), click_through) };
         }
+    }
+
+    fn start_file_drag(&self, path: &std::path::Path) -> bool {
+        let Ok(c) = CString::new(path.to_string_lossy().as_ref()) else {
+            return false;
+        };
+        unsafe { ffi::ns_start_file_drag(c.as_ptr()) }
     }
 
     fn show_native_scroll_hud(

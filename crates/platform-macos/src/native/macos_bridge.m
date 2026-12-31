@@ -223,6 +223,63 @@ void ns_set_pin_window_click_through(const char *title, bool click_through) {
     });
 }
 
+@interface NullShotFileDragSource : NSObject <NSDraggingSource>
+@end
+
+@implementation NullShotFileDragSource
+- (NSDragOperation)draggingSession:(NSDraggingSession *)session
+sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
+    (void)session;
+    (void)context;
+    return NSDragOperationCopy;
+}
+@end
+
+static NullShotFileDragSource *gFileDragSource = nil;
+
+bool ns_start_file_drag(const char *file_path) {
+    if (!file_path) return false;
+    NSString *pathStr = [NSString stringWithUTF8String:file_path];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:pathStr]) return false;
+
+    void (^startDragBlock)(void) = ^{
+        NSWindow *win = [NSApp keyWindow];
+        if (!win) {
+            for (NSWindow *w in [NSApp windows]) {
+                if ((w.styleMask & NSWindowStyleMaskTitled) != 0 && w.isVisible) {
+                    win = w;
+                    break;
+                }
+            }
+        }
+        NSView *view = win.contentView;
+        NSEvent *ev = [NSApp currentEvent];
+        if (!view || !ev) return;
+
+        if (!gFileDragSource) {
+            gFileDragSource = [[NullShotFileDragSource alloc] init];
+        }
+        NSURL *fileURL = [NSURL fileURLWithPath:pathStr];
+        NSDraggingItem *item = [[NSDraggingItem alloc] initWithPasteboardWriter:fileURL];
+
+        NSImage *preview = [[NSImage alloc] initWithContentsOfFile:pathStr];
+        if (!preview) {
+            preview = [[NSWorkspace sharedWorkspace] iconForFile:pathStr];
+        }
+        NSPoint loc = [view convertPoint:ev.locationInWindow fromView:nil];
+        NSRect dragFrame = NSMakeRect(loc.x - 44.0, loc.y - 32.0, 88.0, 64.0);
+        [item setDraggingFrame:dragFrame contents:preview];
+        [view beginDraggingSessionWithItems:@[item] event:ev source:gFileDragSource];
+    };
+
+    if ([NSThread isMainThread]) {
+        startDragBlock();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), startDragBlock);
+    }
+    return true;
+}
+
 bool ns_request_screen_permission(void) {
     return CGRequestScreenCaptureAccess();
 }

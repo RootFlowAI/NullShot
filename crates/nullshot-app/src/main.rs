@@ -1,6 +1,7 @@
 mod app;
 mod config;
 mod history;
+mod i18n;
 mod icons;
 mod overlay;
 mod pin_window;
@@ -8,6 +9,7 @@ mod recorder_hud;
 mod scroll_capture;
 mod theme;
 mod tray_hotkeys;
+mod updater;
 
 use app::NullShotApp;
 use platform_api::PlatformBackend;

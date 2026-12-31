@@ -741,7 +741,7 @@ fn sample_image_edge_color(src: &RgbaImage) -> [u8; 3] {
 /// - Two-layer physical studio drop shadow (contact + ambient elevation)
 pub fn apply_beautifier(src: &RgbaImage, cfg: &BeautifySettings) -> RgbaImage {
     let scale = src.scale().max(1.0);
-    let pad = ((cfg.padding_px as f32) * scale).round().clamp(16.0, 200.0) as u32;
+    let pad = ((cfg.padding_px as f32) * scale).round().clamp(1.0, 200.0) as u32;
     let edge_rgb = sample_image_edge_color(src);
     let is_dark_card =
         (edge_rgb[0] as u32 * 299 + edge_rgb[1] as u32 * 587 + edge_rgb[2] as u32 * 114) < 128_000;
@@ -780,13 +780,13 @@ pub fn apply_beautifier(src: &RgbaImage, cfg: &BeautifySettings) -> RgbaImage {
         cfg.background,
         BeautifyBackground::PureWhite | BeautifyBackground::LavenderMist
     );
-    let shadow_alpha = cfg.shadow_strength.clamp(0.0, 0.85);
+    let shadow_alpha = cfg.shadow_strength.clamp(0.0, 1.0);
 
-    // Two-layer studio shadow scaled proportionally to `pad` so it NEVER clips even at min padding (16px)!
-    let amb_blur = (pad as f32 * 0.42).clamp(8.0, 64.0);
-    let amb_dy = (pad as f32 * 0.18).clamp(3.0, 24.0);
-    let con_blur = (pad as f32 * 0.14).clamp(3.0, 14.0);
-    let con_dy = (pad as f32 * 0.06).clamp(1.5, 6.0);
+    // Two-layer studio shadow scaled smoothly down to 1px padding so tiny margins stay clean!
+    let amb_blur = (pad as f32 * 0.45).clamp(1.5, 64.0);
+    let amb_dy = (pad as f32 * 0.18).clamp(0.5, 24.0);
+    let con_blur = (pad as f32 * 0.14).clamp(1.0, 14.0);
+    let con_dy = (pad as f32 * 0.06).clamp(0.5, 6.0);
 
     let card_ox = pad + bezel_u;
     let card_oy = pad + bezel_u;

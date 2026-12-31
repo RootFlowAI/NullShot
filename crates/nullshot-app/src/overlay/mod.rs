@@ -3216,9 +3216,9 @@ pub fn show_capture_overlay(
                                     Vec2::new(inner_w, 22.0),
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        let mut pad = (state.beautify.padding_px as i32).clamp(16, 64);
-                                        mac_slider(ui, &mut pad, 16, 64, " px", &p);
-                                        state.beautify.padding_px = pad.clamp(16, 64) as u32;
+                                        let mut pad = (state.beautify.padding_px as i32).clamp(1, 64);
+                                        mac_slider(ui, &mut pad, 1, 64, " px", &p);
+                                        state.beautify.padding_px = pad.clamp(1, 64) as u32;
                                         let lw = ui.available_width().max(60.0);
                                         ui.allocate_ui_with_layout(
                                             Vec2::new(lw, 22.0),
@@ -3253,8 +3253,8 @@ pub fn show_capture_overlay(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         let mut sh = (state.beautify.shadow_strength * 100.0).round() as i32;
-                                        mac_slider(ui, &mut sh, 0, 80, "%", &p);
-                                        state.beautify.shadow_strength = sh as f32 / 100.0;
+                                        mac_slider(ui, &mut sh, 0, 100, "%", &p);
+                                        state.beautify.shadow_strength = (sh.clamp(0, 100) as f32) / 100.0;
                                         let lw = ui.available_width().max(60.0);
                                         ui.allocate_ui_with_layout(
                                             Vec2::new(lw, 22.0),

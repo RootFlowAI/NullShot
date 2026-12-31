@@ -888,6 +888,10 @@ impl NullShotApp {
         // the Hub/Config window in front of it and can hand focus straight back after capture!
         self.platform.save_previous_front_app();
 
+        // Snapshot window list BEFORE activating NullShot too so open popovers/dropdowns/menus
+        // remain in `windows` for instant smart snapping even after focus switches!
+        let windows = self.platform.windows().unwrap_or_default();
+
         // Snapshot ALL connected displays in parallel BEFORE activating NullShot so open dropdowns,
         // context menus, and hover popovers on ANY monitor stay frozen intact and cross-monitor
         // mouse movement is instantaneous!
@@ -922,7 +926,6 @@ impl NullShotApp {
         }
         let frozen_backdrop = display_backdrops.remove(&target_disp_id);
 
-        let windows = self.platform.windows().unwrap_or_default();
         let seq = self.alloc_seq();
         self.overlay = Some(CaptureOverlayState::new_live_selector(
             seq,

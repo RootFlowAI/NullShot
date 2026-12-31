@@ -216,10 +216,14 @@ pub struct CaptureOverlayState {
     /// stretching or re-capturing live desktop pixels).
     capture_origin_rect: Option<Rect>,
     hovered_target: Option<SnapTarget>,
+    snap_candidates: Vec<SnapTarget>,
+    snap_level: usize,
+    snap_scroll_accum: f32,
+    animated_snap_rect: Option<Rect>,
     last_ax_probe: Instant,
     last_ax_pos: Option<Pos2>,
-    cached_ax_rect: Option<Rect>,
-    ax_rx: Option<mpsc::Receiver<Option<(f32, f32, f32, f32)>>>,
+    cached_ax_rects: Vec<Rect>,
+    ax_rx: Option<mpsc::Receiver<Vec<(f32, f32, f32, f32)>>>,
     ax_in_flight: bool,
     pub active_tool: ToolKind,
     pub stroke_color: [u8; 4],
@@ -350,7 +354,10 @@ pub fn show_capture_overlay(
                         state.loupe_snapshot = None;
                         state.loupe_rx = None;
                         state.hovered_target = None;
-                        state.cached_ax_rect = None;
+                        state.snap_candidates.clear();
+                        state.snap_level = 0;
+                        state.animated_snap_rect = None;
+                        state.cached_ax_rects.clear();
                         state.last_ax_pos = None;
                         state.display = next_disp.clone();
                         vp_ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::new(
@@ -609,7 +616,38 @@ pub fn show_capture_overlay(
             && !state.is_standalone_image
         {
             if let Some(pos) = pointer_pos {
-                state.update_hover_snap(platform, pos, win_origin, viewport_rect);
+                state.update_hover_snap(platform, &vp_ctx, pos, win_origin, viewport_rect);
+            }
+            // Tab / Shift+Tab or Mouse Wheel cycles through smart snap hierarchy (element -> panel -> window -> full screen)!
+            let (tab_next, tab_prev, scroll_y) = vp_ctx.input(|i| {
+                let tab = i.key_pressed(egui::Key::Tab);
+                (
+                    tab && !i.modifiers.shift,
+                    tab && i.modifiers.shift,
+                    i.smooth_scroll_delta.y,
+                )
+            });
+            let mut step: i32 = 0;
+            if tab_next {
+                step += 1;
+            } else if tab_prev {
+                step -= 1;
+            } else if scroll_y.abs() > 0.1 {
+                state.snap_scroll_accum += scroll_y;
+                if state.snap_scroll_accum >= 22.0 {
+                    step += 1;
+                    state.snap_scroll_accum = 0.0;
+                } else if state.snap_scroll_accum <= -22.0 {
+                    step -= 1;
+                    state.snap_scroll_accum = 0.0;
+                }
+            }
+            if step != 0 && state.snap_candidates.len() > 1 {
+                let n = state.snap_candidates.len() as i32;
+                let cur = state.snap_level as i32;
+                state.snap_level = ((cur + step).rem_euclid(n)) as usize;
+                state.hovered_target = state.snap_candidates.get(state.snap_level).cloned();
+                vp_ctx.request_repaint();
             }
         }
 
@@ -1493,9 +1531,45 @@ pub fn show_capture_overlay(
         }
 
         // Soft translucent scrim ONLY outside the active/hovered region (live desktop shines through inside!)
-        let active_box = state
-            .selection
-            .or_else(|| state.hovered_target.as_ref().map(|t| t.rect));
+        // During Stage 1 hover, glide the highlight frame smoothly toward the snapped element/window!
+        let active_box = if let Some(sel) = state.selection {
+            state.animated_snap_rect = Some(sel);
+            Some(sel)
+        } else if let Some(target) = &state.hovered_target {
+            let target_r = target.rect;
+            let disp_r = match state.animated_snap_rect {
+                Some(cur) => {
+                    let k = 0.36f32;
+                    let nr = Rect::from_min_max(
+                        Pos2::new(
+                            cur.min.x + (target_r.min.x - cur.min.x) * k,
+                            cur.min.y + (target_r.min.y - cur.min.y) * k,
+                        ),
+                        Pos2::new(
+                            cur.max.x + (target_r.max.x - cur.max.x) * k,
+                            cur.max.y + (target_r.max.y - cur.max.y) * k,
+                        ),
+                    );
+                    let diff = (nr.min.x - target_r.min.x)
+                        .abs()
+                        .max((nr.min.y - target_r.min.y).abs())
+                        .max((nr.max.x - target_r.max.x).abs())
+                        .max((nr.max.y - target_r.max.y).abs());
+                    if diff > 0.6 {
+                        vp_ctx.request_repaint();
+                        nr
+                    } else {
+                        target_r
+                    }
+                }
+                None => target_r,
+            };
+            state.animated_snap_rect = Some(disp_r);
+            Some(disp_r)
+        } else {
+            state.animated_snap_rect = None;
+            None
+        };
         let scrim = if state.session.is_some() {
             Color32::from_rgba_unmultiplied(8, 10, 15, 112)
         } else {
@@ -1554,11 +1628,21 @@ pub fn show_capture_overlay(
                 ((sel.width() * scale).round() as u32, (sel.height() * scale).round() as u32)
             };
             let dim_label = if state.session.is_none() {
-                if let Some(t) = &state.hovered_target {
-                    if !t.label.is_empty() && state.selection.is_none() {
-                        format!("{} · {} × {}", t.label, pw, ph)
+                if let Some(t_hit) = &state.hovered_target {
+                    let level_hint = if state.snap_candidates.len() > 1 && state.selection.is_none() {
+                        format!(
+                            " · {}/{} {}",
+                            state.snap_level + 1,
+                            state.snap_candidates.len(),
+                            t("Tab/滚轮切换", "Tab/Scroll")
+                        )
                     } else {
-                        format!("{pw} × {ph}")
+                        String::new()
+                    };
+                    if !t_hit.label.is_empty() && state.selection.is_none() {
+                        format!("{} · {} × {}{}", t_hit.label, pw, ph, level_hint)
+                    } else {
+                        format!("{pw} × {ph}{level_hint}")
                     }
                 } else {
                     format!("{pw} × {ph}")

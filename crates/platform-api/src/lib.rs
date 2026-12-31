@@ -186,6 +186,9 @@ pub struct WindowInfo {
     pub id: u32,
     pub title: String,
     pub app_name: String,
+    /// Owning OS process ID (used to penetrate our own overlay when querying UI element trees).
+    #[serde(default)]
+    pub owner_pid: i32,
     /// Logical coordinates matching screen space.
     pub logical_x: f32,
     pub logical_y: f32,
@@ -319,6 +322,18 @@ pub trait PlatformBackend: Send + Sync {
 
     /// Returns the UI element bounding box at a global logical point, if available.
     fn element_rect_at(&self, logical_x: f32, logical_y: f32) -> Option<(f32, f32, f32, f32)>;
+
+    /// Queries the target application (`owner_pid`) directly via Accessibility API to penetrate
+    /// NullShot's own fullscreen capture overlay, returning the full UI hierarchy at `(logical_x, logical_y)`
+    /// ordered from innermost element to outermost container `(x, y, width, height)`.
+    fn element_hierarchy_at(
+        &self,
+        _owner_pid: i32,
+        _logical_x: f32,
+        _logical_y: f32,
+    ) -> Vec<(f32, f32, f32, f32)> {
+        Vec::new()
+    }
 
     /// Offline on-device OCR (accurate mode, Chinese + English + language correction).
     fn recognize_text(&self, image: &RgbaImage) -> PlatformResult<Vec<OcrTextBlock>>;

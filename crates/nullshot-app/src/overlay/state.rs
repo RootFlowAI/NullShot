@@ -46,9 +46,13 @@ impl CaptureOverlayState {
             selection: None,
             capture_origin_rect: None,
             hovered_target: None,
+            snap_candidates: Vec::new(),
+            snap_level: 0,
+            snap_scroll_accum: 0.0,
+            animated_snap_rect: None,
             last_ax_probe: Instant::now() - Duration::from_secs(1),
             last_ax_pos: None,
-            cached_ax_rect: None,
+            cached_ax_rects: Vec::new(),
             ax_rx: None,
             ax_in_flight: false,
             active_tool: ToolKind::Select,
@@ -455,6 +459,7 @@ impl CaptureOverlayState {
     pub(super) fn update_hover_snap(
         &mut self,
         platform: &Arc<dyn PlatformBackend>,
+        vp_ctx: &egui::Context,
         pos: Pos2,
         win_origin: Pos2,
         viewport_rect: Rect,
@@ -462,36 +467,27 @@ impl CaptureOverlayState {
         let global_x = win_origin.x + pos.x;
         let global_y = win_origin.y + pos.y;
 
-        // 1. Find top-most OS window under cursor
-        let win_match = self
+        // 1. Collect all OS windows under cursor (topmost first, including popovers/dropdowns/menus!)
+        let matching_wins: Vec<&WindowInfo> = self
             .windows
             .iter()
-            .find(|w| {
+            .filter(|w| {
                 global_x >= w.logical_x
                     && global_x <= w.logical_x + w.logical_width
                     && global_y >= w.logical_y
                     && global_y <= w.logical_y + w.logical_height
             })
-            .map(|w| {
-                let r = Rect::from_min_size(
-                    Pos2::new(w.logical_x - win_origin.x, w.logical_y - win_origin.y),
-                    Vec2::new(w.logical_width, w.logical_height),
-                )
-                .intersect(viewport_rect);
-                let label = if !w.app_name.is_empty() {
-                    w.app_name.clone()
-                } else {
-                    w.title.clone()
-                };
-                SnapTarget { rect: r, label }
-            });
+            .collect();
+        let top_win = matching_wins.first().copied();
 
-        // 2. Non-blocking UI-element probe via Accessibility API (runs off the UI thread so cursor & drag stay 120fps!)
+        // 2. Non-blocking PID-targeted UI-element hierarchy probe via Accessibility API
+        //    (queries target app PID directly so it 100% penetrates NullShot's own fullscreen overlay!)
         if let Some(rx) = &self.ax_rx {
-            if let Ok(res) = rx.try_recv() {
+            if let Ok(raw_rects) = rx.try_recv() {
                 self.ax_in_flight = false;
                 self.ax_rx = None;
-                self.cached_ax_rect = res
+                self.cached_ax_rects = raw_rects
+                    .into_iter()
                     .map(|(x, y, w, h)| {
                         Rect::from_min_size(
                             Pos2::new(x - win_origin.x, y - win_origin.y),
@@ -499,39 +495,121 @@ impl CaptureOverlayState {
                         )
                         .intersect(viewport_rect)
                     })
-                    .filter(|r| r.width() >= 36.0 && r.height() >= 24.0);
+                    .filter(|r| r.width() >= 20.0 && r.height() >= 18.0)
+                    .collect();
             }
         }
-        let moved = self.last_ax_pos.is_none_or(|p| p.distance(pos) > 5.0);
-        if moved && !self.ax_in_flight && self.last_ax_probe.elapsed() >= Duration::from_millis(75) {
+        let moved_far = self.last_ax_pos.is_none_or(|p| p.distance(pos) > 12.0);
+        let moved = self.last_ax_pos.is_none_or(|p| p.distance(pos) > 4.0);
+        if moved_far {
+            // Reset hierarchy level to tightest smart match when cursor moves onto a new area
+            self.snap_level = 0;
+            self.snap_scroll_accum = 0.0;
+        }
+        if moved && !self.ax_in_flight && self.last_ax_probe.elapsed() >= Duration::from_millis(55) {
             self.last_ax_probe = Instant::now();
             self.last_ax_pos = Some(pos);
-            self.ax_in_flight = true;
-            let (tx, rx) = mpsc::channel();
-            self.ax_rx = Some(rx);
-            let plat = platform.clone();
-            thread::spawn(move || {
-                let r = plat.element_rect_at(global_x, global_y);
-                let _ = tx.send(r);
-            });
-        }
-
-        // Prefer a sensible UI element inside the hovered window if it's cleanly smaller than the whole window
-        if let Some(ax_r) = self.cached_ax_rect {
-            if let Some(win) = &win_match {
-                let ax_area = ax_r.width() * ax_r.height();
-                let win_area = (win.rect.width() * win.rect.height()).max(1.0);
-                if ax_area > 1200.0 && ax_area < win_area * 0.92 {
-                    self.hovered_target = Some(SnapTarget {
-                        rect: ax_r,
-                        label: win.label.clone(),
+            if let Some(tw) = top_win {
+                if tw.owner_pid > 0 {
+                    self.ax_in_flight = true;
+                    let (tx, rx) = mpsc::channel();
+                    self.ax_rx = Some(rx);
+                    let plat = platform.clone();
+                    let ctx_c = vp_ctx.clone();
+                    let pid = tw.owner_pid;
+                    thread::spawn(move || {
+                        let rects = plat.element_hierarchy_at(pid, global_x, global_y);
+                        let _ = tx.send(rects);
+                        ctx_c.request_repaint();
                     });
-                    return;
+                } else {
+                    self.cached_ax_rects.clear();
                 }
+            } else {
+                self.cached_ax_rects.clear();
             }
         }
 
-        self.hovered_target = win_match;
+        // 3. Assemble deduplicated hierarchy stack:
+        //    Innermost UI element -> parent panels -> topmost window/popover -> underlying windows -> Full Screen!
+        let mut candidates: Vec<SnapTarget> = Vec::new();
+        let mut push_unique = |rect: Rect, label: String| {
+            if rect.width() < 18.0 || rect.height() < 18.0 {
+                return;
+            }
+            let dup = candidates.iter().any(|c| {
+                (c.rect.min.x - rect.min.x).abs() <= 8.0
+                    && (c.rect.min.y - rect.min.y).abs() <= 8.0
+                    && (c.rect.max.x - rect.max.x).abs() <= 8.0
+                    && (c.rect.max.y - rect.max.y).abs() <= 8.0
+            });
+            if !dup {
+                candidates.push(SnapTarget { rect, label });
+            }
+        };
+
+        if let Some(tw) = top_win {
+            let tw_rect = Rect::from_min_size(
+                Pos2::new(tw.logical_x - win_origin.x, tw.logical_y - win_origin.y),
+                Vec2::new(tw.logical_width, tw.logical_height),
+            )
+            .intersect(viewport_rect);
+            let tw_name = if !tw.app_name.is_empty() {
+                tw.app_name.clone()
+            } else {
+                tw.title.clone()
+            };
+            let tw_area = (tw_rect.width() * tw_rect.height()).max(1.0);
+
+            // AX UI elements inside the hovered window (from innermost button/card up to panel)
+            for &ax_r in &self.cached_ax_rects {
+                let ax_clipped = ax_r.intersect(tw_rect);
+                let ax_area = ax_clipped.width() * ax_clipped.height();
+                if ax_area >= 400.0 && ax_area < tw_area * 0.94 && ax_clipped.contains(pos) {
+                    let lbl = if tw_name.is_empty() {
+                        t("界面元素", "UI Element").to_string()
+                    } else {
+                        format!("{tw_name} · {}", t("元素", "Element"))
+                    };
+                    push_unique(ax_clipped, lbl);
+                }
+            }
+
+            // Topmost window / popup / dropdown itself
+            let win_lbl = if tw.layer > 0 && !tw_name.is_empty() {
+                format!("{tw_name} · {}", t("弹窗/菜单", "Popup"))
+            } else {
+                tw_name
+            };
+            push_unique(tw_rect, win_lbl);
+        }
+
+        // Underlying OS windows beneath the cursor
+        for w in matching_wins.into_iter().skip(1) {
+            let r = Rect::from_min_size(
+                Pos2::new(w.logical_x - win_origin.x, w.logical_y - win_origin.y),
+                Vec2::new(w.logical_width, w.logical_height),
+            )
+            .intersect(viewport_rect);
+            let lbl = if !w.app_name.is_empty() {
+                w.app_name.clone()
+            } else {
+                w.title.clone()
+            };
+            push_unique(r, lbl);
+        }
+
+        // Outermost fallback: full active screen (works seamlessly on empty desktop too!)
+        push_unique(viewport_rect, t("全屏", "Full Screen").to_string());
+
+        self.snap_candidates = candidates;
+        if self.snap_candidates.is_empty() {
+            self.snap_level = 0;
+            self.hovered_target = None;
+        } else {
+            self.snap_level = self.snap_level.min(self.snap_candidates.len() - 1);
+            self.hovered_target = Some(self.snap_candidates[self.snap_level].clone());
+        }
     }
 
     /// Formats OCR blocks (filtered to active crop if resized) into clean top-to-bottom text.

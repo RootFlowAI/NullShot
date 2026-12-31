@@ -325,7 +325,9 @@ char *ns_list_windows_json(void) {
             if (ownerPid == myPid) continue;
 
             int layer = [info[(id)kCGWindowLayer] intValue];
-            if (layer < 0 || layer > 25) continue;
+            // Include normal windows (0), floating panels/tooltips/popovers (3..101), and menus/dropdowns (101..1000),
+            // while skipping desktop wallpaper (layer < 0) and screen-saver / shield layers (> 1000).
+            if (layer < 0 || layer > 1000) continue;
 
             double alpha = [info[(id)kCGWindowAlpha] doubleValue];
             if (alpha <= 0.01) continue;
@@ -334,16 +336,22 @@ char *ns_list_windows_json(void) {
             if (!CGRectMakeWithDictionaryRepresentation((CFDictionaryRef)info[(id)kCGWindowBounds], &bounds)) {
                 continue;
             }
-            if (bounds.size.width < 24 || bounds.size.height < 24) continue;
+            if (bounds.size.width < 20 || bounds.size.height < 20) continue;
 
             uint32_t wid = [info[(id)kCGWindowNumber] unsignedIntValue];
             NSString *title = info[(id)kCGWindowName] ?: @"";
             NSString *owner = info[(id)kCGWindowOwnerName] ?: @"";
 
+            // Skip invisible WindowServer backdrop/wallpaper & fullscreen Dock desktop overlay
+            if ([owner isEqualToString:@"Window Server"]) continue;
+            if ([owner isEqualToString:@"Dock"] && [title isEqualToString:@"Desktop Picture"]) continue;
+            if ([owner isEqualToString:@"Dock"] && bounds.size.width > 1000 && bounds.size.height > 600) continue;
+
             [arr addObject:@{
                 @"id": @(wid),
                 @"title": title,
                 @"app_name": owner,
+                @"owner_pid": @(ownerPid),
                 @"logical_x": @(bounds.origin.x),
                 @"logical_y": @(bounds.origin.y),
                 @"logical_width": @(bounds.size.width),
@@ -548,6 +556,91 @@ bool ns_element_rect_at(float x, float y, float *out_x, float *out_y, float *out
     if (sizeVal) CFRelease(sizeVal);
     CFRelease(elem);
     return ok;
+}
+
+static bool ax_read_element_rect(AXUIElementRef elem, CGRect *outRect) {
+    if (!elem || !outRect) return false;
+    CFTypeRef posVal = NULL;
+    CFTypeRef sizeVal = NULL;
+    CGPoint pt = CGPointZero;
+    CGSize sz = CGSizeZero;
+    bool ok = false;
+    if (AXUIElementCopyAttributeValue(elem, kAXPositionAttribute, &posVal) == kAXErrorSuccess &&
+        AXUIElementCopyAttributeValue(elem, kAXSizeAttribute, &sizeVal) == kAXErrorSuccess) {
+        if (AXValueGetValue((AXValueRef)posVal, kAXValueTypeCGPoint, &pt) &&
+            AXValueGetValue((AXValueRef)sizeVal, kAXValueTypeCGSize, &sz)) {
+            if (isfinite(pt.x) && isfinite(pt.y) && isfinite(sz.width) && isfinite(sz.height) &&
+                sz.width >= 16.0 && sz.height >= 16.0 && sz.width < 20000.0 && sz.height < 20000.0) {
+                *outRect = CGRectMake(pt.x, pt.y, sz.width, sz.height);
+                ok = true;
+            }
+        }
+    }
+    if (posVal) CFRelease(posVal);
+    if (sizeVal) CFRelease(sizeVal);
+    return ok;
+}
+
+char *ns_element_hierarchy_at_json(int32_t owner_pid, float x, float y) {
+    @autoreleasepool {
+        if (!AXIsProcessTrusted() || owner_pid <= 0) {
+            return strdup("[]");
+        }
+        // Query the target app PID directly so we 100% penetrate NullShot's own fullscreen overlay!
+        AXUIElementRef appElem = AXUIElementCreateApplication((pid_t)owner_pid);
+        if (!appElem) return strdup("[]");
+        AXUIElementSetMessagingTimeout(appElem, 0.12f);
+
+        AXUIElementRef hitElem = NULL;
+        AXError err = AXUIElementCopyElementAtPosition(appElem, x, y, &hitElem);
+        CFRelease(appElem);
+        if (err != kAXErrorSuccess || !hitElem) {
+            return strdup("[]");
+        }
+
+        NSMutableArray *rects = [NSMutableArray array];
+        CGRect prevRect = CGRectZero;
+        BOOL hasPrev = NO;
+
+        AXUIElementRef cur = hitElem; // ownership held; released at end of loop step
+        for (int depth = 0; depth < 18 && cur != NULL; depth++) {
+            CGRect r = CGRectZero;
+            if (ax_read_element_rect(cur, &r)) {
+                // Keep only elements that enclose the cursor (within 4px) and meaningfully grow from previous level
+                if (x >= r.origin.x - 4.0 && x <= r.origin.x + r.size.width + 4.0 &&
+                    y >= r.origin.y - 4.0 && y <= r.origin.y + r.size.height + 4.0) {
+                    BOOL distinct = !hasPrev
+                        || fabs(r.origin.x - prevRect.origin.x) > 7.0
+                        || fabs(r.origin.y - prevRect.origin.y) > 7.0
+                        || fabs(r.size.width - prevRect.size.width) > 10.0
+                        || fabs(r.size.height - prevRect.size.height) > 10.0;
+                    if (distinct) {
+                        [rects addObject:@{
+                            @"x": @(r.origin.x),
+                            @"y": @(r.origin.y),
+                            @"w": @(r.size.width),
+                            @"h": @(r.size.height),
+                        }];
+                        prevRect = r;
+                        hasPrev = YES;
+                    }
+                }
+            }
+
+            CFTypeRef parentVal = NULL;
+            AXError pErr = AXUIElementCopyAttributeValue(cur, kAXParentAttribute, &parentVal);
+            CFRelease(cur);
+            if (pErr == kAXErrorSuccess && parentVal && CFGetTypeID(parentVal) == AXUIElementGetTypeID()) {
+                cur = (AXUIElementRef)parentVal;
+            } else {
+                if (parentVal) CFRelease(parentVal);
+                cur = NULL;
+            }
+        }
+        if (cur) CFRelease(cur);
+
+        return ns_json_from_object(rects);
+    }
 }
 
 static CGImageRef create_cgimage_from_rgba(const uint8_t *rgba, uint32_t width, uint32_t height) {

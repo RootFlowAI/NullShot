@@ -55,6 +55,7 @@ NsImageBuffer ns_capture_display(uint32_t display_id);
 NsImageBuffer ns_capture_region(uint32_t display_id, float x, float y, float w, float h);
 
 bool ns_element_rect_at(float x, float y, float *out_x, float *out_y, float *out_w, float *out_h);
+char *ns_element_hierarchy_at_json(int32_t owner_pid, float x, float y);
 
 char *ns_recognize_text_json(const uint8_t *rgba, uint32_t width, uint32_t height);
 char *ns_recognize_text_fast_json(const uint8_t *rgba, uint32_t width, uint32_t height);

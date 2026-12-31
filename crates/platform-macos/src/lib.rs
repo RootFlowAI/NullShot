@@ -93,6 +93,7 @@ mod ffi {
             out_w: *mut f32,
             out_h: *mut f32,
         ) -> bool;
+        pub fn ns_element_hierarchy_at_json(owner_pid: i32, x: f32, y: f32) -> *mut c_char;
 
         pub fn ns_recognize_text_json(rgba: *const u8, width: u32, height: u32) -> *mut c_char;
         pub fn ns_recognize_text_fast_json(rgba: *const u8, width: u32, height: u32) -> *mut c_char;
@@ -398,6 +399,31 @@ impl PlatformBackend for MacOsPlatform {
         } else {
             None
         }
+    }
+
+    fn element_hierarchy_at(
+        &self,
+        owner_pid: i32,
+        logical_x: f32,
+        logical_y: f32,
+    ) -> Vec<(f32, f32, f32, f32)> {
+        #[derive(serde::Deserialize)]
+        struct AxRect {
+            x: f32,
+            y: f32,
+            w: f32,
+            h: f32,
+        }
+        let Some(json) =
+            Self::take_c_string(unsafe { ffi::ns_element_hierarchy_at_json(owner_pid, logical_x, logical_y) })
+        else {
+            return Vec::new();
+        };
+        serde_json::from_str::<Vec<AxRect>>(&json)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| (r.x, r.y, r.w, r.h))
+            .collect()
     }
 
     fn recognize_text(&self, image: &RgbaImage) -> PlatformResult<Vec<OcrTextBlock>> {

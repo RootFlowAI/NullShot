@@ -885,8 +885,12 @@ impl NullShotApp {
         };
         let target_disp_id = target_display.id;
 
-        // Remember which external app had focus BEFORE NullShot activates so we never drag
-        // the Hub/Config window in front of it and can hand focus straight back after capture!
+        // Remember which external app had focus BEFORE NullShot activates and synchronously hide any
+        // open Hub/Config window so AppKit/winit can NEVER pop Hub in front during or after capture!
+        if self.hub_visible {
+            self.hub_visible = false;
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
         self.platform.save_previous_front_app();
 
         // Snapshot window list BEFORE activating NullShot too so open popovers/dropdowns/menus

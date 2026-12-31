@@ -5,13 +5,15 @@ static uint64_t gFocusSessionGen = 0;
 
 void ns_save_previous_front_app(void) {
     gFocusSessionGen++;
-    // Hide any lingering stale capture overlay windows synchronously so rapid re-triggers
-    // can never collide with or resurrect a previous capture NSWindow!
+    // Hide any lingering stale capture overlay windows AND any open background Hub/Config window
+    // synchronously BEFORE NullShot activates so AppKit can NEVER yank Hub in front of the user's app!
     if ([NSThread isMainThread]) {
         for (NSWindow *win in [NSApp windows]) {
             if ((win.styleMask & NSWindowStyleMaskTitled) == 0 &&
                 [win.title isEqualToString:@"NullShot Capture"] &&
                 win.isVisible) {
+                [win orderOut:nil];
+            } else if ((win.styleMask & NSWindowStyleMaskTitled) != 0 && win.isVisible) {
                 [win orderOut:nil];
             }
         }
@@ -19,30 +21,27 @@ void ns_save_previous_front_app(void) {
     NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
     if (front && front.processIdentifier != getpid()) {
         gPreviousFrontApp = front;
-    } else {
+    } else if (gPreviousFrontApp && gPreviousFrontApp.isTerminated) {
         gPreviousFrontApp = nil;
     }
+    // Note: if front IS NullShot (e.g. rapid re-capture or post-scroll editor), keep the last
+    // valid external gPreviousFrontApp so closing the overlay STILL hands focus cleanly back!
 }
 
 void ns_restore_previous_front_app(void) {
     NSRunningApplication *prev = gPreviousFrontApp;
-    gPreviousFrontApp = nil;
     uint64_t myGen = gFocusSessionGen;
     if (!prev || prev.isTerminated) {
         return;
     }
 
     // Run synchronously on main thread BEFORE winit closes captureWin!
-    // Temporarily keep any open Hub window transparent + ordered back during the ~5ms
-    // WindowServer app-activation handoff so AppKit can NEVER flash Hub on top!
-    NSMutableArray<NSWindow *> *mutedHubWins = [NSMutableArray array];
+    // Ensure any Hub window stays ordered out so AppKit can NEVER promote Hub during handoff!
     void (^beginRestore)(void) = ^{
         if (gFocusSessionGen != myGen || prev.isTerminated) return;
         for (NSWindow *win in [NSApp windows]) {
             if ((win.styleMask & NSWindowStyleMaskTitled) != 0 && win.isVisible) {
-                win.alphaValue = 0.0;
-                [win orderBack:nil];
-                [mutedHubWins addObject:win];
+                [win orderOut:nil];
             }
         }
         [prev activateWithOptions:NSApplicationActivateIgnoringOtherApps];
@@ -57,20 +56,13 @@ void ns_restore_previous_front_app(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(80 * NSEC_PER_MSEC)),
                    dispatch_get_main_queue(), ^{
         if (gFocusSessionGen == myGen && !prev.isTerminated) {
-            for (NSWindow *win in mutedHubWins) {
-                if (win.isVisible) {
-                    [win orderBack:nil];
+            for (NSWindow *win in [NSApp windows]) {
+                if ((win.styleMask & NSWindowStyleMaskTitled) != 0 && win.isVisible) {
+                    [win orderOut:nil];
                 }
             }
             [prev activateWithOptions:NSApplicationActivateIgnoringOtherApps];
         }
-        // Always restore opacity once the previous app is firmly in front (zero visible flash!)
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(40 * NSEC_PER_MSEC)),
-                       dispatch_get_main_queue(), ^{
-            for (NSWindow *win in mutedHubWins) {
-                win.alphaValue = 1.0;
-            }
-        });
     });
 }
 
@@ -149,13 +141,12 @@ static void ns_enhance_overlay_windows_impl(uint32_t display_id, uint64_t expect
             [hudWin orderFrontRegardless];
         }
         if (captureWin && captureWin.isVisible) {
-            [NSApp activateIgnoringOtherApps:YES];
-            // Never yank a background Hub/Settings window in front of the user's active app!
-            if (gPreviousFrontApp != nil) {
-                for (NSWindow *tw in titledWins) {
-                    [tw orderBack:nil];
-                }
+            // Order out ANY background Hub/Config window BEFORE activating NullShot so AppKit
+            // can NEVER yank Hub in front of the user's active app or flash it on capture exit!
+            for (NSWindow *tw in titledWins) {
+                [tw orderOut:nil];
             }
+            [NSApp activateIgnoringOtherApps:YES];
             [captureWin makeKeyAndOrderFront:nil];
         } else if (display_id != 0 && retries_left > 0) {
             // winit creates the new NSWindow asynchronously on the first viewport paint; retry once on next frame.

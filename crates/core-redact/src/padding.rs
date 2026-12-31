@@ -58,11 +58,26 @@ pub fn expand_with_ocr_guard(
         y1 = y1.min(snapped_top);
         y2 = y2.max(snapped_bot);
 
-        // Only snap horizontally if user already intended to cover nearly the entire OCR block
+        // Only snap horizontally if user already intended to cover nearly the entire OCR block,
+        // OR snap cleanly over any single-word/single-char span sliced by the box edge.
         let h_cov_block = iw as f32 / block.rect.width.max(1) as f32;
         if h_cov_block >= 0.75 {
             x1 = x1.min(block.rect.x);
             x2 = x2.max(block.rect.right());
+        } else if !block.spans.is_empty() {
+            let max_span_w = (block.rect.height as f32 * 2.2).round() as u32;
+            for sp in &block.spans {
+                if sp.rect.width == 0 || sp.rect.width > max_span_w {
+                    continue;
+                }
+                let sx1 = user_rect.x.max(sp.rect.x);
+                let sx2 = user_rect.right().min(sp.rect.right());
+                let sw = (sx2 - sx1).max(0) as u32;
+                if sw >= 3 && sw * 100 >= sp.rect.width * 25 {
+                    x1 = x1.min(sp.rect.x);
+                    x2 = x2.max(sp.rect.right());
+                }
+            }
         }
     }
 
@@ -159,7 +174,9 @@ pub fn expand_over_clipped_ink_pixels(img: &RgbaImage, rect: PhysicalRect) -> Ph
 
     let ink_thresh = 26;
     let max_v_walk = ((rect.height as i32) / 2).clamp(10, 22);
-    let max_h_walk = 14i32;
+    let max_h_walk = (rect.height as i32).clamp(18, 42);
+    let max_radical_gap = ((rect.height as f32 * 0.16).round() as i32).clamp(3, 6);
+    let max_radical_w = ((rect.height as f32 * 0.56).round() as i32).clamp(10, 24);
 
     let mut x1 = rect.x;
     let mut y1 = rect.y;
@@ -251,8 +268,11 @@ pub fn expand_over_clipped_ink_pixels(img: &RgbaImage, rect: PhysicalRect) -> Ph
         }
     }
 
-    // 4. Walk LEFT and RIGHT edges slightly (up to 14px) if the user sliced straight through a glyph!
-    let col_ink_pct = |x: i32, ly0: i32, ly1: i32| -> Option<(usize, usize)> {
+    // 4. Walk LEFT and RIGHT edges across clipped strokes AND single CJK left/right radicals
+    //    (e.g., `口` separated by 2-3px from `阝可` inside `啊`, without swallowing the next full character!).
+    //    Note: a glyph's vertical stem (`口`, `I`, `H`, `丨`) legitimately fills 80-100% of `y1..y2`,
+    //    so a column is only treated as a bubble/panel border if it ALSO extends vertically outside the text line!
+    let col_ink_and_border = |x: i32, ly0: i32, ly1: i32| -> Option<(usize, bool)> {
         if x < 0 || x >= w || ly1 <= ly0 {
             return None;
         }
@@ -266,16 +286,19 @@ pub fn expand_over_clipped_ink_pixels(img: &RgbaImage, rect: PhysicalRect) -> Ph
             }
             y += 1;
         }
-        Some((ink, tot.max(1)))
+        let above_non_bg = ly0 >= 4 && px_dist(px_rgb(img, x, ly0 - 4), bg) >= ink_thresh;
+        let below_non_bg = ly1 + 3 < h && px_dist(px_rgb(img, x, ly1 + 3), bg) >= ink_thresh;
+        let is_border = tot > 0 && ink * 100 >= tot * 85 && above_non_bg && below_non_bg;
+        Some((ink, is_border))
     };
 
     let mut left_exp = false;
     walked = 0;
     while walked < max_h_walk && x1 > 0 {
-        let Some((ink, tot)) = col_ink_pct(x1 - 1, y1, y2) else {
+        let Some((ink, is_border)) = col_ink_and_border(x1 - 1, y1, y2) else {
             break;
         };
-        if ink * 100 >= tot * 78 {
+        if is_border {
             break;
         }
         if ink > 0 {
@@ -286,10 +309,58 @@ pub fn expand_over_clipped_ink_pixels(img: &RgbaImage, rect: PhysicalRect) -> Ph
             break;
         }
     }
-    if left_exp && x1 > 0 {
-        if let Some((ink, tot)) = col_ink_pct(x1 - 1, y1, y2) {
-            if ink * 100 < tot * 78 {
-                x1 -= 1;
+    // Single-hop CJK radical rescue on LEFT edge (absorbs a narrow clipped radical like `口`/`亻`/`氵`/`讠`
+    // across a tiny 1..=max_radical_gap intra-character gap, but stops before full-width neighbor chars!)
+    if x1 > 1 {
+        let mut gap_end = x1 - 1;
+        let mut gap_len = 0i32;
+        while gap_len < max_radical_gap && gap_end >= 0 {
+            let Some((ink, is_border)) = col_ink_and_border(gap_end, y1, y2) else {
+                break;
+            };
+            if is_border {
+                gap_len = max_radical_gap + 1;
+                break;
+            }
+            if ink > 0 {
+                break;
+            }
+            gap_end -= 1;
+            gap_len += 1;
+        }
+        if gap_len > 0 && gap_len <= max_radical_gap && gap_end >= 0 {
+            let mut rad_l = gap_end;
+            let mut rad_w = 0i32;
+            let mut hit_border = false;
+            while rad_w <= max_radical_w + 1 && rad_l >= 0 {
+                let Some((ink, is_border)) = col_ink_and_border(rad_l, y1, y2) else {
+                    break;
+                };
+                if is_border {
+                    hit_border = true;
+                    break;
+                }
+                if ink > 0 {
+                    rad_w += 1;
+                    rad_l -= 1;
+                } else {
+                    break;
+                }
+            }
+            if !hit_border && rad_w >= 2 && rad_w <= max_radical_w {
+                x1 = (rad_l + 1).max(0);
+                left_exp = true;
+            }
+        }
+    }
+    if left_exp {
+        for _ in 0..2 {
+            if x1 > 0 {
+                if let Some((_, is_border)) = col_ink_and_border(x1 - 1, y1, y2) {
+                    if !is_border {
+                        x1 -= 1;
+                    }
+                }
             }
         }
     }
@@ -297,10 +368,10 @@ pub fn expand_over_clipped_ink_pixels(img: &RgbaImage, rect: PhysicalRect) -> Ph
     let mut right_exp = false;
     walked = 0;
     while walked < max_h_walk && x2 < w {
-        let Some((ink, tot)) = col_ink_pct(x2, y1, y2) else {
+        let Some((ink, is_border)) = col_ink_and_border(x2, y1, y2) else {
             break;
         };
-        if ink * 100 >= tot * 78 {
+        if is_border {
             break;
         }
         if ink > 0 {
@@ -311,10 +382,57 @@ pub fn expand_over_clipped_ink_pixels(img: &RgbaImage, rect: PhysicalRect) -> Ph
             break;
         }
     }
-    if right_exp && x2 < w {
-        if let Some((ink, tot)) = col_ink_pct(x2, y1, y2) {
-            if ink * 100 < tot * 78 {
-                x2 += 1;
+    // Single-hop CJK radical rescue on RIGHT edge (absorbs a narrow clipped right radical like `刂`/`阝`!)
+    if x2 + 1 < w {
+        let mut gap_end = x2;
+        let mut gap_len = 0i32;
+        while gap_len < max_radical_gap && gap_end < w {
+            let Some((ink, is_border)) = col_ink_and_border(gap_end, y1, y2) else {
+                break;
+            };
+            if is_border {
+                gap_len = max_radical_gap + 1;
+                break;
+            }
+            if ink > 0 {
+                break;
+            }
+            gap_end += 1;
+            gap_len += 1;
+        }
+        if gap_len > 0 && gap_len <= max_radical_gap && gap_end < w {
+            let mut rad_r = gap_end;
+            let mut rad_w = 0i32;
+            let mut hit_border = false;
+            while rad_w <= max_radical_w + 1 && rad_r < w {
+                let Some((ink, is_border)) = col_ink_and_border(rad_r, y1, y2) else {
+                    break;
+                };
+                if is_border {
+                    hit_border = true;
+                    break;
+                }
+                if ink > 0 {
+                    rad_w += 1;
+                    rad_r += 1;
+                } else {
+                    break;
+                }
+            }
+            if !hit_border && rad_w >= 2 && rad_w <= max_radical_w {
+                x2 = rad_r.min(w);
+                right_exp = true;
+            }
+        }
+    }
+    if right_exp {
+        for _ in 0..2 {
+            if x2 < w {
+                if let Some((_, is_border)) = col_ink_and_border(x2, y1, y2) {
+                    if !is_border {
+                        x2 += 1;
+                    }
+                }
             }
         }
     }
@@ -379,6 +497,35 @@ mod tests {
         assert!(
             guarded.bottom() < 90,
             "Pixel ink guard must stay cleanly inside bubble border (<90), got: {guarded:?}"
+        );
+    }
+
+    #[test]
+    fn pixel_ink_guard_absorbs_clipped_cjk_left_radical_without_swallowing_neighbor() {
+        // Light-gray bubble with neighbor full-width char `样` (x=60..92) + 5px gap + `啊` (`口` x=97..109 + 2px gap + `阝可` x=111..132)
+        let mut img = RgbaImage::from_solid(240, 100, [238, 238, 238, 255]);
+        let paint = |img: &mut RgbaImage, x0: usize, x1: usize| {
+            for y in 30..64 {
+                for x in x0..x1 {
+                    let i = (y * 240 + x) * 4;
+                    img.pixels[i..i + 4].copy_from_slice(&[25, 25, 25, 255]);
+                }
+            }
+        };
+        paint(&mut img, 60, 92); // 样 (32px wide)
+        paint(&mut img, 97, 109); // 口 radical of 啊 (12px wide)
+        paint(&mut img, 111, 132); // 阝可 of 啊
+
+        // User's box started at x=110 (the 2px gap between 口 and 阝可), leaving 口 peeking out!
+        let drawn = PhysicalRect::new(110, 30, 30, 34);
+        let guarded = expand_over_clipped_ink_pixels(&img, drawn);
+        assert!(
+            guarded.x <= 97,
+            "Must absorb clipped left radical `口` (x=97), got: {guarded:?}"
+        );
+        assert!(
+            guarded.x >= 93,
+            "Must NOT swallow neighbor char `样` (ends at 92), got: {guarded:?}"
         );
     }
 

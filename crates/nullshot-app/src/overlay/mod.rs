@@ -1608,18 +1608,24 @@ pub fn show_capture_overlay(
             && state.active_tool == ToolKind::Select
             && state.drag_mode == DragMode::None
             && state.beautify_preview_tex.is_some();
+        let mut live_beautify_rect: Option<Rect> = None;
 
         if showing_live_beautify {
             if let (Some(sel), Some((btex, bw, bh, bscale))) = (state.selection, &state.beautify_preview_tex) {
                 let nat_w = (*bw as f32) / (*bscale).max(0.5);
                 let nat_h = (*bh as f32) / (*bscale).max(0.5);
                 let max_w = (stage_clip.width() - 32.0).max(120.0);
-                let max_h = (stage_clip.height() - 120.0).max(120.0);
+                let reserve_bottom = if state.show_beautify_panel { 255.0 } else { 88.0 };
+                let max_h = (stage_clip.height() - reserve_bottom).max(120.0);
                 let fit = (max_w / nat_w.max(1.0)).min(max_h / nat_h.max(1.0)).min(1.0);
                 let draw_sz = Vec2::new((nat_w * fit).round(), (nat_h * fit).round());
+                let min_cx = stage_clip.left() + draw_sz.x * 0.5 + 14.0;
+                let max_cx = (stage_clip.right() - draw_sz.x * 0.5 - 14.0).max(min_cx);
+                let min_cy = stage_clip.top() + draw_sz.y * 0.5 + 14.0;
+                let max_cy = (stage_clip.bottom() - draw_sz.y * 0.5 - reserve_bottom + 14.0).max(min_cy);
                 let center = Pos2::new(
-                    sel.center().x.clamp(stage_clip.left() + draw_sz.x * 0.5 + 14.0, (stage_clip.right() - draw_sz.x * 0.5 - 14.0).max(stage_clip.left() + draw_sz.x * 0.5 + 14.0)),
-                    sel.center().y.clamp(stage_clip.top() + draw_sz.y * 0.5 + 14.0, (stage_clip.bottom() - draw_sz.y * 0.5 - 76.0).max(stage_clip.top() + draw_sz.y * 0.5 + 14.0)),
+                    sel.center().x.clamp(min_cx, max_cx),
+                    sel.center().y.clamp(min_cy, max_cy),
                 );
                 // Pixel-snap top-left corner so Retina 2x pixels align 1:1 with display pixels (zero half-pixel blur!)
                 let min_pt = Pos2::new(
@@ -1627,6 +1633,7 @@ pub fn show_capture_overlay(
                     (center.y - draw_sz.y * 0.5).round(),
                 );
                 let draw_rect = Rect::from_min_size(min_pt, draw_sz);
+                live_beautify_rect = Some(draw_rect);
                 ui.painter().rect_filled(
                     draw_rect.expand(1.0),
                     CornerRadius::same(10),
@@ -2526,8 +2533,10 @@ pub fn show_capture_overlay(
         }
 
         // ── Adaptive Frosted Pill Toolbar (shown once region is captured, hidden during Pre-Record Setup) ────
+        let mut active_toolbar_y: Option<f32> = None;
         if let (Some(sel), Some(_)) = (state.selection, &state.session) {
             if !state.record_setup_mode {
+            let anchor_rect = live_beautify_rect.unwrap_or(sel);
             let toolbar_w = if state.is_standalone_image { 740.0 } else { 890.0 };
             let (base_x, base_y) = if state.is_standalone_image {
                 let bx = 20.0;
@@ -2536,22 +2545,23 @@ pub fn show_capture_overlay(
                 let by = viewport_rect.bottom() - if has_sub { 96.0 } else { 58.0 };
                 (bx, by.max(60.0))
             } else {
-                let bx = (sel.right() - toolbar_w)
+                let bx = (anchor_rect.right() - toolbar_w)
                     .clamp(14.0, (viewport_rect.width() - toolbar_w - 14.0).max(14.0));
-                let below_y = sel.bottom() + 12.0;
-                let by = if below_y + 96.0 < viewport_rect.bottom() {
+                let below_y = anchor_rect.bottom() + 12.0;
+                let by = if below_y + 52.0 < viewport_rect.bottom() {
                     below_y
-                } else if sel.top() - 58.0 > 14.0 {
-                    sel.top() - 54.0
+                } else if anchor_rect.top() - 56.0 > 14.0 {
+                    anchor_rect.top() - 52.0
                 } else {
-                    (viewport_rect.bottom() - 98.0).max(14.0)
+                    (viewport_rect.bottom() - 58.0).max(14.0)
                 };
                 (bx, by)
             };
             let bar_pos = Pos2::new(
                 (base_x + state.toolbar_drag_offset.x).clamp(8.0, (viewport_rect.width() - 260.0).max(8.0)),
-                (base_y + state.toolbar_drag_offset.y).clamp(8.0, (viewport_rect.height() - 60.0).max(8.0)),
+                (base_y + state.toolbar_drag_offset.y).clamp(8.0, (viewport_rect.height() - 54.0).max(8.0)),
             );
+            active_toolbar_y = Some(bar_pos.y);
 
             let can_undo = state.session.as_ref().is_some_and(|s| s.can_undo());
             let can_redo = state.session.as_ref().is_some_and(|s| s.can_redo());
@@ -3057,20 +3067,37 @@ pub fn show_capture_overlay(
             }
         }
 
-        // Compact Frosted Beautifier Popover (Studio Backdrop Swatches + Glass Frame + Padding + Radius + Shadow)
-        if state.show_beautify_panel {
+        // Compact Frosted Beautifier Popover (pure controls — toggle ON/OFF directly from toolbar icon!)
+        if state.show_beautify_panel && state.beautify.enabled {
             if let Some(sel) = state.selection {
+                let anchor_rect = live_beautify_rect.unwrap_or(sel);
                 let panel_w = 336.0;
+                let panel_h = 186.0;
                 let (px, py) = if state.is_standalone_image {
-                    (20.0, (viewport_rect.bottom() - 322.0).max(60.0))
+                    (20.0, (viewport_rect.bottom() - 294.0).max(60.0))
                 } else {
-                    (
-                        (sel.center().x - panel_w * 0.5)
-                            .clamp(14.0, (viewport_rect.right() - panel_w - 14.0).max(14.0)),
-                        (sel.bottom() + 60.0)
-                            .min(viewport_rect.bottom() - 236.0)
-                            .max(60.0),
-                    )
+                    let cx = (anchor_rect.center().x - panel_w * 0.5)
+                        .clamp(14.0, (viewport_rect.right() - panel_w - 14.0).max(14.0));
+                    let below_bar = active_toolbar_y
+                        .map(|by| by + 48.0)
+                        .unwrap_or(anchor_rect.bottom() + 60.0);
+                    if below_bar + panel_h + 10.0 <= viewport_rect.bottom() {
+                        (cx, below_bar)
+                    } else if anchor_rect.top() - panel_h - 12.0 >= 14.0 {
+                        (cx, anchor_rect.top() - panel_h - 12.0)
+                    } else if anchor_rect.right() + panel_w + 18.0 <= viewport_rect.right() {
+                        (
+                            anchor_rect.right() + 12.0,
+                            anchor_rect.top().clamp(14.0, (viewport_rect.bottom() - panel_h - 14.0).max(14.0)),
+                        )
+                    } else if anchor_rect.left() - panel_w - 18.0 >= 14.0 {
+                        (
+                            anchor_rect.left() - panel_w - 12.0,
+                            anchor_rect.top().clamp(14.0, (viewport_rect.bottom() - panel_h - 14.0).max(14.0)),
+                        )
+                    } else {
+                        (cx, (viewport_rect.bottom() - panel_h - 14.0).max(14.0))
+                    }
                 };
                 egui::Area::new(egui::Id::unique("nullshot_beautify_popover"))
                     .fixed_pos(Pos2::new(px, py))
@@ -3090,36 +3117,6 @@ pub fn show_capture_overlay(
                             .show(ui, |ui| {
                                 let inner_w = panel_w - 24.0;
                                 ui.set_width(inner_w);
-                                // Aligned header row
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(inner_w, 24.0),
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if mac_button(ui, t("收起", "Done"), MacBtnStyle::Ghost, &p).clicked() {
-                                            state.show_beautify_panel = false;
-                                        }
-                                        let lw = ui.available_width().max(120.0);
-                                        ui.allocate_ui_with_layout(
-                                            Vec2::new(lw, 24.0),
-                                            egui::Layout::left_to_right(egui::Align::Center),
-                                            |ui| {
-                                                ui.spacing_mut().item_spacing.x = 8.0;
-                                                ui.label(
-                                                    egui::RichText::new(t("美化外壳", "Beautify Frame"))
-                                                        .size(12.5)
-                                                        .strong()
-                                                        .color(p.text_primary),
-                                                );
-                                                if mac_toggle(ui, &mut state.beautify.enabled, &p).changed()
-                                                    && !state.beautify.enabled
-                                                {
-                                                    state.show_beautify_panel = false;
-                                                }
-                                            },
-                                        );
-                                    },
-                                );
-                                ui.add_space(8.0);
                                 // Frame style switcher: macOS Window | Glass Bezel | Clean Card | Shadow Only
                                 ui.allocate_ui_with_layout(
                                     Vec2::new(inner_w, 26.0),

@@ -3748,12 +3748,8 @@ pub fn show_capture_overlay(
                                 // Visible & Blind dual switches
                                 ui.horizontal(|ui| {
                                     ui.label(egui::RichText::new(t("明水印", "Visible")).size(11.5).color(p.text_secondary));
-                                    if mac_toggle(ui, &mut state.watermark.visible_enabled, &p).changed()
-                                        && !state.watermark.visible_enabled
-                                    {
-                                        // Explicitly turning off visible watermark in the screenshot editor
-                                        // also clears "auto-apply on every shot" so the next screenshot stays clean.
-                                        state.watermark.auto_visible_on_capture = false;
+                                    if mac_toggle(ui, &mut state.watermark.visible_enabled, &p).changed() {
+                                        state.watermark.auto_visible_on_capture = state.watermark.visible_enabled;
                                     }
                                     ui.add_space(10.0);
                                     ui.label(egui::RichText::new(t("暗水印(防泄密)", "Blind Trace")).size(11.5).color(p.text_secondary));

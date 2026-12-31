@@ -1142,13 +1142,14 @@ impl NullShotApp {
         if let Some(mut overlay) = self.overlay.take() {
             let vp_id = overlay.viewport_id;
             let outcome = show_capture_overlay(ctx, &mut overlay, &self.platform, self.appearance);
-            // Always persist user's Beautifier, Redaction, & Watermark adjustments (logo, scale, style,
-            // opacity, footer theme, blind toggle, and disabling auto-visible) back into app state & config.json!
+            // Always persist user's Beautifier, Redaction, & Watermark state (including exact last-used
+            // visible watermark ON/OFF state!) back into app state & config.json!
             let beautify_changed = overlay.beautify != self.beautify;
             let redact_changed = overlay.redact_settings.mode != self.default_redact.mode
                 || overlay.redact_settings.snap_to_ocr != self.default_redact.snap_to_ocr
                 || overlay.redact_settings.length_jitter_px != self.default_redact.length_jitter_px;
-            let wm_changed = overlay.watermark.active_preset_id != self.watermark.active_preset_id
+            let wm_changed = overlay.watermark.visible_enabled != self.watermark.visible_enabled
+                || overlay.watermark.active_preset_id != self.watermark.active_preset_id
                 || overlay.watermark.style != self.watermark.style
                 || overlay.watermark.text_template != self.watermark.text_template
                 || (overlay.watermark.font_size - self.watermark.font_size).abs() > 0.01
@@ -1163,10 +1164,9 @@ impl NullShotApp {
                 self.beautify = overlay.beautify.clone();
                 self.default_redact = overlay.redact_settings.clone();
                 if wm_changed {
-                    let keep_visible_flag = overlay.watermark.auto_visible_on_capture;
                     self.watermark = overlay.watermark.clone();
-                    // Never leak one-off overlay visible toggle into next capture unless auto_visible_on_capture is ON.
-                    self.watermark.visible_enabled = keep_visible_flag;
+                    // Remember exact last-used visible watermark ON/OFF state for the next screenshot.
+                    self.watermark.auto_visible_on_capture = overlay.watermark.visible_enabled;
                 }
                 if beautify_changed || redact_changed || wm_changed {
                     self.persist_config();

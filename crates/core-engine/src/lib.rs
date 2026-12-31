@@ -182,7 +182,7 @@ impl Default for BeautifySettings {
             enabled: false,
             frame_style: BeautifyFrameStyle::MacWindow,
             auto_inset: true,
-            padding_px: 24,
+            padding_px: 28,
             corner_radius: 10,
             shadow_strength: 0.48,
             glass_frame: true,
@@ -741,7 +741,7 @@ fn sample_image_edge_color(src: &RgbaImage) -> [u8; 3] {
 /// - Two-layer physical studio drop shadow (contact + ambient elevation)
 pub fn apply_beautifier(src: &RgbaImage, cfg: &BeautifySettings) -> RgbaImage {
     let scale = src.scale().max(1.0);
-    let pad = ((cfg.padding_px as f32) * scale).round().clamp(8.0, 160.0) as u32;
+    let pad = ((cfg.padding_px as f32) * scale).round().clamp(16.0, 200.0) as u32;
     let edge_rgb = sample_image_edge_color(src);
     let is_dark_card =
         (edge_rgb[0] as u32 * 299 + edge_rgb[1] as u32 * 587 + edge_rgb[2] as u32 * 114) < 128_000;
@@ -782,11 +782,11 @@ pub fn apply_beautifier(src: &RgbaImage, cfg: &BeautifySettings) -> RgbaImage {
     );
     let shadow_alpha = cfg.shadow_strength.clamp(0.0, 0.85);
 
-    // Two-layer studio shadow: tight contact shadow + wide soft ambient elevation shadow
-    let amb_blur = (pad as f32 * 0.68).clamp(14.0, 76.0);
-    let amb_dy = (pad as f32 * 0.28).clamp(5.0, 32.0);
-    let con_blur = (pad as f32 * 0.16).clamp(4.0, 16.0);
-    let con_dy = (pad as f32 * 0.06).clamp(2.0, 8.0);
+    // Two-layer studio shadow scaled proportionally to `pad` so it NEVER clips even at min padding (16px)!
+    let amb_blur = (pad as f32 * 0.42).clamp(8.0, 64.0);
+    let amb_dy = (pad as f32 * 0.18).clamp(3.0, 24.0);
+    let con_blur = (pad as f32 * 0.14).clamp(3.0, 14.0);
+    let con_dy = (pad as f32 * 0.06).clamp(1.5, 6.0);
 
     let card_ox = pad + bezel_u;
     let card_oy = pad + bezel_u;
@@ -916,7 +916,8 @@ pub fn apply_beautifier(src: &RgbaImage, cfg: &BeautifySettings) -> RgbaImage {
                 }
             }
 
-            // 4. Composite inner rounded card (titlebar + auto-inset + crisp screenshot pixels)
+            // 4. Composite inner rounded card (titlebar + auto-inset + 100% bit-exact screenshot pixels)
+            let mut is_pure_src_pixel = false;
             let card_cov = (0.5 - d_card).clamp(0.0, 1.0);
             if card_cov > 0.001 && x >= card_ox && x < card_ox + card_w && y >= card_oy && y < card_oy + card_h {
                 let (mut sr, mut sg, mut sb) = if titlebar_u > 0 && y < card_oy + titlebar_u {
@@ -948,11 +949,23 @@ pub fn apply_beautifier(src: &RgbaImage, cfg: &BeautifySettings) -> RgbaImage {
                     (tr, tg, tb)
                 } else if x >= img_ox && x < img_ox + src.width && y >= img_oy && y < img_oy + src.height {
                     let sp = src.get_pixel(x - img_ox, y - img_oy);
+                    if card_cov >= 0.999 && d_card.abs() > 0.85 {
+                        is_pure_src_pixel = true;
+                        let idx = row_off + (x as usize) * 4;
+                        pixels[idx] = sp[0];
+                        pixels[idx + 1] = sp[1];
+                        pixels[idx + 2] = sp[2];
+                        pixels[idx + 3] = 255;
+                    }
                     (sp[0] as f32, sp[1] as f32, sp[2] as f32)
                 } else {
                     // Auto-matched breathing inset color around screenshot
                     (edge_rgb[0] as f32, edge_rgb[1] as f32, edge_rgb[2] as f32)
                 };
+
+                if is_pure_src_pixel {
+                    continue;
+                }
 
                 // Subtle top specular highlight along card top edge for macOS glass realism
                 if cfg.frame_style != BeautifyFrameStyle::None && y == card_oy {

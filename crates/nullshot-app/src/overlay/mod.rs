@@ -1352,9 +1352,10 @@ pub fn show_capture_overlay(
                     session.beautify.enabled = saved_b;
                     session.watermark.blind_enabled = saved_blind;
 
-                    let (work, work_scale) = if flat.width > 920 {
-                        let ratio = 920.0 / flat.width as f32;
-                        let nw = 920u32;
+                    // Keep 1:1 native Retina resolution up to 2200px wide so live preview text is 100% razor-sharp!
+                    let (work, work_scale) = if flat.width > 2200 {
+                        let ratio = 2200.0 / flat.width as f32;
+                        let nw = 2200u32;
                         let nh = ((flat.height as f32 * ratio).round() as u32).max(1);
                         let mut dst = vec![0u8; (nw as usize) * (nh as usize) * 4];
                         for y in 0..nh {
@@ -1615,12 +1616,17 @@ pub fn show_capture_overlay(
                 let max_w = (stage_clip.width() - 32.0).max(120.0);
                 let max_h = (stage_clip.height() - 120.0).max(120.0);
                 let fit = (max_w / nat_w.max(1.0)).min(max_h / nat_h.max(1.0)).min(1.0);
-                let draw_sz = Vec2::new(nat_w * fit, nat_h * fit);
+                let draw_sz = Vec2::new((nat_w * fit).round(), (nat_h * fit).round());
                 let center = Pos2::new(
                     sel.center().x.clamp(stage_clip.left() + draw_sz.x * 0.5 + 14.0, (stage_clip.right() - draw_sz.x * 0.5 - 14.0).max(stage_clip.left() + draw_sz.x * 0.5 + 14.0)),
                     sel.center().y.clamp(stage_clip.top() + draw_sz.y * 0.5 + 14.0, (stage_clip.bottom() - draw_sz.y * 0.5 - 76.0).max(stage_clip.top() + draw_sz.y * 0.5 + 14.0)),
                 );
-                let draw_rect = Rect::from_center_size(center, draw_sz);
+                // Pixel-snap top-left corner so Retina 2x pixels align 1:1 with display pixels (zero half-pixel blur!)
+                let min_pt = Pos2::new(
+                    (center.x - draw_sz.x * 0.5).round(),
+                    (center.y - draw_sz.y * 0.5).round(),
+                );
+                let draw_rect = Rect::from_min_size(min_pt, draw_sz);
                 ui.painter().rect_filled(
                     draw_rect.expand(1.0),
                     CornerRadius::same(10),
@@ -3210,9 +3216,9 @@ pub fn show_capture_overlay(
                                     Vec2::new(inner_w, 22.0),
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        let mut pad = (state.beautify.padding_px as i32).clamp(8, 48);
-                                        mac_slider(ui, &mut pad, 8, 48, " px", &p);
-                                        state.beautify.padding_px = pad.clamp(8, 48) as u32;
+                                        let mut pad = (state.beautify.padding_px as i32).clamp(16, 64);
+                                        mac_slider(ui, &mut pad, 16, 64, " px", &p);
+                                        state.beautify.padding_px = pad.clamp(16, 64) as u32;
                                         let lw = ui.available_width().max(60.0);
                                         ui.allocate_ui_with_layout(
                                             Vec2::new(lw, 22.0),

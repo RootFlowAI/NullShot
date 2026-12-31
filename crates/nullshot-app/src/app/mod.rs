@@ -1093,7 +1093,18 @@ impl NullShotApp {
 
         if let Some(mut overlay) = self.overlay.take() {
             let vp_id = overlay.viewport_id;
-            match show_capture_overlay(ctx, &mut overlay, &self.platform, self.appearance) {
+            let outcome = show_capture_overlay(ctx, &mut overlay, &self.platform, self.appearance);
+            // Always persist user's Beautifier settings (padding, radius, shadow, frame style, wallpaper, auto-inset)
+            // back into app state & config.json so the next screenshot remembers every adjustment!
+            let beautify_changed = overlay.beautify != self.beautify;
+            if beautify_changed {
+                self.beautify = overlay.beautify.clone();
+                self.persist_config();
+            } else if !matches!(outcome, OverlayOutcome::Active) {
+                self.beautify = overlay.beautify.clone();
+                self.persist_config();
+            }
+            match outcome {
                 OverlayOutcome::Active => {
                     self.overlay = Some(overlay);
                 }

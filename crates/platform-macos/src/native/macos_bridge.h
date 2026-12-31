@@ -193,5 +193,7 @@ void ns_show_recording_panels(
 void ns_update_recording_panels(uint64_t elapsed_ms, uint64_t frames_written, bool is_paused);
 void ns_hide_recording_panels(void);
 void ns_show_recording_done_panel(const char *file_path, const char *format_label, uint64_t elapsed_ms);
+void ns_set_ui_language(bool is_english);
+void ns_set_ui_appearance(uint8_t mode); // 0 = system, 1 = light, 2 = dark
 
 #endif

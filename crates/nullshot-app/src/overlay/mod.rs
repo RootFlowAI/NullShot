@@ -2304,7 +2304,7 @@ pub fn show_capture_overlay(
                                         .strong()
                                         .color(Color32::WHITE),
                                 )
-                                .fill(Color32::from_rgb(16, 68, 214))
+                                .fill(p.accent)
                                 .corner_radius(CornerRadius::same(8))
                                 .min_size(Vec2::new(card_w - 32.0, 38.0));
                                 if ui
@@ -2349,7 +2349,7 @@ pub fn show_capture_overlay(
                                         let (r, resp) = ui.allocate_exact_size(Vec2::new(66.0, 22.0), Sense::click());
                                         let c = Pos2::new(r.left() + 8.0, r.center().y);
                                         if selected {
-                                            ui.painter().circle_filled(c, 7.2, Color32::from_rgb(16, 68, 214));
+                                            ui.painter().circle_filled(c, 7.2, p.accent);
                                             ui.painter().circle_filled(c, 2.8, Color32::WHITE);
                                         } else {
                                             ui.painter().circle_stroke(c, 6.8, Stroke::new(1.3, p.text_muted));

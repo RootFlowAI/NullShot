@@ -163,6 +163,11 @@ impl NullShotApp {
         let lang = resolve_lang(language_pref);
         set_lang(lang);
         platform.set_ui_language(lang == Lang::En);
+        platform.set_ui_appearance(match appearance_pref {
+            AppearancePreference::System => 0,
+            AppearancePreference::Light => 1,
+            AppearancePreference::Dark => 2,
+        });
         apply_global_style(&cc.egui_ctx, appearance);
         let tray_hotkeys = TrayAndHotkeys::init(cc.egui_ctx.clone(), &cfg.hotkeys, lang);
 
@@ -1102,6 +1107,11 @@ impl NullShotApp {
     }
 
     fn sync_system_appearance(&mut self, ctx: &egui::Context) {
+        self.platform.set_ui_appearance(match self.appearance_pref {
+            AppearancePreference::System => 0,
+            AppearancePreference::Light => 1,
+            AppearancePreference::Dark => 2,
+        });
         let resolved = resolve_appearance(self.appearance_pref, ctx);
         if resolved != self.appearance {
             self.appearance = resolved;

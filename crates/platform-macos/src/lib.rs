@@ -227,6 +227,7 @@ mod ffi {
             elapsed_ms: u64,
         );
         pub fn ns_set_ui_language(is_english: bool);
+        pub fn ns_set_ui_appearance(mode: u8);
     }
 }
 
@@ -816,6 +817,10 @@ impl PlatformBackend for MacOsPlatform {
 
     fn set_ui_language(&self, is_english: bool) {
         unsafe { ffi::ns_set_ui_language(is_english) };
+    }
+
+    fn set_ui_appearance(&self, mode: u8) {
+        unsafe { ffi::ns_set_ui_appearance(mode) };
     }
 
     fn is_launch_at_login(&self) -> bool {

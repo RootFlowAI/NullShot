@@ -276,55 +276,63 @@ void ns_register_reopen_callback(void (*cb)(void)) {
 - (BOOL)isOpaque { return NO; }
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
-    [[NSColor clearColor] set];
+    [[NSColor clearColor] setFill];
     NSRectFill(self.bounds);
 
-    NSRect r = NSInsetRect(self.bounds, 1.5, 1.5);
-    if (r.size.width < 8 || r.size.height < 8) return;
+    NSRect r = NSInsetRect(self.bounds, 3.0, 3.0);
+    if (r.size.width < 6 || r.size.height < 6) return;
 
-    // Subtle dark outer halo for crisp legibility on any background
-    NSBezierPath *halo = [NSBezierPath bezierPathWithRoundedRect:r xRadius:2.5 yRadius:2.5];
-    halo.lineWidth = 3.2;
-    [[NSColor colorWithCalibratedWhite:0.0 alpha:0.38] setStroke];
-    [halo stroke];
-
+    // Unified crisp 1.8pt solid outline + inner white hairline (matches NullShotScrollFrameView 1:1)
     NSColor *borderCol = self.paused
-        ? [NSColor colorWithCalibratedRed:0.96 green:0.62 blue:0.04 alpha:0.92]
-        : [NSColor colorWithCalibratedRed:0.92 green:0.25 blue:0.20 alpha:0.90];
-    NSColor *cornerCol = self.paused
-        ? [NSColor colorWithCalibratedRed:0.99 green:0.75 blue:0.14 alpha:1.0]
-        : [NSColor colorWithCalibratedRed:1.0 green:0.27 blue:0.23 alpha:1.0];
-
-    NSBezierPath *outline = [NSBezierPath bezierPathWithRoundedRect:r xRadius:2.5 yRadius:2.5];
-    outline.lineWidth = 1.8;
+        ? [NSColor colorWithSRGBRed:0.96 green:0.62 blue:0.04 alpha:0.95]
+        : [NSColor colorWithSRGBRed:1.00 green:0.23 blue:0.19 alpha:0.95];
     [borderCol setStroke];
+    NSBezierPath *outline = [NSBezierPath bezierPathWithRect:r];
+    outline.lineWidth = 1.8;
     [outline stroke];
 
-    CGFloat arm = MIN(18.0, MIN(r.size.width * 0.25, r.size.height * 0.25));
-    CGFloat minX = NSMinX(r), maxX = NSMaxX(r), minY = NSMinY(r), maxY = NSMaxY(r);
-    NSBezierPath *corners = [NSBezierPath bezierPath];
-    corners.lineWidth = 3.0;
-    corners.lineCapStyle = NSLineCapStyleRound;
-    // Bottom-left
-    [corners moveToPoint:NSMakePoint(minX, minY + arm)];
-    [corners lineToPoint:NSMakePoint(minX, minY)];
-    [corners lineToPoint:NSMakePoint(minX + arm, minY)];
-    // Bottom-right
-    [corners moveToPoint:NSMakePoint(maxX - arm, minY)];
-    [corners lineToPoint:NSMakePoint(maxX, minY)];
-    [corners lineToPoint:NSMakePoint(maxX, minY + arm)];
-    // Top-left
-    [corners moveToPoint:NSMakePoint(minX, maxY - arm)];
-    [corners lineToPoint:NSMakePoint(minX, maxY)];
-    [corners lineToPoint:NSMakePoint(minX + arm, maxY)];
-    // Top-right
-    [corners moveToPoint:NSMakePoint(maxX - arm, maxY)];
-    [corners lineToPoint:NSMakePoint(maxX, maxY)];
-    [corners lineToPoint:NSMakePoint(maxX, maxY - arm)];
-    [cornerCol setStroke];
-    [corners stroke];
+    NSRect inner = NSInsetRect(r, 1.0, 1.0);
+    if (inner.size.width > 4 && inner.size.height > 4) {
+        [[NSColor colorWithCalibratedWhite:1.0 alpha:0.45] setStroke];
+        NSBezierPath *hair = [NSBezierPath bezierPathWithRect:inner];
+        hair.lineWidth = 0.7;
+        [hair stroke];
+    }
 }
 @end
+
+static BOOL gNullShotIsEnglish = NO;
+static uint8_t gNullShotAppearanceMode = 0; // 0 = System, 1 = Light, 2 = Dark
+#define NS_T(zh, en) (gNullShotIsEnglish ? (en) : (zh))
+
+void ns_set_ui_language(bool is_english) {
+    gNullShotIsEnglish = is_english ? YES : NO;
+}
+
+void ns_set_ui_appearance(uint8_t mode) {
+    gNullShotAppearanceMode = mode;
+    void (^apply)(void) = ^{
+        if (mode == 1) {
+            [NSApp setAppearance:[NSAppearance appearanceNamed:NSAppearanceNameAqua]];
+        } else if (mode == 2) {
+            [NSApp setAppearance:[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua]];
+        } else {
+            [NSApp setAppearance:nil];
+        }
+    };
+    if ([NSThread isMainThread]) {
+        apply();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), apply);
+    }
+}
+
+static BOOL ns_is_dark_ui(void) {
+    if (gNullShotAppearanceMode == 1) return NO;
+    if (gNullShotAppearanceMode == 2) return YES;
+    return [[NSApp effectiveAppearance]
+        bestMatchFromAppearancesWithNames:@[NSAppearanceNameDarkAqua, NSAppearanceNameAqua]] == NSAppearanceNameDarkAqua;
+}
 
 @interface NullShotRecordHudController : NSObject
 @property (nonatomic, strong) NullShotNonActivatingPanel *framePanel;
@@ -335,6 +343,7 @@ void ns_register_reopen_callback(void (*cb)(void)) {
 @property (nonatomic, strong) NSTextField *metaLabel;
 @property (nonatomic, strong) NullShotHudButton *pauseBtn;
 @property (nonatomic, strong) NullShotHudButton *stopBtn;
+@property (nonatomic, strong) NSColor *primaryTextColor;
 @property (nonatomic, copy) NSString *formatLabel;
 @property (nonatomic, copy) NSString *badgeSuffix;
 @property (nonatomic, assign) NsRecordHudActionCb actionCb;
@@ -383,13 +392,6 @@ void ns_hide_recording_panels(void) {
     });
 }
 
-static BOOL gNullShotIsEnglish = NO;
-#define NS_T(zh, en) (gNullShotIsEnglish ? (en) : (zh))
-
-void ns_set_ui_language(bool is_english) {
-    gNullShotIsEnglish = is_english ? YES : NO;
-}
-
 void ns_show_recording_panels(
     float global_x,
     float global_y,
@@ -402,7 +404,6 @@ void ns_show_recording_panels(
 ) {
     NSString *fmtStr = format_label ? [NSString stringWithUTF8String:format_label] : @"MP4";
     dispatch_async(dispatch_get_main_queue(), ^{
-        // Tear down any previous panels cleanly first
         if (gRecHudCtrl) {
             [gRecHudCtrl.keepAliveTimer invalidate];
             [gRecHudCtrl.hudPanel orderOut:nil];
@@ -411,9 +412,7 @@ void ns_show_recording_panels(
         }
 
         CGFloat primaryH = CGDisplayBounds(CGMainDisplayID()).size.height;
-        CGFloat primaryW = CGDisplayBounds(CGMainDisplayID()).size.width;
         if (primaryH < 100.0) primaryH = 1080.0;
-        if (primaryW < 100.0) primaryW = 1440.0;
 
         NSWindowCollectionBehavior behavior =
             NSWindowCollectionBehaviorCanJoinAllSpaces |
@@ -427,14 +426,14 @@ void ns_show_recording_panels(
 
         NSMutableString *suffix = [NSMutableString string];
         if (live_redaction_count > 0) {
-            [suffix appendFormat:@" · 🛡%u", live_redaction_count];
+            [suffix appendFormat:NS_T(@" · 遮挡 %u", @" · Mask %u"), live_redaction_count];
         }
         if (has_watermark) {
             [suffix appendString:NS_T(@" · 水印", @" · WM")];
         }
         ctrl.badgeSuffix = suffix;
 
-        // 1. Click-through red recording viewfinder frame hugging OUTSIDE the recorded region
+        // 1. Click-through recording viewfinder frame hugging OUTSIDE the recorded region
         CGFloat pad = 3.0;
         CGFloat fx = (CGFloat)global_x - pad;
         CGFloat fw = (CGFloat)logical_w + pad * 2.0;
@@ -462,19 +461,36 @@ void ns_show_recording_panels(
         ctrl.framePanel = framePanel;
         ctrl.frameView = frameView;
 
-        // 2. Fixed-size non-activating frosted recording control pill (364 x 44, draggable, NEVER resizable, NEVER hides!)
-        CGFloat hudW = 364.0;
-        CGFloat hudH = 44.0;
-        CGFloat hudX = MAX(16.0, MIN((CGFloat)global_x, primaryW - hudW - 16.0));
-        CGFloat hudTopY;
-        if (global_y >= 102.0) {
-            hudTopY = (CGFloat)global_y - hudH - 10.0;
-        } else if ((CGFloat)global_y + (CGFloat)logical_h + hudH + 14.0 <= primaryH) {
-            hudTopY = (CGFloat)global_y + (CGFloat)logical_h + 10.0;
-        } else {
-            hudTopY = primaryH - hudH - 28.0;
+        // 2. Unified adaptive Light/Dark macOS Frosted Pill Control Bar (matches Scroll Capture & Screenshot UI 1:1!)
+        CGFloat hudW = 376.0;
+        CGFloat hudH = 42.0;
+        NSScreen *targetScr = [NSScreen mainScreen] ?: [NSScreen screens].firstObject;
+        NSPoint regionCenterAppKit = NSMakePoint(
+            (CGFloat)global_x + (CGFloat)logical_w * 0.5,
+            primaryH - ((CGFloat)global_y + (CGFloat)logical_h * 0.5)
+        );
+        for (NSScreen *s in [NSScreen screens]) {
+            if (NSPointInRect(regionCenterAppKit, s.frame)) {
+                targetScr = s;
+                break;
+            }
         }
-        CGFloat hudAppKitY = primaryH - (hudTopY + hudH);
+        NSRect vf = targetScr ? targetScr.visibleFrame : NSMakeRect(0, 0, 1440, 900);
+        CGFloat regionBottomAppKit = primaryH - ((CGFloat)global_y + (CGFloat)logical_h);
+        CGFloat hudX = (CGFloat)global_x;
+        CGFloat hudAppKitY = regionBottomAppKit - hudH - 10.0;
+        // If not enough room below the recording region (e.g. touches Dock), tuck neatly inside bottom-left
+        // (ScreenCaptureKit excludes NullShot's PID so the HUD never appears in the recording!)
+        if (hudAppKitY < NSMinY(vf) + 8.0) {
+            hudAppKitY = MAX(regionBottomAppKit + 10.0, NSMinY(vf) + 8.0);
+            hudX = (CGFloat)global_x + 10.0;
+        }
+        CGFloat minX = NSMinX(vf) + 8.0;
+        CGFloat maxX = MAX(minX, NSMaxX(vf) - hudW - 8.0);
+        hudX = MIN(MAX(hudX, minX), maxX);
+        CGFloat minY = NSMinY(vf) + 8.0;
+        CGFloat maxY = MAX(minY, NSMaxY(vf) - hudH - 8.0);
+        hudAppKitY = MIN(MAX(hudAppKitY, minY), maxY);
 
         NullShotNonActivatingPanel *hudPanel = [[NullShotNonActivatingPanel alloc]
             initWithContentRect:NSMakeRect(hudX, hudAppKitY, hudW, hudH)
@@ -493,54 +509,74 @@ void ns_show_recording_panels(
         hudPanel.level = (NSWindowLevel)CGShieldingWindowLevel();
         hudPanel.collectionBehavior = behavior;
 
+        BOOL isDark = ns_is_dark_ui();
         NSVisualEffectView *bg = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, hudW, hudH)];
-        bg.material = NSVisualEffectMaterialHUDWindow;
+        bg.material = NSVisualEffectMaterialPopover;
         bg.blendingMode = NSVisualEffectBlendingModeBehindWindow;
         bg.state = NSVisualEffectStateActive;
-        bg.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
         bg.wantsLayer = YES;
-        bg.layer.cornerRadius = 13.0;
+        bg.layer.cornerRadius = 11.0;
         bg.layer.masksToBounds = YES;
-        bg.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.10 green:0.11 blue:0.14 alpha:0.86].CGColor;
-        bg.layer.borderWidth = 1.0;
-        bg.layer.borderColor = [NSColor colorWithCalibratedRed:0.92 green:0.25 blue:0.20 alpha:0.55].CGColor;
+        bg.layer.backgroundColor = isDark
+            ? [NSColor colorWithCalibratedRed:0.13 green:0.14 blue:0.16 alpha:0.88].CGColor
+            : [NSColor colorWithCalibratedRed:0.99 green:0.99 blue:1.00 alpha:0.92].CGColor;
+        bg.layer.borderWidth = 0.8;
+        bg.layer.borderColor = isDark
+            ? [NSColor colorWithCalibratedWhite:1.0 alpha:0.14].CGColor
+            : [NSColor colorWithCalibratedWhite:0.0 alpha:0.11].CGColor;
 
-        // Pulsing red recording dot
-        NSView *dot = [[NSView alloc] initWithFrame:NSMakeRect(14, 17, 10, 10)];
+        NSColor *primaryTxt = isDark ? [NSColor whiteColor] : [NSColor colorWithCalibratedWhite:0.12 alpha:1.0];
+        NSColor *secondaryTxt = isDark ? [NSColor colorWithCalibratedWhite:0.68 alpha:1.0] : [NSColor colorWithCalibratedWhite:0.45 alpha:1.0];
+        NSColor *neutralBtnBg = isDark
+            ? [NSColor colorWithCalibratedWhite:1.0 alpha:0.10]
+            : [NSColor colorWithCalibratedWhite:0.0 alpha:0.06];
+        NSColor *appleRed = [NSColor colorWithSRGBRed:1.00 green:0.23 blue:0.19 alpha:1.0];
+        ctrl.primaryTextColor = primaryTxt;
+
+        // Recording status dot
+        NSView *dot = [[NSView alloc] initWithFrame:NSMakeRect(14, 17, 8, 8)];
         dot.wantsLayer = YES;
-        dot.layer.cornerRadius = 5.0;
-        dot.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.96 green:0.26 blue:0.21 alpha:1.0].CGColor;
+        dot.layer.cornerRadius = 4.0;
+        dot.layer.backgroundColor = appleRed.CGColor;
         [bg addSubview:dot];
         ctrl.dotView = dot;
 
         // Monospace timer
         NSTextField *timeLbl = [NSTextField labelWithString:@"00:00"];
-        timeLbl.frame = NSMakeRect(30, 11, 56, 22);
-        timeLbl.font = [NSFont monospacedDigitSystemFontOfSize:14.5 weight:NSFontWeightSemibold];
-        timeLbl.textColor = [NSColor whiteColor];
+        timeLbl.frame = NSMakeRect(28, 11, 52, 20);
+        timeLbl.font = [NSFont monospacedDigitSystemFontOfSize:13.5 weight:NSFontWeightSemibold];
+        timeLbl.textColor = primaryTxt;
         [bg addSubview:timeLbl];
         ctrl.timeLabel = timeLbl;
 
-        // Format + frame count + badge suffix
+        // Format + frame count + clean text badges (zero emoji)
         NSTextField *metaLbl = [NSTextField labelWithString:[NSString stringWithFormat:@"%@ · 0f%@", fmtStr, suffix]];
-        metaLbl.frame = NSMakeRect(86, 13, 146, 18);
-        metaLbl.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular];
-        metaLbl.textColor = [NSColor colorWithCalibratedWhite:0.78 alpha:1.0];
+        metaLbl.frame = NSMakeRect(82, 13, 142, 16);
+        metaLbl.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightRegular];
+        metaLbl.textColor = secondaryTxt;
         metaLbl.lineBreakMode = NSLineBreakByTruncatingTail;
         [bg addSubview:metaLbl];
         ctrl.metaLabel = metaLbl;
 
-        // Pause / Resume button (single-click works even when another app is active!)
-        NullShotHudButton *pauseBtn = [[NullShotHudButton alloc] initWithFrame:NSMakeRect(hudW - 126, 8, 54, 28)];
+        // Subtle vertical divider matching toolbar_divider
+        NSView *div = [[NSView alloc] initWithFrame:NSMakeRect(232, 9, 1, 24)];
+        div.wantsLayer = YES;
+        div.layer.backgroundColor = isDark
+            ? [NSColor colorWithCalibratedWhite:1.0 alpha:0.12].CGColor
+            : [NSColor colorWithCalibratedWhite:0.0 alpha:0.10].CGColor;
+        [bg addSubview:div];
+
+        // Pause / Resume button
+        NullShotHudButton *pauseBtn = [[NullShotHudButton alloc] initWithFrame:NSMakeRect(242, 7, 58, 28)];
         pauseBtn.bordered = NO;
         pauseBtn.wantsLayer = YES;
         pauseBtn.layer.cornerRadius = 7.0;
-        pauseBtn.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.22 green:0.23 blue:0.27 alpha:1.0].CGColor;
+        pauseBtn.layer.backgroundColor = neutralBtnBg.CGColor;
         pauseBtn.attributedTitle = [[NSAttributedString alloc]
             initWithString:NS_T(@"暂停", @"Pause")
                 attributes:@{
-                    NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium],
-                    NSForegroundColorAttributeName: [NSColor whiteColor],
+                    NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium],
+                    NSForegroundColorAttributeName: primaryTxt,
                 }];
         pauseBtn.target = ctrl;
         pauseBtn.action = @selector(onTogglePause:);
@@ -548,15 +584,15 @@ void ns_show_recording_panels(
         ctrl.pauseBtn = pauseBtn;
 
         // Stop button
-        NullShotHudButton *stopBtn = [[NullShotHudButton alloc] initWithFrame:NSMakeRect(hudW - 66, 8, 54, 28)];
+        NullShotHudButton *stopBtn = [[NullShotHudButton alloc] initWithFrame:NSMakeRect(306, 7, 60, 28)];
         stopBtn.bordered = NO;
         stopBtn.wantsLayer = YES;
         stopBtn.layer.cornerRadius = 7.0;
-        stopBtn.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.92 green:0.25 blue:0.20 alpha:1.0].CGColor;
+        stopBtn.layer.backgroundColor = appleRed.CGColor;
         stopBtn.attributedTitle = [[NSAttributedString alloc]
             initWithString:NS_T(@"停止", @"Stop")
                 attributes:@{
-                    NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightSemibold],
+                    NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold],
                     NSForegroundColorAttributeName: [NSColor whiteColor],
                 }];
         stopBtn.target = ctrl;
@@ -594,13 +630,14 @@ void ns_update_recording_panels(uint64_t elapsed_ms, uint64_t frames_written, bo
             [gRecHudCtrl.frameView setNeedsDisplay:YES];
         }
         gRecHudCtrl.dotView.layer.backgroundColor = is_paused
-            ? [NSColor colorWithCalibratedRed:0.96 green:0.62 blue:0.04 alpha:1.0].CGColor
-            : [NSColor colorWithCalibratedRed:0.96 green:0.26 blue:0.21 alpha:1.0].CGColor;
+            ? [NSColor colorWithSRGBRed:0.96 green:0.62 blue:0.04 alpha:1.0].CGColor
+            : [NSColor colorWithSRGBRed:1.00 green:0.23 blue:0.19 alpha:1.0].CGColor;
+        NSColor *txtCol = gRecHudCtrl.primaryTextColor ?: [NSColor whiteColor];
         gRecHudCtrl.pauseBtn.attributedTitle = [[NSAttributedString alloc]
             initWithString:(is_paused ? NS_T(@"继续", @"Resume") : NS_T(@"暂停", @"Pause"))
                 attributes:@{
-                    NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium],
-                    NSForegroundColorAttributeName: [NSColor whiteColor],
+                    NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium],
+                    NSForegroundColorAttributeName: txtCol,
                 }];
     });
 }
@@ -629,23 +666,281 @@ bool ns_copy_file_to_clipboard(const char *file_path) {
     }
 }
 
-// ── Native Floating Recording Completion Card (Copy / Save As / Reveal in Finder / Delete) ──
+// ── Unified Spacious Post-Recording Preview & Filmstrip Trim Editor ──
 
-@interface NullShotRecDoneController : NSObject
-@property (nonatomic, strong) NullShotNonActivatingPanel *panel;
+@interface NullShotEditorPanel : NSPanel
+@property (nonatomic, copy) void (^onEscape)(void);
+@property (nonatomic, copy) void (^onSpace)(void);
+@end
+
+@implementation NullShotEditorPanel
+- (BOOL)canBecomeKeyWindow { return YES; }
+- (BOOL)canBecomeMainWindow { return YES; }
+- (void)keyDown:(NSEvent *)event {
+    if (event.keyCode == 53) { // Esc
+        if (self.onEscape) self.onEscape();
+        return;
+    }
+    if (event.keyCode == 49) { // Space
+        if (self.onSpace) self.onSpace();
+        return;
+    }
+    [super keyDown:event];
+}
+@end
+
+@interface NullShotPreviewStageView : NSView
+@property (nonatomic, strong) AVPlayerLayer *playerLayer;
+@property (nonatomic, strong) NSImageView *gifImageView;
+@property (nonatomic, strong) NSView *playBadge;
+@property (nonatomic, copy) void (^onTogglePlay)(void);
+@end
+
+@implementation NullShotPreviewStageView
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+- (void)layout {
+    [super layout];
+    if (self.playerLayer) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        self.playerLayer.frame = self.bounds;
+        [CATransaction commit];
+    }
+    if (self.gifImageView) {
+        self.gifImageView.frame = self.bounds;
+    }
+    if (self.playBadge) {
+        CGFloat sz = 48.0;
+        self.playBadge.frame = NSMakeRect(
+            floor((self.bounds.size.width - sz) * 0.5),
+            floor((self.bounds.size.height - sz) * 0.5),
+            sz,
+            sz
+        );
+    }
+}
+- (void)mouseDown:(NSEvent *)event {
+    (void)event;
+    if (self.onTogglePlay) {
+        self.onTogglePlay();
+    }
+}
+@end
+
+@interface NullShotTrimTimelineView : NSView
+@property (nonatomic, assign) double totalDuration;
+@property (nonatomic, assign) double inTime;
+@property (nonatomic, assign) double outTime;
+@property (nonatomic, assign) double currentTime;
+@property (nonatomic, assign) BOOL darkMode;
+@property (nonatomic, copy) NSArray<NSImage *> *filmstripFrames;
+@property (nonatomic, copy) void (^onScrub)(double timeSec, BOOL trimChanged);
+@property (nonatomic, assign) NSInteger dragMode; // 0 = none, 1 = left handle, 2 = right handle, 3 = playhead
+@end
+
+@implementation NullShotTrimTimelineView
+
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)event {
+    (void)event;
+    return YES;
+}
+
+- (NSRect)trackRect {
+    CGFloat handleW = 14.0;
+    return NSMakeRect(handleW, 4.0, MAX(20.0, self.bounds.size.width - handleW * 2.0), MAX(16.0, self.bounds.size.height - 8.0));
+}
+
+- (CGFloat)xForTime:(double)t {
+    NSRect tr = [self trackRect];
+    double dur = MAX(0.1, self.totalDuration);
+    double frac = MIN(1.0, MAX(0.0, t / dur));
+    return NSMinX(tr) + (CGFloat)frac * tr.size.width;
+}
+
+- (double)timeForX:(CGFloat)x {
+    NSRect tr = [self trackRect];
+    double frac = MIN(1.0, MAX(0.0, (x - NSMinX(tr)) / MAX(1.0, tr.size.width)));
+    return frac * MAX(0.1, self.totalDuration);
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    NSRect tr = [self trackRect];
+    CGFloat handleW = 14.0;
+
+    // 1. Recessed rounded filmstrip container
+    NSBezierPath *clipPath = [NSBezierPath bezierPathWithRoundedRect:tr xRadius:7.0 yRadius:7.0];
+    [NSGraphicsContext saveGraphicsState];
+    [clipPath addClip];
+
+    NSColor *trackBg = self.darkMode
+        ? [NSColor colorWithCalibratedWhite:0.08 alpha:1.0]
+        : [NSColor colorWithCalibratedWhite:0.88 alpha:1.0];
+    [trackBg setFill];
+    NSRectFill(tr);
+
+    NSUInteger count = self.filmstripFrames.count;
+    if (count > 0) {
+        CGFloat cellW = tr.size.width / (CGFloat)count;
+        for (NSUInteger i = 0; i < count; i++) {
+            NSImage *img = self.filmstripFrames[i];
+            NSRect cell = NSMakeRect(NSMinX(tr) + cellW * (CGFloat)i, NSMinY(tr), ceil(cellW) + 0.5, tr.size.height);
+            NSSize imgSz = img.size;
+            if (imgSz.width > 0 && imgSz.height > 0) {
+                CGFloat scale = MAX(cell.size.width / imgSz.width, cell.size.height / imgSz.height);
+                CGFloat dw = imgSz.width * scale;
+                CGFloat dh = imgSz.height * scale;
+                NSRect drawR = NSMakeRect(
+                    NSMidX(cell) - dw * 0.5,
+                    NSMidY(cell) - dh * 0.5,
+                    dw,
+                    dh
+                );
+                [NSGraphicsContext saveGraphicsState];
+                [[NSBezierPath bezierPathWithRect:cell] addClip];
+                [img drawInRect:drawR fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
+                [NSGraphicsContext restoreGraphicsState];
+            }
+        }
+    }
+
+    // 2. Dim trimmed-out left & right regions
+    CGFloat inX = [self xForTime:self.inTime];
+    CGFloat outX = [self xForTime:self.outTime];
+    [[NSColor colorWithCalibratedWhite:0.0 alpha:0.62] setFill];
+    if (inX > NSMinX(tr)) {
+        NSRectFill(NSMakeRect(NSMinX(tr), NSMinY(tr), inX - NSMinX(tr), tr.size.height));
+    }
+    if (outX < NSMaxX(tr)) {
+        NSRectFill(NSMakeRect(outX, NSMinY(tr), NSMaxX(tr) - outX, tr.size.height));
+    }
+    [NSGraphicsContext restoreGraphicsState];
+
+    // Subtle container outline
+    NSColor *trackBorder = self.darkMode
+        ? [NSColor colorWithCalibratedWhite:1.0 alpha:0.14]
+        : [NSColor colorWithCalibratedWhite:0.0 alpha:0.14];
+    [trackBorder setStroke];
+    clipPath.lineWidth = 0.8;
+    [clipPath stroke];
+
+    // 3. Crisp Apple Blue selection rails + wide rounded In / Out drag handles
+    NSColor *blue = [NSColor colorWithSRGBRed:0.0 green:0.478 blue:1.0 alpha:1.0];
+    [blue setFill];
+    CGFloat railH = 3.0;
+    NSRectFill(NSMakeRect(inX, NSMaxY(tr) - railH, MAX(0.0, outX - inX), railH));
+    NSRectFill(NSMakeRect(inX, NSMinY(tr), MAX(0.0, outX - inX), railH));
+
+    // Left (In) handle — wide 14pt pill right outside/overlapping inX
+    NSRect leftHandle = NSMakeRect(inX - handleW, NSMinY(tr), handleW, tr.size.height);
+    NSBezierPath *lhPath = [NSBezierPath bezierPathWithRoundedRect:leftHandle xRadius:5.0 yRadius:5.0];
+    [blue setFill];
+    [lhPath fill];
+
+    // Right (Out) handle — wide 14pt pill
+    NSRect rightHandle = NSMakeRect(outX, NSMinY(tr), handleW, tr.size.height);
+    NSBezierPath *rhPath = [NSBezierPath bezierPathWithRoundedRect:rightHandle xRadius:5.0 yRadius:5.0];
+    [blue setFill];
+    [rhPath fill];
+
+    // Crisp white grip bars inside both handles
+    [[NSColor colorWithCalibratedWhite:1.0 alpha:0.92] setFill];
+    CGFloat gripH = MIN(18.0, tr.size.height * 0.42);
+    CGFloat gripY = NSMidY(tr) - gripH * 0.5;
+    [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(NSMidX(leftHandle) - 1.2, gripY, 2.4, gripH) xRadius:1.2 yRadius:1.2] fill];
+    [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(NSMidX(rightHandle) - 1.2, gripY, 2.4, gripH) xRadius:1.2 yRadius:1.2] fill];
+
+    // 4. Playhead scrubber line + cap
+    CGFloat playX = MIN(outX, MAX(inX, [self xForTime:self.currentTime]));
+    [[NSColor colorWithCalibratedWhite:0.0 alpha:0.45] setFill];
+    NSRectFill(NSMakeRect(playX - 2.0, NSMinY(tr) - 2.0, 4.0, tr.size.height + 4.0));
+    [[NSColor whiteColor] setFill];
+    NSBezierPath *ph = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(playX - 1.25, NSMinY(tr) - 2.0, 2.5, tr.size.height + 4.0) xRadius:1.25 yRadius:1.25];
+    [ph fill];
+}
+
+- (void)applyDragPoint:(NSPoint)pt {
+    double minGap = MIN(0.25, MAX(0.05, self.totalDuration * 0.08));
+    double t = [self timeForX:pt.x];
+    if (self.dragMode == 1) {
+        self.inTime = MIN(MAX(0.0, t), MAX(0.0, self.outTime - minGap));
+        self.currentTime = self.inTime;
+        [self setNeedsDisplay:YES];
+        if (self.onScrub) self.onScrub(self.currentTime, YES);
+    } else if (self.dragMode == 2) {
+        self.outTime = MAX(MIN(self.totalDuration, t), MIN(self.totalDuration, self.inTime + minGap));
+        self.currentTime = self.outTime;
+        [self setNeedsDisplay:YES];
+        if (self.onScrub) self.onScrub(self.currentTime, YES);
+    } else if (self.dragMode == 3) {
+        self.currentTime = MIN(self.outTime, MAX(self.inTime, t));
+        [self setNeedsDisplay:YES];
+        if (self.onScrub) self.onScrub(self.currentTime, NO);
+    }
+}
+
+- (void)mouseDown:(NSEvent *)event {
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    CGFloat inX = [self xForTime:self.inTime];
+    CGFloat outX = [self xForTime:self.outTime];
+
+    BOOL hitLeft = (pt.x >= inX - 20.0 && pt.x <= inX + 8.0);
+    BOOL hitRight = (pt.x >= outX - 8.0 && pt.x <= outX + 20.0);
+    if (hitLeft && hitRight) {
+        self.dragMode = (fabs(pt.x - inX) <= fabs(pt.x - outX)) ? 1 : 2;
+    } else if (hitLeft) {
+        self.dragMode = 1;
+    } else if (hitRight) {
+        self.dragMode = 2;
+    } else {
+        self.dragMode = 3;
+    }
+    [self applyDragPoint:pt];
+}
+
+- (void)mouseDragged:(NSEvent *)event {
+    if (self.dragMode == 0) return;
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    [self applyDragPoint:pt];
+}
+
+- (void)mouseUp:(NSEvent *)event {
+    (void)event;
+    self.dragMode = 0;
+}
+
+@end
+
+@interface NullShotRecDoneController : NSObject {
+    CGImageSourceRef _gifSource;
+}
+@property (nonatomic, strong) NullShotEditorPanel *panel;
 @property (nonatomic, copy) NSString *filePath;
 @property (nonatomic, copy) NSString *formatLabel;
-@property (nonatomic, strong) NullShotHudButton *btnCopy;
-@property (nonatomic, strong) NSTextField *subLabel;
-@property (nonatomic, strong) NSView *trimDrawer;
-@property (nonatomic, strong) NSSlider *trimStartSlider;
-@property (nonatomic, strong) NSSlider *trimEndSlider;
-@property (nonatomic, strong) NSTextField *trimRangeLabel;
-@property (nonatomic, strong) NSSegmentedControl *qualitySeg;
-@property (nonatomic, strong) NullShotHudButton *btnApplyTrim;
-@property (nonatomic, assign) double totalDurationSec;
 @property (nonatomic, assign) BOOL isMp4;
-@property (nonatomic, assign) BOOL trimExpanded;
+@property (nonatomic, assign) BOOL darkMode;
+@property (nonatomic, assign) BOOL isPlaying;
+@property (nonatomic, assign) double totalDurationSec;
+@property (nonatomic, assign) double currentTimeSec;
+@property (nonatomic, assign) CFTimeInterval lastGifTick;
+@property (nonatomic, assign) NSInteger lastRenderedGifIdx;
+@property (nonatomic, copy) NSArray<NSNumber *> *gifStartTimes;
+@property (nonatomic, strong) NSTimer *gifTimer;
+@property (nonatomic, strong) AVPlayer *player;
+@property (nonatomic, strong) id playerTimeObserver;
+@property (nonatomic, strong) NullShotPreviewStageView *previewStage;
+@property (nonatomic, strong) NullShotTrimTimelineView *timelineView;
+@property (nonatomic, strong) NullShotHudButton *btnPlay;
+@property (nonatomic, strong) NullShotHudButton *btnCopy;
+@property (nonatomic, strong) NullShotHudButton *btnApplyTrim;
+@property (nonatomic, strong) NullShotHudButton *btnResetTrim;
+@property (nonatomic, strong) NSSegmentedControl *qualitySeg;
+@property (nonatomic, strong) NSTextField *metaLabel;
+@property (nonatomic, strong) NSTextField *inTimeLabel;
+@property (nonatomic, strong) NSTextField *durTimeLabel;
+@property (nonatomic, strong) NSTextField *outTimeLabel;
+@property (nonatomic, strong) NSTextField *statusLabel;
 @end
 
 static NSString *ns_format_bytes(unsigned long long bytes) {
@@ -653,6 +948,13 @@ static NSString *ns_format_bytes(unsigned long long bytes) {
         return [NSString stringWithFormat:@"%.1f MB", (double)bytes / (1024.0 * 1024.0)];
     }
     return [NSString stringWithFormat:@"%.0f KB", MAX(1.0, (double)bytes / 1024.0)];
+}
+
+static NSString *ns_format_timecode(double sec) {
+    if (!isfinite(sec) || sec < 0.0) sec = 0.0;
+    int mins = (int)(sec / 60.0);
+    double rem = sec - (double)mins * 60.0;
+    return [NSString stringWithFormat:@"%02d:%04.1f", mins, rem];
 }
 
 static double ns_gif_frame_delay(CGImageSourceRef src, size_t idx) {
@@ -675,19 +977,6 @@ static double ns_gif_frame_delay(CGImageSourceRef src, size_t idx) {
     return MAX(0.02, delay);
 }
 
-static double ns_gif_total_duration(NSString *path) {
-    NSURL *url = [NSURL fileURLWithPath:path];
-    CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
-    if (!src) return 1.0;
-    size_t cnt = CGImageSourceGetCount(src);
-    double sum = 0.0;
-    for (size_t i = 0; i < cnt; i++) {
-        sum += ns_gif_frame_delay(src, i);
-    }
-    CFRelease(src);
-    return MAX(0.5, sum);
-}
-
 static BOOL ns_process_gif_trim_compress(NSString *srcPath, NSString *dstPath, double st, double en, NSInteger mode, double *outNewDur) {
     NSURL *srcUrl = [NSURL fileURLWithPath:srcPath];
     CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)srcUrl, NULL);
@@ -698,7 +987,6 @@ static BOOL ns_process_gif_trim_compress(NSString *srcPath, NSString *dstPath, d
         return NO;
     }
 
-    // mode: 0 = original trim, 1 = 720px balanced, 2 = 480px compact (stride 2)
     size_t maxPx = (mode == 2) ? 480 : (mode == 1 ? 720 : 0);
     size_t stride = (mode == 2 && total > 6) ? 2 : 1;
 
@@ -787,7 +1075,34 @@ static NullShotRecDoneController *gRecDoneCtrl = nil;
 
 @implementation NullShotRecDoneController
 
+- (void)dealloc {
+    [self teardownMedia];
+}
+
+- (void)teardownMedia {
+    self.isPlaying = NO;
+    if (self.gifTimer) {
+        [self.gifTimer invalidate];
+        self.gifTimer = nil;
+    }
+    if (self.player) {
+        [self.player pause];
+        if (self.playerTimeObserver) {
+            [self.player removeTimeObserver:self.playerTimeObserver];
+            self.playerTimeObserver = nil;
+        }
+        [self.player replaceCurrentItemWithPlayerItem:nil];
+    }
+    if (_gifSource) {
+        CFRelease(_gifSource);
+        _gifSource = NULL;
+    }
+    self.gifStartTimes = nil;
+    self.lastRenderedGifIdx = -1;
+}
+
 - (void)dismissPanel {
+    [self teardownMedia];
     if (self.panel) {
         [self.panel orderOut:nil];
         self.panel = nil;
@@ -797,62 +1112,350 @@ static NullShotRecDoneController *gRecDoneCtrl = nil;
     }
 }
 
+- (void)updatePlayButtonUI {
+    NSColor *txtCol = self.darkMode ? [NSColor whiteColor] : [NSColor colorWithCalibratedWhite:0.12 alpha:1.0];
+    self.btnPlay.attributedTitle = [[NSAttributedString alloc]
+        initWithString:(self.isPlaying ? @"❚❚" : @"▶")
+            attributes:@{
+                NSFontAttributeName: [NSFont systemFontOfSize:13.0 weight:NSFontWeightSemibold],
+                NSForegroundColorAttributeName: txtCol,
+            }];
+    self.previewStage.playBadge.hidden = self.isPlaying;
+}
+
+- (void)updateTimeReadouts {
+    double st = self.timelineView.inTime;
+    double en = self.timelineView.outTime;
+    double keep = MAX(0.0, en - st);
+    self.inTimeLabel.stringValue = [NSString stringWithFormat:NS_T(@"起点 %@", @"In %@"), ns_format_timecode(st)];
+    self.durTimeLabel.stringValue = [NSString stringWithFormat:NS_T(@"保留 %@ / 共 %@", @"Keep %@ / %@"),
+        ns_format_timecode(keep), ns_format_timecode(self.totalDurationSec)];
+    self.outTimeLabel.stringValue = [NSString stringWithFormat:NS_T(@"终点 %@", @"Out %@"), ns_format_timecode(en)];
+    BOOL trimmed = (st > 0.05 || en < self.totalDurationSec - 0.05);
+    self.btnResetTrim.enabled = trimmed;
+    self.btnResetTrim.alphaValue = trimmed ? 1.0 : 0.42;
+}
+
+- (void)showGifFrameAtTime:(double)sec force:(BOOL)force {
+    if (!_gifSource || self.gifStartTimes.count == 0) return;
+    NSUInteger count = self.gifStartTimes.count;
+    NSUInteger lo = 0, hi = count - 1;
+    while (lo < hi) {
+        NSUInteger mid = (lo + hi + 1) / 2;
+        if ([self.gifStartTimes[mid] doubleValue] <= sec) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    NSInteger idx = (NSInteger)lo;
+    if (!force && idx == self.lastRenderedGifIdx) return;
+    self.lastRenderedGifIdx = idx;
+    NSDictionary *opts = @{
+        (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+        (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(1280),
+        (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
+    };
+    CGImageRef cg = CGImageSourceCreateThumbnailAtIndex(_gifSource, (size_t)idx, (__bridge CFDictionaryRef)opts);
+    if (!cg) {
+        cg = CGImageSourceCreateImageAtIndex(_gifSource, (size_t)idx, NULL);
+    }
+    if (cg) {
+        NSImage *img = [[NSImage alloc] initWithCGImage:cg size:NSZeroSize];
+        CGImageRelease(cg);
+        self.previewStage.gifImageView.image = img;
+    }
+}
+
+- (void)seekToTime:(double)sec {
+    double clamped = MIN(self.totalDurationSec, MAX(0.0, sec));
+    self.currentTimeSec = clamped;
+    self.timelineView.currentTime = clamped;
+    [self.timelineView setNeedsDisplay:YES];
+    if (self.isMp4 && self.player) {
+        CMTime target = CMTimeMakeWithSeconds(clamped, 600);
+        [self.player seekToTime:target toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+    } else if (!self.isMp4) {
+        [self showGifFrameAtTime:clamped force:NO];
+    }
+}
+
+- (void)pausePlayback {
+    if (!self.isPlaying) return;
+    self.isPlaying = NO;
+    if (self.isMp4 && self.player) {
+        [self.player pause];
+    }
+    if (self.gifTimer) {
+        [self.gifTimer invalidate];
+        self.gifTimer = nil;
+    }
+    [self updatePlayButtonUI];
+}
+
+- (void)onGifTick:(NSTimer *)timer {
+    (void)timer;
+    if (!self.isPlaying || self.isMp4) return;
+    CFTimeInterval now = CACurrentMediaTime();
+    double dt = MIN(0.15, MAX(0.0, now - self.lastGifTick));
+    self.lastGifTick = now;
+    double next = self.currentTimeSec + dt;
+    if (next >= self.timelineView.outTime - 0.01) {
+        next = self.timelineView.inTime;
+    }
+    self.currentTimeSec = next;
+    self.timelineView.currentTime = next;
+    [self.timelineView setNeedsDisplay:YES];
+    [self showGifFrameAtTime:next force:NO];
+}
+
+- (void)togglePlay {
+    if (self.isPlaying) {
+        [self pausePlayback];
+        return;
+    }
+    if (self.currentTimeSec < self.timelineView.inTime || self.currentTimeSec >= self.timelineView.outTime - 0.05) {
+        [self seekToTime:self.timelineView.inTime];
+    }
+    self.isPlaying = YES;
+    [self updatePlayButtonUI];
+    if (self.isMp4 && self.player) {
+        [self.player play];
+    } else if (!self.isMp4) {
+        self.lastGifTick = CACurrentMediaTime();
+        self.gifTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 / 30.0
+                                                         target:self
+                                                       selector:@selector(onGifTick:)
+                                                       userInfo:nil
+                                                        repeats:YES];
+    }
+}
+
+- (void)refreshHeaderMetaWithDims:(NSString *)dims {
+    unsigned long long bytes = [[[NSFileManager defaultManager] attributesOfItemAtPath:self.filePath error:nil] fileSize];
+    uint64_t secs = (uint64_t)llround(self.totalDurationSec);
+    NSString *durStr = [NSString stringWithFormat:@"%02llu:%02llu", secs / 60, secs % 60];
+    if (dims.length > 0) {
+        self.metaLabel.stringValue = [NSString stringWithFormat:@"%@ · %@ · %@", durStr, ns_format_bytes(bytes), dims];
+    } else {
+        self.metaLabel.stringValue = [NSString stringWithFormat:@"%@ · %@", durStr, ns_format_bytes(bytes)];
+    }
+}
+
+- (void)loadMediaAndFilmstrip {
+    [self teardownMedia];
+    NSString *path = [self.filePath copy];
+    if (!path || ![[NSFileManager defaultManager] fileExistsAtPath:path]) return;
+
+    __weak NullShotRecDoneController *weakSelf = self;
+    if (self.isMp4) {
+        NSURL *url = [NSURL fileURLWithPath:path];
+        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
+        double dur = CMTimeGetSeconds(asset.duration);
+        if (isfinite(dur) && dur > 0.1) {
+            self.totalDurationSec = dur;
+        }
+        NSString *dims = @"";
+        NSArray<AVAssetTrack *> *tracks = [asset tracksWithMediaType:AVMediaTypeVideo];
+        if (tracks.count > 0) {
+            CGSize ns = tracks.firstObject.naturalSize;
+            if (ns.width > 0 && ns.height > 0) {
+                dims = [NSString stringWithFormat:@"%.0f×%.0f", fabs(ns.width), fabs(ns.height)];
+            }
+        }
+        [self refreshHeaderMetaWithDims:dims];
+
+        AVPlayerItem *item = [AVPlayerItem playerItemWithAsset:asset];
+        if (!self.player) {
+            self.player = [AVPlayer playerWithPlayerItem:item];
+            self.player.actionAtItemEnd = AVPlayerActionAtItemEndNone;
+            self.previewStage.playerLayer.player = self.player;
+        } else {
+            [self.player replaceCurrentItemWithPlayerItem:item];
+        }
+        self.previewStage.playerLayer.hidden = NO;
+        self.previewStage.gifImageView.hidden = YES;
+
+        self.playerTimeObserver = [self.player addPeriodicTimeObserverForInterval:CMTimeMake(1, 30)
+                                                                            queue:dispatch_get_main_queue()
+                                                                       usingBlock:^(CMTime time) {
+            NullShotRecDoneController *strongSelf = weakSelf;
+            if (!strongSelf || !strongSelf.isPlaying) return;
+            double sec = CMTimeGetSeconds(time);
+            if (!isfinite(sec)) return;
+            if (sec >= strongSelf.timelineView.outTime - 0.03) {
+                CMTime loopIn = CMTimeMakeWithSeconds(strongSelf.timelineView.inTime, 600);
+                [strongSelf.player seekToTime:loopIn toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+                sec = strongSelf.timelineView.inTime;
+            }
+            strongSelf.currentTimeSec = sec;
+            strongSelf.timelineView.currentTime = sec;
+            [strongSelf.timelineView setNeedsDisplay:YES];
+        }];
+
+        self.timelineView.totalDuration = self.totalDurationSec;
+        self.timelineView.inTime = 0.0;
+        self.timelineView.outTime = self.totalDurationSec;
+        self.timelineView.currentTime = 0.0;
+        self.currentTimeSec = 0.0;
+        [self.timelineView setNeedsDisplay:YES];
+        [self updateTimeReadouts];
+        [self updatePlayButtonUI];
+
+        // Generate 10 crisp filmstrip frames asynchronously
+        double totalSnap = self.totalDurationSec;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            AVAssetImageGenerator *gen = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
+            gen.appliesPreferredTrackTransform = YES;
+            gen.maximumSize = CGSizeMake(180, 110);
+            gen.requestedTimeToleranceBefore = CMTimeMakeWithSeconds(0.25, 600);
+            gen.requestedTimeToleranceAfter = CMTimeMakeWithSeconds(0.25, 600);
+            NSMutableArray<NSImage *> *frames = [NSMutableArray arrayWithCapacity:10];
+            NSUInteger count = 10;
+            for (NSUInteger i = 0; i < count; i++) {
+                double frac = (count <= 1) ? 0.0 : ((double)i / (double)(count - 1)) * 0.96;
+                CMTime tm = CMTimeMakeWithSeconds(totalSnap * frac, 600);
+                CGImageRef cg = [gen copyCGImageAtTime:tm actualTime:NULL error:nil];
+                if (cg) {
+                    [frames addObject:[[NSImage alloc] initWithCGImage:cg size:NSZeroSize]];
+                    CGImageRelease(cg);
+                }
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                NullShotRecDoneController *strongSelf = weakSelf;
+                if (!strongSelf) return;
+                strongSelf.timelineView.filmstripFrames = frames;
+                [strongSelf.timelineView setNeedsDisplay:YES];
+            });
+        });
+    } else {
+        NSURL *url = [NSURL fileURLWithPath:path];
+        _gifSource = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+        NSMutableArray<NSNumber *> *starts = [NSMutableArray array];
+        double accum = 0.0;
+        NSString *dims = @"";
+        if (_gifSource) {
+            size_t cnt = CGImageSourceGetCount(_gifSource);
+            if (cnt > 0) {
+                CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(_gifSource, 0, NULL);
+                if (props) {
+                    NSNumber *pw = (__bridge NSNumber *)CFDictionaryGetValue(props, kCGImagePropertyPixelWidth);
+                    NSNumber *ph = (__bridge NSNumber *)CFDictionaryGetValue(props, kCGImagePropertyPixelHeight);
+                    if (pw && ph) {
+                        dims = [NSString stringWithFormat:@"%d×%d", pw.intValue, ph.intValue];
+                    }
+                    CFRelease(props);
+                }
+            }
+            for (size_t i = 0; i < cnt; i++) {
+                [starts addObject:@(accum)];
+                accum += ns_gif_frame_delay(_gifSource, i);
+            }
+        }
+        self.gifStartTimes = starts;
+        self.totalDurationSec = MAX(0.3, accum);
+        [self refreshHeaderMetaWithDims:dims];
+
+        self.previewStage.playerLayer.hidden = YES;
+        self.previewStage.gifImageView.hidden = NO;
+
+        self.timelineView.totalDuration = self.totalDurationSec;
+        self.timelineView.inTime = 0.0;
+        self.timelineView.outTime = self.totalDurationSec;
+        self.timelineView.currentTime = 0.0;
+        self.currentTimeSec = 0.0;
+        [self showGifFrameAtTime:0.0 force:YES];
+        [self.timelineView setNeedsDisplay:YES];
+        [self updateTimeReadouts];
+        [self updatePlayButtonUI];
+
+        // Generate 10 GIF filmstrip thumbnails asynchronously
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            CGImageSourceRef bgSrc = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+            if (!bgSrc) return;
+            size_t total = CGImageSourceGetCount(bgSrc);
+            NSMutableArray<NSImage *> *frames = [NSMutableArray arrayWithCapacity:10];
+            if (total > 0) {
+                NSDictionary *opts = @{
+                    (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+                    (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(180),
+                    (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
+                };
+                NSUInteger count = 10;
+                for (NSUInteger i = 0; i < count; i++) {
+                    size_t idx = (total <= 1) ? 0 : (size_t)((double)i * (double)(total - 1) / (double)(count - 1));
+                    CGImageRef cg = CGImageSourceCreateThumbnailAtIndex(bgSrc, idx, (__bridge CFDictionaryRef)opts);
+                    if (cg) {
+                        [frames addObject:[[NSImage alloc] initWithCGImage:cg size:NSZeroSize]];
+                        CGImageRelease(cg);
+                    }
+                }
+            }
+            CFRelease(bgSrc);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                NullShotRecDoneController *strongSelf = weakSelf;
+                if (!strongSelf) return;
+                strongSelf.timelineView.filmstripFrames = frames;
+                [strongSelf.timelineView setNeedsDisplay:YES];
+            });
+        });
+    }
+}
+
 - (void)onClose:(id)sender {
     (void)sender;
     [self dismissPanel];
 }
 
-- (void)onToggleTrim:(id)sender {
+- (void)onPlayPause:(id)sender {
     (void)sender;
-    if (!self.panel || !self.trimDrawer) return;
-    self.trimExpanded = !self.trimExpanded;
-    NSRect f = self.panel.frame;
-    CGFloat extraH = 104.0;
-    if (self.trimExpanded) {
-        f.size.height += extraH;
-        self.trimDrawer.hidden = NO;
-    } else {
-        f.size.height -= extraH;
-        self.trimDrawer.hidden = YES;
-    }
-    [self.panel setFrame:f display:YES animate:YES];
+    [self togglePlay];
 }
 
-- (void)onTrimSliderChanged:(id)sender {
+- (void)onResetTrim:(id)sender {
     (void)sender;
-    if (!self.trimStartSlider || !self.trimEndSlider) return;
-    double st = self.trimStartSlider.doubleValue;
-    double en = self.trimEndSlider.doubleValue;
-    if (st > en - 0.3) {
-        if (sender == self.trimStartSlider) {
-            st = MAX(0.0, en - 0.3);
-            self.trimStartSlider.doubleValue = st;
-        } else {
-            en = MIN(self.totalDurationSec, st + 0.3);
-            self.trimEndSlider.doubleValue = en;
-        }
-    }
-    self.trimRangeLabel.stringValue = [NSString stringWithFormat:NS_T(@"保留 %.1fs – %.1fs（共 %.1fs）", @"Keep %.1fs – %.1fs (%.1fs)"), st, en, MAX(0.0, en - st)];
+    [self pausePlayback];
+    self.timelineView.inTime = 0.0;
+    self.timelineView.outTime = self.totalDurationSec;
+    [self seekToTime:0.0];
+    [self updateTimeReadouts];
 }
 
 - (void)onApplyTrim:(id)sender {
     (void)sender;
-    if (!self.filePath || self.totalDurationSec <= 0.3) return;
-    double st = self.trimStartSlider.doubleValue;
-    double en = self.trimEndSlider.doubleValue;
-    if (en - st < 0.25) return;
+    if (!self.filePath || self.totalDurationSec <= 0.25) return;
+    double st = self.timelineView.inTime;
+    double en = self.timelineView.outTime;
+    if (en - st < 0.2) return;
 
     NSInteger qMode = self.qualitySeg ? self.qualitySeg.selectedSegment : 0;
+    BOOL hasTrim = (st > 0.05 || en < self.totalDurationSec - 0.05);
+    BOOL hasCompress = (qMode != 0);
+    if (!hasTrim && !hasCompress) {
+        self.statusLabel.textColor = self.darkMode
+            ? [NSColor colorWithCalibratedWhite:0.72 alpha:1.0]
+            : [NSColor colorWithCalibratedWhite:0.42 alpha:1.0];
+        self.statusLabel.stringValue = NS_T(@"请先拖动蓝柄裁剪或选择压缩档位", @"Drag blue handles or pick a quality preset");
+        return;
+    }
+
+    [self pausePlayback];
     NSString *srcPath = [self.filePath copy];
     unsigned long long oldBytes = [[[NSFileManager defaultManager] attributesOfItemAtPath:srcPath error:nil] fileSize];
 
+    NSColor *accentBlue = [NSColor colorWithSRGBRed:0.0 green:0.478 blue:1.0 alpha:1.0];
     self.btnApplyTrim.enabled = NO;
+    self.statusLabel.textColor = accentBlue;
+    self.statusLabel.stringValue = NS_T(@"正在处理视频…", @"Processing…");
     self.btnApplyTrim.attributedTitle = [[NSAttributedString alloc]
         initWithString:NS_T(@"处理中…", @"Working…")
             attributes:@{
-                NSFontAttributeName: [NSFont systemFontOfSize:11.0 weight:NSFontWeightSemibold],
-                NSForegroundColorAttributeName: [NSColor whiteColor],
+                NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium],
+                NSForegroundColorAttributeName: accentBlue,
             }];
+
+    // Release active playback handles before overwriting srcPath
+    [self teardownMedia];
 
     if (!self.isMp4) {
         NSString *tmpPath = [srcPath stringByAppendingString:@".opt.gif"];
@@ -867,23 +1470,22 @@ static NullShotRecDoneController *gRecDoneCtrl = nil;
                     [fm removeItemAtPath:srcPath error:nil];
                     [fm moveItemAtPath:tmpPath toPath:srcPath error:nil];
                     unsigned long long newBytes = [[fm attributesOfItemAtPath:srcPath error:nil] fileSize];
-                    self.totalDurationSec = newDur;
-                    self.trimStartSlider.maxValue = newDur;
-                    self.trimStartSlider.doubleValue = 0.0;
-                    self.trimEndSlider.maxValue = newDur;
-                    self.trimEndSlider.doubleValue = newDur;
-                    self.trimRangeLabel.stringValue = [NSString stringWithFormat:NS_T(@"完成 · %@ → %@ ✓", @"Done · %@ → %@ ✓"), ns_format_bytes(oldBytes), ns_format_bytes(newBytes)];
-                    uint64_t secs = (uint64_t)llround(newDur);
-                    self.subLabel.stringValue = [NSString stringWithFormat:NS_T(@"%02llu:%02llu · %@ · 已优化保存", @"%02llu:%02llu · %@ · Optimized"), secs / 60, secs % 60, ns_format_bytes(newBytes)];
+                    self.qualitySeg.selectedSegment = 0;
+                    [self loadMediaAndFilmstrip];
+                    self.statusLabel.textColor = [NSColor colorWithSRGBRed:0.13 green:0.70 blue:0.41 alpha:1.0];
+                    self.statusLabel.stringValue = [NSString stringWithFormat:NS_T(@"已完成 · %@ → %@ ✓", @"Done · %@ → %@ ✓"),
+                        ns_format_bytes(oldBytes), ns_format_bytes(newBytes)];
                 } else {
                     [fm removeItemAtPath:tmpPath error:nil];
-                    self.trimRangeLabel.stringValue = NS_T(@"GIF 处理失败", @"GIF processing failed");
+                    [self loadMediaAndFilmstrip];
+                    self.statusLabel.textColor = [NSColor colorWithSRGBRed:1.00 green:0.23 blue:0.19 alpha:1.0];
+                    self.statusLabel.stringValue = NS_T(@"GIF 处理失败", @"GIF processing failed");
                 }
                 self.btnApplyTrim.attributedTitle = [[NSAttributedString alloc]
-                    initWithString:NS_T(@"应用处理", @"Apply")
+                    initWithString:NS_T(@"应用裁剪 / 压缩", @"Apply Trim / Opt")
                         attributes:@{
-                            NSFontAttributeName: [NSFont systemFontOfSize:11.0 weight:NSFontWeightSemibold],
-                            NSForegroundColorAttributeName: [NSColor whiteColor],
+                            NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium],
+                            NSForegroundColorAttributeName: accentBlue,
                         }];
             });
         });
@@ -920,32 +1522,24 @@ static NullShotRecDoneController *gRecDoneCtrl = nil;
                 NSFileManager *fm = [NSFileManager defaultManager];
                 [fm removeItemAtPath:srcPath error:nil];
                 [fm moveItemAtPath:tmpPath toPath:srcPath error:nil];
-                double newDur = MAX(0.25, en - st);
-                self.totalDurationSec = newDur;
-                self.trimStartSlider.maxValue = newDur;
-                self.trimStartSlider.doubleValue = 0.0;
-                self.trimEndSlider.maxValue = newDur;
-                self.trimEndSlider.doubleValue = newDur;
                 unsigned long long newBytes = [[fm attributesOfItemAtPath:srcPath error:nil] fileSize];
-                self.trimRangeLabel.stringValue = [NSString stringWithFormat:NS_T(@"完成 · %@ → %@ ✓", @"Done · %@ → %@ ✓"), ns_format_bytes(oldBytes), ns_format_bytes(newBytes)];
-                uint64_t secs = (uint64_t)llround(newDur);
-                self.subLabel.stringValue = [NSString stringWithFormat:NS_T(@"%02llu:%02llu · %@ · 已优化保存", @"%02llu:%02llu · %@ · Optimized"), secs / 60, secs % 60, ns_format_bytes(newBytes)];
-                self.btnApplyTrim.attributedTitle = [[NSAttributedString alloc]
-                    initWithString:NS_T(@"应用处理", @"Apply")
-                        attributes:@{
-                            NSFontAttributeName: [NSFont systemFontOfSize:11.0 weight:NSFontWeightSemibold],
-                            NSForegroundColorAttributeName: [NSColor whiteColor],
-                        }];
+                self.qualitySeg.selectedSegment = 0;
+                [self loadMediaAndFilmstrip];
+                self.statusLabel.textColor = [NSColor colorWithSRGBRed:0.13 green:0.70 blue:0.41 alpha:1.0];
+                self.statusLabel.stringValue = [NSString stringWithFormat:NS_T(@"已完成 · %@ → %@ ✓", @"Done · %@ → %@ ✓"),
+                    ns_format_bytes(oldBytes), ns_format_bytes(newBytes)];
             } else {
                 [[NSFileManager defaultManager] removeItemAtPath:tmpPath error:nil];
-                self.trimRangeLabel.stringValue = NS_T(@"处理失败（视频过短或格式受限）", @"Processing failed (clip too short or unsupported)");
-                self.btnApplyTrim.attributedTitle = [[NSAttributedString alloc]
-                    initWithString:NS_T(@"重试", @"Retry")
-                        attributes:@{
-                            NSFontAttributeName: [NSFont systemFontOfSize:11.0 weight:NSFontWeightSemibold],
-                            NSForegroundColorAttributeName: [NSColor whiteColor],
-                        }];
+                [self loadMediaAndFilmstrip];
+                self.statusLabel.textColor = [NSColor colorWithSRGBRed:1.00 green:0.23 blue:0.19 alpha:1.0];
+                self.statusLabel.stringValue = NS_T(@"处理失败（片段过短或格式受限）", @"Processing failed");
             }
+            self.btnApplyTrim.attributedTitle = [[NSAttributedString alloc]
+                initWithString:NS_T(@"应用裁剪 / 压缩", @"Apply Trim / Opt")
+                    attributes:@{
+                        NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium],
+                        NSForegroundColorAttributeName: accentBlue,
+                    }];
         });
     }];
 }
@@ -954,14 +1548,14 @@ static NullShotRecDoneController *gRecDoneCtrl = nil;
     (void)sender;
     if (!self.filePath) return;
     if (ns_copy_file_to_clipboard([self.filePath UTF8String])) {
-        self.btnCopy.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.10 green:0.72 blue:0.42 alpha:1.0].CGColor;
+        self.btnCopy.layer.backgroundColor = [NSColor colorWithSRGBRed:0.13 green:0.70 blue:0.41 alpha:1.0].CGColor;
         self.btnCopy.attributedTitle = [[NSAttributedString alloc]
             initWithString:NS_T(@"已复制 ✓", @"Copied ✓")
                 attributes:@{
-                    NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightSemibold],
+                    NSFontAttributeName: [NSFont systemFontOfSize:12.5 weight:NSFontWeightSemibold],
                     NSForegroundColorAttributeName: [NSColor whiteColor],
                 }];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.85 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [self dismissPanel];
         });
     }
@@ -974,7 +1568,6 @@ static NullShotRecDoneController *gRecDoneCtrl = nil;
     NSString *ext = [srcPath pathExtension];
     NSString *fileName = [srcPath lastPathComponent];
 
-    // Hide floating card while native Save dialog is presented
     [self dismissPanel];
     [NSApp activateIgnoringOtherApps:YES];
 
@@ -1013,31 +1606,14 @@ static NullShotRecDoneController *gRecDoneCtrl = nil;
 
 - (void)onDelete:(id)sender {
     (void)sender;
-    if (self.filePath) {
-        [[NSFileManager defaultManager] removeItemAtPath:self.filePath error:nil];
-    }
+    NSString *path = [self.filePath copy];
     [self dismissPanel];
+    if (path) {
+        [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+    }
 }
 
 @end
-
-static NSImage *generate_recording_thumbnail(NSString *path, NSString *fmt) {
-    if (!path) return nil;
-    if ([[fmt uppercaseString] isEqualToString:@"GIF"]) {
-        return [[NSImage alloc] initWithContentsOfFile:path];
-    }
-    NSURL *url = [NSURL fileURLWithPath:path];
-    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
-    AVAssetImageGenerator *gen = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
-    gen.appliesPreferredTrackTransform = YES;
-    gen.maximumSize = CGSizeMake(240, 200);
-    NSError *err = nil;
-    CGImageRef cgImg = [gen copyCGImageAtTime:CMTimeMake(0, 1) actualTime:NULL error:&err];
-    if (!cgImg) return nil;
-    NSImage *img = [[NSImage alloc] initWithCGImage:cgImg size:NSZeroSize];
-    CGImageRelease(cgImg);
-    return img;
-}
 
 void ns_show_recording_done_panel(const char *file_path, const char *format_label, uint64_t elapsed_ms) {
     if (!file_path) return;
@@ -1049,38 +1625,33 @@ void ns_show_recording_done_panel(const char *file_path, const char *format_labe
             [gRecDoneCtrl dismissPanel];
         }
 
-        NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:pathStr error:nil];
-        unsigned long long bytes = [attrs fileSize];
-        NSString *sizeStr = (bytes >= 1024 * 1024)
-            ? [NSString stringWithFormat:@"%.1f MB", (double)bytes / (1024.0 * 1024.0)]
-            : [NSString stringWithFormat:@"%.0f KB", MAX(1.0, (double)bytes / 1024.0)];
-        uint64_t secs = elapsed_ms / 1000;
-        NSString *durStr = [NSString stringWithFormat:@"%02llu:%02llu", secs / 60, secs % 60];
-
+        // Pick screen containing mouse cursor so editor opens right where user is looking
+        NSPoint mouseLoc = [NSEvent mouseLocation];
         NSScreen *scr = [NSScreen mainScreen] ?: [NSScreen screens].firstObject;
+        for (NSScreen *s in [NSScreen screens]) {
+            if (NSPointInRect(mouseLoc, s.frame)) {
+                scr = s;
+                break;
+            }
+        }
         NSRect vf = scr ? scr.visibleFrame : NSMakeRect(0, 0, 1440, 900);
         BOOL isMp4 = [[fmtStr uppercaseString] isEqualToString:@"MP4"];
-        double totalSec = MAX(0.5, (double)elapsed_ms / 1000.0);
-        if (isMp4) {
-            AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:pathStr] options:nil];
-            double ad = CMTimeGetSeconds(asset.duration);
-            if (isfinite(ad) && ad > 0.2) totalSec = ad;
-        } else {
-            double gd = ns_gif_total_duration(pathStr);
-            if (isfinite(gd) && gd > 0.2) totalSec = gd;
-        }
-        CGFloat cardW = 456.0;
-        CGFloat cardH = 108.0;
-        CGFloat px = NSMaxX(vf) - cardW - 22.0;
-        CGFloat py = NSMinY(vf) + 22.0;
+        BOOL isDark = ns_is_dark_ui();
+
+        CGFloat cardW = MIN(720.0, MAX(560.0, vf.size.width - 80.0));
+        CGFloat cardH = MIN(564.0, MAX(460.0, vf.size.height - 72.0));
+        CGFloat px = floor(NSMidX(vf) - cardW * 0.5);
+        CGFloat py = floor(NSMidY(vf) - cardH * 0.5);
 
         NullShotRecDoneController *ctrl = [[NullShotRecDoneController alloc] init];
         ctrl.filePath = pathStr;
         ctrl.formatLabel = fmtStr;
         ctrl.isMp4 = isMp4;
-        ctrl.totalDurationSec = totalSec;
+        ctrl.darkMode = isDark;
+        ctrl.totalDurationSec = MAX(0.5, (double)elapsed_ms / 1000.0);
+        ctrl.lastRenderedGifIdx = -1;
 
-        NullShotNonActivatingPanel *panel = [[NullShotNonActivatingPanel alloc]
+        NullShotEditorPanel *panel = [[NullShotEditorPanel alloc]
             initWithContentRect:NSMakeRect(px, py, cardW, cardH)
                       styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
                         backing:NSBackingStoreBuffered
@@ -1089,236 +1660,331 @@ void ns_show_recording_done_panel(const char *file_path, const char *format_labe
         panel.backgroundColor = [NSColor clearColor];
         panel.hasShadow = YES;
         panel.floatingPanel = YES;
-        panel.becomesKeyOnlyIfNeeded = YES;
+        panel.becomesKeyOnlyIfNeeded = NO;
         panel.hidesOnDeactivate = NO;
         panel.canHide = NO;
         panel.movableByWindowBackground = YES;
-        panel.level = (NSWindowLevel)CGShieldingWindowLevel();
+        panel.level = NSFloatingWindowLevel;
         panel.collectionBehavior =
             NSWindowCollectionBehaviorCanJoinAllSpaces |
-            NSWindowCollectionBehaviorFullScreenAuxiliary |
-            NSWindowCollectionBehaviorStationary |
-            NSWindowCollectionBehaviorIgnoresCycle;
+            NSWindowCollectionBehaviorFullScreenAuxiliary;
 
+        __weak NullShotRecDoneController *weakCtrl = ctrl;
+        panel.onEscape = ^{ [weakCtrl dismissPanel]; };
+        panel.onSpace = ^{ [weakCtrl togglePlay]; };
+
+        // Unified adaptive Light/Dark macOS Frosted Glass Surface (matches Hub & Capture UI 1:1!)
         NSVisualEffectView *bg = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, cardW, cardH)];
         bg.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-        bg.material = NSVisualEffectMaterialHUDWindow;
+        bg.material = NSVisualEffectMaterialPopover;
         bg.blendingMode = NSVisualEffectBlendingModeBehindWindow;
         bg.state = NSVisualEffectStateActive;
-        bg.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
         bg.wantsLayer = YES;
         bg.layer.cornerRadius = 14.0;
         bg.layer.masksToBounds = YES;
-        bg.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.10 green:0.11 blue:0.14 alpha:0.90].CGColor;
-        bg.layer.borderWidth = 1.0;
-        bg.layer.borderColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.14].CGColor;
+        bg.layer.backgroundColor = isDark
+            ? [NSColor colorWithCalibratedRed:0.12 green:0.13 blue:0.15 alpha:0.95].CGColor
+            : [NSColor colorWithCalibratedRed:0.99 green:0.99 blue:1.00 alpha:0.96].CGColor;
+        bg.layer.borderWidth = 0.9;
+        bg.layer.borderColor = isDark
+            ? [NSColor colorWithCalibratedWhite:1.0 alpha:0.15].CGColor
+            : [NSColor colorWithCalibratedWhite:0.0 alpha:0.12].CGColor;
 
-        // Top fixed 108pt header container (stays anchored at top when trim drawer expands!)
-        NSView *headerBox = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, cardW, cardH)];
-        headerBox.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
-        [bg addSubview:headerBox];
+        NSColor *accentBlue = [NSColor colorWithSRGBRed:0.0 green:0.478 blue:1.0 alpha:1.0];
+        NSColor *primaryTxt = isDark ? [NSColor whiteColor] : [NSColor colorWithCalibratedWhite:0.11 alpha:1.0];
+        NSColor *secondaryTxt = isDark ? [NSColor colorWithCalibratedWhite:0.68 alpha:1.0] : [NSColor colorWithCalibratedWhite:0.45 alpha:1.0];
+        NSColor *dividerCol = isDark ? [NSColor colorWithCalibratedWhite:1.0 alpha:0.10] : [NSColor colorWithCalibratedWhite:0.0 alpha:0.09];
+        NSColor *neutralBtnBg = isDark ? [NSColor colorWithCalibratedWhite:1.0 alpha:0.10] : [NSColor colorWithCalibratedWhite:0.0 alpha:0.06];
+        NSColor *neutralBtnBorder = isDark ? [NSColor colorWithCalibratedWhite:1.0 alpha:0.12] : [NSColor colorWithCalibratedWhite:0.0 alpha:0.10];
 
-        // Left thumbnail preview
-        NSImageView *thumbView = [[NSImageView alloc] initWithFrame:NSMakeRect(12, 14, 96, 80)];
-        thumbView.wantsLayer = YES;
-        thumbView.layer.cornerRadius = 8.0;
-        thumbView.layer.masksToBounds = YES;
-        thumbView.layer.backgroundColor = [NSColor colorWithCalibratedWhite:0.06 alpha:1.0].CGColor;
-        thumbView.layer.borderWidth = 0.8;
-        thumbView.layer.borderColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.12].CGColor;
-        thumbView.imageScaling = NSImageScaleProportionallyUpOrDown;
-        NSImage *thumb = generate_recording_thumbnail(pathStr, fmtStr);
-        if (thumb) {
-            thumbView.image = thumb;
-        }
-        [headerBox addSubview:thumbView];
+        CGFloat padX = 18.0;
+        CGFloat innerW = cardW - padX * 2.0;
 
-        // Title & metadata
-        NSTextField *titleLbl = [NSTextField labelWithString:[NSString stringWithFormat:NS_T(@"%@ 录制完成", @"%@ Recording Saved"), fmtStr]];
-        titleLbl.frame = NSMakeRect(120, 72, 210, 20);
-        titleLbl.font = [NSFont systemFontOfSize:13.5 weight:NSFontWeightSemibold];
-        titleLbl.textColor = [NSColor whiteColor];
-        [headerBox addSubview:titleLbl];
+        // ── 1. Top Header Bar (48pt) ──
+        CGFloat hdrY = cardH - 46.0;
+        NSTextField *badge = [NSTextField labelWithString:fmtStr];
+        badge.frame = NSMakeRect(padX, hdrY + 8.0, 40.0, 20.0);
+        badge.alignment = NSTextAlignmentCenter;
+        badge.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightSemibold];
+        badge.textColor = accentBlue;
+        badge.wantsLayer = YES;
+        badge.layer.cornerRadius = 6.0;
+        badge.layer.backgroundColor = [NSColor colorWithSRGBRed:0.0 green:0.478 blue:1.0 alpha:0.13].CGColor;
+        [bg addSubview:badge];
 
-        NSTextField *subLbl = [NSTextField labelWithString:[NSString stringWithFormat:NS_T(@"%@ · %@ · 已存至保存目录", @"%@ · %@ · Saved"), durStr, sizeStr]];
-        subLbl.frame = NSMakeRect(120, 52, cardW - 140, 16);
-        subLbl.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightRegular];
-        subLbl.textColor = [NSColor colorWithCalibratedWhite:0.74 alpha:1.0];
-        [headerBox addSubview:subLbl];
-        ctrl.subLabel = subLbl;
+        NSTextField *titleLbl = [NSTextField labelWithString:NS_T(@"录屏预览与编辑", @"Recording Preview & Trim")];
+        titleLbl.frame = NSMakeRect(padX + 48.0, hdrY + 8.0, 200.0, 20.0);
+        titleLbl.font = [NSFont systemFontOfSize:14.0 weight:NSFontWeightSemibold];
+        titleLbl.textColor = primaryTxt;
+        [bg addSubview:titleLbl];
 
-        // Close button (top-right)
-        NullShotHudButton *closeBtn = [[NullShotHudButton alloc] initWithFrame:NSMakeRect(cardW - 30, cardH - 28, 20, 20)];
+        NSTextField *metaLbl = [NSTextField labelWithString:@""];
+        metaLbl.frame = NSMakeRect(padX + 216.0, hdrY + 10.0, innerW - 252.0, 17.0);
+        metaLbl.alignment = NSTextAlignmentRight;
+        metaLbl.font = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightRegular];
+        metaLbl.textColor = secondaryTxt;
+        [bg addSubview:metaLbl];
+        ctrl.metaLabel = metaLbl;
+
+        NullShotHudButton *closeBtn = [[NullShotHudButton alloc] initWithFrame:NSMakeRect(cardW - padX - 24.0, hdrY + 6.0, 24.0, 24.0)];
         closeBtn.bordered = NO;
         closeBtn.wantsLayer = YES;
-        closeBtn.layer.cornerRadius = 10.0;
-        closeBtn.layer.backgroundColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.10].CGColor;
+        closeBtn.layer.cornerRadius = 12.0;
+        closeBtn.layer.backgroundColor = neutralBtnBg.CGColor;
         closeBtn.attributedTitle = [[NSAttributedString alloc]
             initWithString:@"×"
                 attributes:@{
-                    NSFontAttributeName: [NSFont systemFontOfSize:13.0 weight:NSFontWeightMedium],
-                    NSForegroundColorAttributeName: [NSColor colorWithCalibratedWhite:0.85 alpha:1.0],
+                    NSFontAttributeName: [NSFont systemFontOfSize:15.0 weight:NSFontWeightMedium],
+                    NSForegroundColorAttributeName: secondaryTxt,
                 }];
         closeBtn.target = ctrl;
         closeBtn.action = @selector(onClose:);
-        [headerBox addSubview:closeBtn];
+        [bg addSubview:closeBtn];
 
-        // Bottom action buttons: [复制] [另存为] [裁剪(MP4)] [访达] [删]
-        CGFloat bx = 120.0;
-        NullShotHudButton *copyBtn = [[NullShotHudButton alloc] initWithFrame:NSMakeRect(bx, 14, 68, 28)];
-        bx += 74.0;
+        NSView *topDiv = [[NSView alloc] initWithFrame:NSMakeRect(0, cardH - 48.0, cardW, 1.0)];
+        topDiv.wantsLayer = YES;
+        topDiv.layer.backgroundColor = dividerCol.CGColor;
+        [bg addSubview:topDiv];
+
+        // ── 2. Bottom Two-Row Action & Trim Bar (98pt total) ──
+        CGFloat footerH = 98.0;
+        NSView *footDiv = [[NSView alloc] initWithFrame:NSMakeRect(0, footerH, cardW, 1.0)];
+        footDiv.wantsLayer = YES;
+        footDiv.layer.backgroundColor = dividerCol.CGColor;
+        [bg addSubview:footDiv];
+
+        // Row 1 (y = 56..86): Quality Preset + Status + Reset + Apply Trim/Optimize
+        NSArray<NSString *> *qLabels = isMp4
+            ? @[NS_T(@"原画无损", @"Lossless"), NS_T(@"高清 720p", @"720p"), NS_T(@"轻量分享", @"Compact")]
+            : @[NS_T(@"原画裁剪", @"Original"), NS_T(@"标准 720px", @"720px"), NS_T(@"轻量 480px", @"480px")];
+        NSSegmentedControl *qSeg = [NSSegmentedControl segmentedControlWithLabels:qLabels
+                                                                   trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                                         target:nil
+                                                                         action:nil];
+        qSeg.frame = NSMakeRect(padX, 58.0, 246.0, 26.0);
+        qSeg.selectedSegment = 0;
+        qSeg.controlSize = NSControlSizeRegular;
+        [bg addSubview:qSeg];
+        ctrl.qualitySeg = qSeg;
+
+        NullShotHudButton *applyBtn = [[NullShotHudButton alloc] initWithFrame:NSMakeRect(cardW - padX - 122.0, 57.0, 122.0, 28.0)];
+        applyBtn.bordered = NO;
+        applyBtn.wantsLayer = YES;
+        applyBtn.layer.cornerRadius = 7.0;
+        applyBtn.layer.backgroundColor = [NSColor colorWithSRGBRed:0.0 green:0.478 blue:1.0 alpha:0.13].CGColor;
+        applyBtn.layer.borderWidth = 0.8;
+        applyBtn.layer.borderColor = [NSColor colorWithSRGBRed:0.0 green:0.478 blue:1.0 alpha:0.45].CGColor;
+        applyBtn.attributedTitle = [[NSAttributedString alloc]
+            initWithString:NS_T(@"应用裁剪 / 压缩", @"Apply Trim / Opt")
+                attributes:@{
+                    NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium],
+                    NSForegroundColorAttributeName: accentBlue,
+                }];
+        applyBtn.target = ctrl;
+        applyBtn.action = @selector(onApplyTrim:);
+        [bg addSubview:applyBtn];
+        ctrl.btnApplyTrim = applyBtn;
+
+        NullShotHudButton *resetBtn = [[NullShotHudButton alloc] initWithFrame:NSMakeRect(cardW - padX - 122.0 - 62.0, 57.0, 54.0, 28.0)];
+        resetBtn.bordered = NO;
+        resetBtn.wantsLayer = YES;
+        resetBtn.layer.cornerRadius = 7.0;
+        resetBtn.layer.backgroundColor = neutralBtnBg.CGColor;
+        resetBtn.attributedTitle = [[NSAttributedString alloc]
+            initWithString:NS_T(@"重置", @"Reset")
+                attributes:@{
+                    NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular],
+                    NSForegroundColorAttributeName: primaryTxt,
+                }];
+        resetBtn.target = ctrl;
+        resetBtn.action = @selector(onResetTrim:);
+        [bg addSubview:resetBtn];
+        ctrl.btnResetTrim = resetBtn;
+
+        NSTextField *statusLbl = [NSTextField labelWithString:@""];
+        statusLbl.frame = NSMakeRect(padX + 256.0, 62.0, MAX(40.0, cardW - padX * 2.0 - 256.0 - 190.0), 18.0);
+        statusLbl.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
+        statusLbl.textColor = secondaryTxt;
+        statusLbl.lineBreakMode = NSLineBreakByTruncatingTail;
+        [bg addSubview:statusLbl];
+        ctrl.statusLabel = statusLbl;
+
+        // Row 2 (y = 14..46): [删除] [访达中显示]        [另存为…] [复制文件]
+        NullShotHudButton *delBtn = [[NullShotHudButton alloc] initWithFrame:NSMakeRect(padX, 14.0, 58.0, 32.0)];
+        delBtn.bordered = NO;
+        delBtn.wantsLayer = YES;
+        delBtn.layer.cornerRadius = 8.0;
+        delBtn.layer.backgroundColor = [NSColor colorWithSRGBRed:1.00 green:0.23 blue:0.19 alpha:0.12].CGColor;
+        delBtn.attributedTitle = [[NSAttributedString alloc]
+            initWithString:NS_T(@"删除", @"Delete")
+                attributes:@{
+                    NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium],
+                    NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.95 green:0.26 blue:0.22 alpha:1.0],
+                }];
+        delBtn.target = ctrl;
+        delBtn.action = @selector(onDelete:);
+        [bg addSubview:delBtn];
+
+        NullShotHudButton *finderBtn = [[NullShotHudButton alloc] initWithFrame:NSMakeRect(padX + 66.0, 14.0, 96.0, 32.0)];
+        finderBtn.bordered = NO;
+        finderBtn.wantsLayer = YES;
+        finderBtn.layer.cornerRadius = 8.0;
+        finderBtn.layer.backgroundColor = neutralBtnBg.CGColor;
+        finderBtn.layer.borderWidth = 0.7;
+        finderBtn.layer.borderColor = neutralBtnBorder.CGColor;
+        finderBtn.attributedTitle = [[NSAttributedString alloc]
+            initWithString:NS_T(@"在访达中显示", @"Show in Finder")
+                attributes:@{
+                    NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium],
+                    NSForegroundColorAttributeName: primaryTxt,
+                }];
+        finderBtn.target = ctrl;
+        finderBtn.action = @selector(onReveal:);
+        [bg addSubview:finderBtn];
+
+        NullShotHudButton *copyBtn = [[NullShotHudButton alloc] initWithFrame:NSMakeRect(cardW - padX - 104.0, 14.0, 104.0, 32.0)];
         copyBtn.bordered = NO;
         copyBtn.wantsLayer = YES;
-        copyBtn.layer.cornerRadius = 7.0;
-        copyBtn.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.06 green:0.44 blue:0.96 alpha:1.0].CGColor;
+        copyBtn.layer.cornerRadius = 8.0;
+        copyBtn.layer.backgroundColor = accentBlue.CGColor;
         copyBtn.attributedTitle = [[NSAttributedString alloc]
-            initWithString:NS_T(@"复制", @"Copy")
+            initWithString:NS_T(@"复制文件", @"Copy File")
                 attributes:@{
-                    NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightSemibold],
+                    NSFontAttributeName: [NSFont systemFontOfSize:12.5 weight:NSFontWeightSemibold],
                     NSForegroundColorAttributeName: [NSColor whiteColor],
                 }];
         copyBtn.target = ctrl;
         copyBtn.action = @selector(onCopy:);
-        [headerBox addSubview:copyBtn];
+        [bg addSubview:copyBtn];
         ctrl.btnCopy = copyBtn;
 
-        NullShotHudButton *saveBtn = [[NullShotHudButton alloc] initWithFrame:NSMakeRect(bx, 14, 58, 28)];
-        bx += 64.0;
+        NullShotHudButton *saveBtn = [[NullShotHudButton alloc] initWithFrame:NSMakeRect(cardW - padX - 104.0 - 94.0, 14.0, 86.0, 32.0)];
         saveBtn.bordered = NO;
         saveBtn.wantsLayer = YES;
-        saveBtn.layer.cornerRadius = 7.0;
-        saveBtn.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.22 green:0.23 blue:0.27 alpha:1.0].CGColor;
+        saveBtn.layer.cornerRadius = 8.0;
+        saveBtn.layer.backgroundColor = neutralBtnBg.CGColor;
+        saveBtn.layer.borderWidth = 0.7;
+        saveBtn.layer.borderColor = neutralBtnBorder.CGColor;
         saveBtn.attributedTitle = [[NSAttributedString alloc]
-            initWithString:NS_T(@"另存为", @"Save As")
+            initWithString:NS_T(@"另存为…", @"Save As…")
                 attributes:@{
-                    NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium],
-                    NSForegroundColorAttributeName: [NSColor whiteColor],
+                    NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium],
+                    NSForegroundColorAttributeName: primaryTxt,
                 }];
         saveBtn.target = ctrl;
         saveBtn.action = @selector(onSaveAs:);
-        [headerBox addSubview:saveBtn];
+        [bg addSubview:saveBtn];
 
-        NullShotHudButton *trimBtn = [[NullShotHudButton alloc] initWithFrame:NSMakeRect(bx, 14, 72, 28)];
-        bx += 78.0;
-        trimBtn.bordered = NO;
-        trimBtn.wantsLayer = YES;
-        trimBtn.layer.cornerRadius = 7.0;
-        trimBtn.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.22 green:0.23 blue:0.27 alpha:1.0].CGColor;
-        trimBtn.attributedTitle = [[NSAttributedString alloc]
-            initWithString:NS_T(@"裁剪/压缩", @"Trim / Opt")
-                attributes:@{
-                    NSFontAttributeName: [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium],
-                    NSForegroundColorAttributeName: [NSColor whiteColor],
-                }];
-        trimBtn.target = ctrl;
-        trimBtn.action = @selector(onToggleTrim:);
-        [headerBox addSubview:trimBtn];
+        // ── 3. Visual Filmstrip Timeline & Dual-Handle Trimmer (footerH + 12 .. + 96) ──
+        CGFloat tlY = footerH + 12.0;
+        CGFloat tlH = 54.0;
+        CGFloat playW = 40.0;
 
-        NullShotHudButton *finderBtn = [[NullShotHudButton alloc] initWithFrame:NSMakeRect(bx, 14, 48, 28)];
-        bx += 54.0;
-        finderBtn.bordered = NO;
-        finderBtn.wantsLayer = YES;
-        finderBtn.layer.cornerRadius = 7.0;
-        finderBtn.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.22 green:0.23 blue:0.27 alpha:1.0].CGColor;
-        finderBtn.attributedTitle = [[NSAttributedString alloc]
-            initWithString:NS_T(@"访达", @"Finder")
-                attributes:@{
-                    NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium],
-                    NSForegroundColorAttributeName: [NSColor whiteColor],
-                }];
-        finderBtn.target = ctrl;
-        finderBtn.action = @selector(onReveal:);
-        [headerBox addSubview:finderBtn];
+        NullShotHudButton *playBtn = [[NullShotHudButton alloc] initWithFrame:NSMakeRect(padX, tlY + 4.0, playW, tlH - 8.0)];
+        playBtn.bordered = NO;
+        playBtn.wantsLayer = YES;
+        playBtn.layer.cornerRadius = 8.0;
+        playBtn.layer.backgroundColor = neutralBtnBg.CGColor;
+        playBtn.layer.borderWidth = 0.7;
+        playBtn.layer.borderColor = neutralBtnBorder.CGColor;
+        playBtn.target = ctrl;
+        playBtn.action = @selector(onPlayPause:);
+        [bg addSubview:playBtn];
+        ctrl.btnPlay = playBtn;
 
-        NullShotHudButton *delBtn = [[NullShotHudButton alloc] initWithFrame:NSMakeRect(bx, 14, 36, 28)];
-        delBtn.bordered = NO;
-        delBtn.wantsLayer = YES;
-        delBtn.layer.cornerRadius = 7.0;
-        delBtn.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.42 green:0.16 blue:0.16 alpha:0.90].CGColor;
-        delBtn.attributedTitle = [[NSAttributedString alloc]
-            initWithString:NS_T(@"删", @"Del")
-                attributes:@{
-                    NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium],
-                    NSForegroundColorAttributeName: [NSColor colorWithCalibratedRed:1.0 green:0.65 blue:0.65 alpha:1.0],
-                }];
-        delBtn.target = ctrl;
-        delBtn.action = @selector(onDelete:);
-        [headerBox addSubview:delBtn];
+        NullShotTrimTimelineView *timeline = [[NullShotTrimTimelineView alloc]
+            initWithFrame:NSMakeRect(padX + playW + 8.0, tlY, innerW - playW - 8.0, tlH)];
+        timeline.darkMode = isDark;
+        timeline.onScrub = ^(double sec, BOOL trimChanged) {
+            NullShotRecDoneController *strongSelf = weakCtrl;
+            if (!strongSelf) return;
+            [strongSelf pausePlayback];
+            [strongSelf seekToTime:sec];
+            if (trimChanged) {
+                [strongSelf updateTimeReadouts];
+            }
+        };
+        [bg addSubview:timeline];
+        ctrl.timelineView = timeline;
 
-        // Expandable Trim + Compression drawer at bottom (supports BOTH MP4 & GIF!)
-        {
-            NSView *drawer = [[NSView alloc] initWithFrame:NSMakeRect(12, 8, cardW - 24, 96)];
-            drawer.autoresizingMask = NSViewWidthSizable | NSViewMaxYMargin;
-            drawer.hidden = YES;
+        // Crisp timestamp readout right above filmstrip
+        CGFloat timeRowY = tlY + tlH + 4.0;
+        NSTextField *inLbl = [NSTextField labelWithString:@""];
+        inLbl.frame = NSMakeRect(padX + playW + 20.0, timeRowY, 140.0, 16.0);
+        inLbl.font = [NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightRegular];
+        inLbl.textColor = secondaryTxt;
+        [bg addSubview:inLbl];
+        ctrl.inTimeLabel = inLbl;
 
-            NSArray<NSString *> *qLabels = isMp4
-                ? @[NS_T(@"原画无损", @"Lossless"), NS_T(@"高清 720p", @"720p"), NS_T(@"轻量分享", @"Compact")]
-                : @[NS_T(@"原画裁剪", @"Original"), NS_T(@"标准 720px", @"720px"), NS_T(@"轻量 480px", @"480px Lite")];
-            NSSegmentedControl *qSeg = [NSSegmentedControl segmentedControlWithLabels:qLabels
-                                                                       trackingMode:NSSegmentSwitchTrackingSelectOne
-                                                                             target:nil
-                                                                             action:nil];
-            qSeg.frame = NSMakeRect(0, 70, cardW - 114, 22);
-            qSeg.selectedSegment = 0;
-            qSeg.controlSize = NSControlSizeSmall;
-            [drawer addSubview:qSeg];
-            ctrl.qualitySeg = qSeg;
+        NSTextField *durLbl = [NSTextField labelWithString:@""];
+        durLbl.frame = NSMakeRect(padX + playW + 140.0, timeRowY, innerW - playW - 280.0, 16.0);
+        durLbl.alignment = NSTextAlignmentCenter;
+        durLbl.font = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightMedium];
+        durLbl.textColor = accentBlue;
+        [bg addSubview:durLbl];
+        ctrl.durTimeLabel = durLbl;
 
-            NullShotHudButton *applyBtn = [[NullShotHudButton alloc] initWithFrame:NSMakeRect(cardW - 102, 70, 78, 22)];
-            applyBtn.bordered = NO;
-            applyBtn.wantsLayer = YES;
-            applyBtn.layer.cornerRadius = 6.0;
-            applyBtn.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.12 green:0.68 blue:0.42 alpha:1.0].CGColor;
-            applyBtn.attributedTitle = [[NSAttributedString alloc]
-                initWithString:NS_T(@"应用处理", @"Apply")
-                    attributes:@{
-                        NSFontAttributeName: [NSFont systemFontOfSize:11.0 weight:NSFontWeightSemibold],
-                        NSForegroundColorAttributeName: [NSColor whiteColor],
-                    }];
-            applyBtn.target = ctrl;
-            applyBtn.action = @selector(onApplyTrim:);
-            [drawer addSubview:applyBtn];
-            ctrl.btnApplyTrim = applyBtn;
+        NSTextField *outLbl = [NSTextField labelWithString:@""];
+        outLbl.frame = NSMakeRect(cardW - padX - 154.0, timeRowY, 140.0, 16.0);
+        outLbl.alignment = NSTextAlignmentRight;
+        outLbl.font = [NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightRegular];
+        outLbl.textColor = secondaryTxt;
+        [bg addSubview:outLbl];
+        ctrl.outTimeLabel = outLbl;
 
-            NSTextField *rangeLbl = [NSTextField labelWithString:[NSString stringWithFormat:NS_T(@"保留 0.0s – %.1fs（支持掐头去尾与一键瘦身）", @"Keep 0.0s – %.1fs (Trim & Compress)"), totalSec]];
-            rangeLbl.frame = NSMakeRect(0, 46, cardW - 28, 16);
-            rangeLbl.font = [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightMedium];
-            rangeLbl.textColor = [NSColor colorWithCalibratedWhite:0.82 alpha:1.0];
-            [drawer addSubview:rangeLbl];
-            ctrl.trimRangeLabel = rangeLbl;
+        // ── 4. Center Large Live Video / GIF Preview Stage ──
+        CGFloat stageBottom = timeRowY + 24.0;
+        CGFloat stageTop = cardH - 48.0 - 12.0;
+        CGFloat stageH = MAX(180.0, stageTop - stageBottom);
+        NullShotPreviewStageView *stage = [[NullShotPreviewStageView alloc]
+            initWithFrame:NSMakeRect(padX, stageBottom, innerW, stageH)];
+        stage.wantsLayer = YES;
+        stage.layer.cornerRadius = 10.0;
+        stage.layer.masksToBounds = YES;
+        stage.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.06 green:0.07 blue:0.09 alpha:1.0].CGColor;
+        stage.layer.borderWidth = 0.8;
+        stage.layer.borderColor = dividerCol.CGColor;
+        stage.onTogglePlay = ^{ [weakCtrl togglePlay]; };
 
-            NSTextField *sLbl = [NSTextField labelWithString:NS_T(@"起", @"In")];
-            sLbl.frame = NSMakeRect(0, 24, 18, 16);
-            sLbl.font = [NSFont systemFontOfSize:10.5];
-            sLbl.textColor = [NSColor colorWithCalibratedWhite:0.65 alpha:1.0];
-            [drawer addSubview:sLbl];
+        AVPlayerLayer *playerLayer = [AVPlayerLayer layer];
+        playerLayer.videoGravity = AVLayerVideoGravityResizeAspect;
+        playerLayer.frame = stage.bounds;
+        [stage.layer addSublayer:playerLayer];
+        stage.playerLayer = playerLayer;
 
-            NSSlider *sSl = [NSSlider sliderWithValue:0.0 minValue:0.0 maxValue:totalSec target:ctrl action:@selector(onTrimSliderChanged:)];
-            sSl.frame = NSMakeRect(20, 22, cardW - 48, 18);
-            sSl.continuous = YES;
-            [drawer addSubview:sSl];
-            ctrl.trimStartSlider = sSl;
+        NSImageView *gifView = [[NSImageView alloc] initWithFrame:stage.bounds];
+        gifView.imageScaling = NSImageScaleProportionallyUpOrDown;
+        gifView.hidden = isMp4;
+        [stage addSubview:gifView];
+        stage.gifImageView = gifView;
 
-            NSTextField *eLbl = [NSTextField labelWithString:NS_T(@"止", @"Out")];
-            eLbl.frame = NSMakeRect(0, 2, 18, 16);
-            eLbl.font = [NSFont systemFontOfSize:10.5];
-            eLbl.textColor = [NSColor colorWithCalibratedWhite:0.65 alpha:1.0];
-            [drawer addSubview:eLbl];
+        // Subtle centered play indicator badge (hidden while playing)
+        NSView *playBadge = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 48, 48)];
+        playBadge.wantsLayer = YES;
+        playBadge.layer.cornerRadius = 24.0;
+        playBadge.layer.backgroundColor = [NSColor colorWithCalibratedWhite:0.08 alpha:0.62].CGColor;
+        playBadge.layer.borderWidth = 1.0;
+        playBadge.layer.borderColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.25].CGColor;
+        NSTextField *playGlyph = [NSTextField labelWithString:@"▶"];
+        playGlyph.frame = NSMakeRect(3, 12, 44, 24);
+        playGlyph.alignment = NSTextAlignmentCenter;
+        playGlyph.font = [NSFont systemFontOfSize:18.0 weight:NSFontWeightMedium];
+        playGlyph.textColor = [NSColor whiteColor];
+        [playBadge addSubview:playGlyph];
+        [stage addSubview:playBadge];
+        stage.playBadge = playBadge;
+        [stage layout];
 
-            NSSlider *eSl = [NSSlider sliderWithValue:totalSec minValue:0.0 maxValue:totalSec target:ctrl action:@selector(onTrimSliderChanged:)];
-            eSl.frame = NSMakeRect(20, 0, cardW - 48, 18);
-            eSl.continuous = YES;
-            [drawer addSubview:eSl];
-            ctrl.trimEndSlider = eSl;
-
-            [bg addSubview:drawer];
-            ctrl.trimDrawer = drawer;
-        }
+        [bg addSubview:stage];
+        ctrl.previewStage = stage;
 
         panel.contentView = bg;
         ctrl.panel = panel;
         gRecDoneCtrl = ctrl;
+
+        [ctrl loadMediaAndFilmstrip];
         [panel orderFrontRegardless];
+        [panel makeKeyWindow];
     });
 }
 
@@ -1479,7 +2145,7 @@ void ns_show_scroll_panels(
             NSWindowCollectionBehaviorStationary |
             NSWindowCollectionBehaviorIgnoresCycle;
 
-        BOOL isDark = [[NSApp effectiveAppearance] bestMatchFromAppearancesWithNames:@[NSAppearanceNameDarkAqua, NSAppearanceNameAqua]] == NSAppearanceNameDarkAqua;
+        BOOL isDark = ns_is_dark_ui();
         NSVisualEffectView *bg = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, hudW, hudH)];
         bg.material = NSVisualEffectMaterialPopover;
         bg.blendingMode = NSVisualEffectBlendingModeBehindWindow;
@@ -1604,7 +2270,7 @@ void ns_update_scroll_panels(uint32_t width, uint32_t total_height, uint32_t fra
     NSString *stStr = status ? [NSString stringWithUTF8String:status] : @"";
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gScrollHudCtrl) return;
-        BOOL isDark = [[NSApp effectiveAppearance] bestMatchFromAppearancesWithNames:@[NSAppearanceNameDarkAqua, NSAppearanceNameAqua]] == NSAppearanceNameDarkAqua;
+        BOOL isDark = ns_is_dark_ui();
         NSColor *accentBlue = [NSColor colorWithSRGBRed:0.0 green:0.478 blue:1.0 alpha:1.0];
         NSColor *primaryTxt = isDark ? [NSColor whiteColor] : [NSColor colorWithCalibratedWhite:0.12 alpha:1.0];
         NSColor *neutralBtnBg = isDark
@@ -1684,30 +2350,36 @@ void ns_show_countdown_overlay(
                 NSWindowCollectionBehaviorStationary |
                 NSWindowCollectionBehaviorIgnoresCycle;
 
+            BOOL isDark = ns_is_dark_ui();
             NSVisualEffectView *bg = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, pw, ph)];
-            bg.material = NSVisualEffectMaterialHUDWindow;
+            bg.material = NSVisualEffectMaterialPopover;
             bg.blendingMode = NSVisualEffectBlendingModeBehindWindow;
             bg.state = NSVisualEffectStateActive;
-            bg.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
             bg.wantsLayer = YES;
-            bg.layer.cornerRadius = 22.0;
+            bg.layer.cornerRadius = 18.0;
             bg.layer.masksToBounds = YES;
-            bg.layer.backgroundColor = [NSColor colorWithCalibratedRed:0.08 green:0.09 blue:0.12 alpha:0.88].CGColor;
-            bg.layer.borderWidth = 1.2;
-            bg.layer.borderColor = [NSColor colorWithCalibratedWhite:1.0 alpha:0.18].CGColor;
+            bg.layer.backgroundColor = isDark
+                ? [NSColor colorWithCalibratedRed:0.13 green:0.14 blue:0.16 alpha:0.90].CGColor
+                : [NSColor colorWithCalibratedRed:0.99 green:0.99 blue:1.00 alpha:0.94].CGColor;
+            bg.layer.borderWidth = 0.9;
+            bg.layer.borderColor = isDark
+                ? [NSColor colorWithCalibratedWhite:1.0 alpha:0.15].CGColor
+                : [NSColor colorWithCalibratedWhite:0.0 alpha:0.11].CGColor;
 
             NSTextField *numLbl = [NSTextField labelWithString:@"3"];
             numLbl.frame = NSMakeRect(0, 34, pw, 68);
             numLbl.alignment = NSTextAlignmentCenter;
-            numLbl.font = [NSFont monospacedDigitSystemFontOfSize:58.0 weight:NSFontWeightBold];
-            numLbl.textColor = [NSColor whiteColor];
+            numLbl.font = [NSFont monospacedDigitSystemFontOfSize:56.0 weight:NSFontWeightBold];
+            numLbl.textColor = isDark ? [NSColor whiteColor] : [NSColor colorWithCalibratedWhite:0.11 alpha:1.0];
             [bg addSubview:numLbl];
 
             NSTextField *capLbl = [NSTextField labelWithString:cap];
             capLbl.frame = NSMakeRect(6, 12, pw - 12, 18);
             capLbl.alignment = NSTextAlignmentCenter;
             capLbl.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
-            capLbl.textColor = [NSColor colorWithCalibratedWhite:0.78 alpha:1.0];
+            capLbl.textColor = isDark
+                ? [NSColor colorWithCalibratedWhite:0.70 alpha:1.0]
+                : [NSColor colorWithCalibratedWhite:0.44 alpha:1.0];
             [bg addSubview:capLbl];
 
             panel.contentView = bg;

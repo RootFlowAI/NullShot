@@ -553,4 +553,6 @@ pub trait PlatformBackend: Send + Sync {
 
     /// Synchronizes active UI language to native OS HUD panels (e.g. macOS NSPanels).
     fn set_ui_language(&self, _is_english: bool) {}
+    /// Syncs native OS floating panels with the user's chosen appearance (`0 = System, 1 = Light, 2 = Dark`).
+    fn set_ui_appearance(&self, _mode: u8) {}
 }

@@ -219,6 +219,7 @@ pub struct CaptureOverlayState {
     snap_candidates: Vec<SnapTarget>,
     snap_level: usize,
     snap_scroll_accum: f32,
+    last_snap_win_id: Option<u32>,
     animated_snap_rect: Option<Rect>,
     last_ax_probe: Instant,
     last_ax_pos: Option<Pos2>,
@@ -1630,12 +1631,16 @@ pub fn show_capture_overlay(
             let dim_label = if state.session.is_none() {
                 if let Some(t_hit) = &state.hovered_target {
                     let level_hint = if state.snap_candidates.len() > 1 && state.selection.is_none() {
-                        format!(
-                            " · {}/{} {}",
-                            state.snap_level + 1,
-                            state.snap_candidates.len(),
-                            t("Tab/滚轮切换", "Tab/Scroll")
-                        )
+                        if state.snap_level == 0 {
+                            format!(" · {}", t("Tab/滚轮选子区", "Tab/Scroll panels"))
+                        } else {
+                            format!(
+                                " · {}/{} {}",
+                                state.snap_level + 1,
+                                state.snap_candidates.len(),
+                                t("Tab/滚轮", "Tab/Scroll")
+                            )
+                        }
                     } else {
                         String::new()
                     };

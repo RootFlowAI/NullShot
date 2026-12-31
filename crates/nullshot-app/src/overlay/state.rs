@@ -49,6 +49,7 @@ impl CaptureOverlayState {
             snap_candidates: Vec::new(),
             snap_level: 0,
             snap_scroll_accum: 0.0,
+            last_snap_win_id: None,
             animated_snap_rect: None,
             last_ax_probe: Instant::now() - Duration::from_secs(1),
             last_ax_pos: None,
@@ -479,9 +480,22 @@ impl CaptureOverlayState {
             })
             .collect();
         let top_win = matching_wins.first().copied();
+        let top_win_id = top_win.map(|w| w.id);
 
         // 2. Non-blocking PID-targeted UI-element hierarchy probe via Accessibility API
         //    (queries target app PID directly so it 100% penetrates NullShot's own fullscreen overlay!)
+        //    Keep snapping CALM: default always locks steadily onto the whole Window / Popup / Menu,
+        //    while Tab / Scroll Wheel lets the user intentionally step into clean structural sub-panels.
+        if top_win_id != self.last_snap_win_id {
+            self.last_snap_win_id = top_win_id;
+            self.snap_level = 0;
+            self.snap_scroll_accum = 0.0;
+            self.cached_ax_rects.clear();
+        } else if self.snap_level > 0 && self.last_ax_pos.is_some_and(|p| p.distance(pos) > 42.0) {
+            self.snap_level = 0;
+            self.snap_scroll_accum = 0.0;
+        }
+
         if let Some(rx) = &self.ax_rx {
             if let Ok(raw_rects) = rx.try_recv() {
                 self.ax_in_flight = false;
@@ -495,18 +509,15 @@ impl CaptureOverlayState {
                         )
                         .intersect(viewport_rect)
                     })
-                    .filter(|r| r.width() >= 20.0 && r.height() >= 18.0)
+                    .filter(|r| r.width() >= 90.0 && r.height() >= 64.0)
                     .collect();
             }
         }
-        let moved_far = self.last_ax_pos.is_none_or(|p| p.distance(pos) > 12.0);
-        let moved = self.last_ax_pos.is_none_or(|p| p.distance(pos) > 4.0);
-        if moved_far {
-            // Reset hierarchy level to tightest smart match when cursor moves onto a new area
-            self.snap_level = 0;
-            self.snap_scroll_accum = 0.0;
-        }
-        if moved && !self.ax_in_flight && self.last_ax_probe.elapsed() >= Duration::from_millis(55) {
+        let moved_for_ax = self.last_ax_pos.is_none_or(|p| p.distance(pos) > 16.0);
+        if moved_for_ax
+            && !self.ax_in_flight
+            && self.last_ax_probe.elapsed() >= Duration::from_millis(120)
+        {
             self.last_ax_probe = Instant::now();
             self.last_ax_pos = Some(pos);
             if let Some(tw) = top_win {
@@ -530,21 +541,27 @@ impl CaptureOverlayState {
             }
         }
 
-        // 3. Assemble deduplicated hierarchy stack:
-        //    Innermost UI element -> parent panels -> topmost window/popover -> underlying windows -> Full Screen!
+        // 3. Assemble calm, deduplicated hierarchy stack:
+        //    [0] Topmost Window / Popup / Dropdown (calm default — zero micro-element jitter!)
+        //    [1..] Clean structural sub-panels inside that window (largest -> smaller, via Tab/Scroll)
+        //    [..] Underlying OS windows beneath cursor
+        //    [last] Full Screen
         let mut candidates: Vec<SnapTarget> = Vec::new();
-        let mut push_unique = |rect: Rect, label: String| {
-            if rect.width() < 18.0 || rect.height() < 18.0 {
-                return;
+        let mut push_unique = |rect: Rect, label: String, tol: f32| -> bool {
+            if rect.width() < 24.0 || rect.height() < 24.0 {
+                return false;
             }
             let dup = candidates.iter().any(|c| {
-                (c.rect.min.x - rect.min.x).abs() <= 8.0
-                    && (c.rect.min.y - rect.min.y).abs() <= 8.0
-                    && (c.rect.max.x - rect.max.x).abs() <= 8.0
-                    && (c.rect.max.y - rect.max.y).abs() <= 8.0
+                (c.rect.min.x - rect.min.x).abs() <= tol
+                    && (c.rect.min.y - rect.min.y).abs() <= tol
+                    && (c.rect.max.x - rect.max.x).abs() <= tol
+                    && (c.rect.max.y - rect.max.y).abs() <= tol
             });
             if !dup {
                 candidates.push(SnapTarget { rect, label });
+                true
+            } else {
+                false
             }
         };
 
@@ -561,27 +578,48 @@ impl CaptureOverlayState {
             };
             let tw_area = (tw_rect.width() * tw_rect.height()).max(1.0);
 
-            // AX UI elements inside the hovered window (from innermost button/card up to panel)
-            for &ax_r in &self.cached_ax_rects {
-                let ax_clipped = ax_r.intersect(tw_rect);
-                let ax_area = ax_clipped.width() * ax_clipped.height();
-                if ax_area >= 400.0 && ax_area < tw_area * 0.94 && ax_clipped.contains(pos) {
-                    let lbl = if tw_name.is_empty() {
-                        t("界面元素", "UI Element").to_string()
-                    } else {
-                        format!("{tw_name} · {}", t("元素", "Element"))
-                    };
-                    push_unique(ax_clipped, lbl);
-                }
-            }
-
-            // Topmost window / popup / dropdown itself
+            // Default [0]: Topmost window / popup / dropdown itself (steady & predictable)
             let win_lbl = if tw.layer > 0 && !tw_name.is_empty() {
                 format!("{tw_name} · {}", t("弹窗/菜单", "Popup"))
             } else {
-                tw_name
+                tw_name.clone()
             };
-            push_unique(tw_rect, win_lbl);
+            push_unique(tw_rect, win_lbl, 16.0);
+
+            // Clean structural sub-panels inside the hovered window (largest panel -> card, max 3)
+            let mut panels: Vec<Rect> = self
+                .cached_ax_rects
+                .iter()
+                .map(|r| r.intersect(tw_rect))
+                .filter(|r| {
+                    let area = r.width() * r.height();
+                    r.width() >= 90.0
+                        && r.height() >= 64.0
+                        && area >= 7_500.0
+                        && area < tw_area * 0.88
+                        && r.contains(pos)
+                })
+                .collect();
+            panels.sort_by(|a, b| {
+                (b.width() * b.height())
+                    .partial_cmp(&(a.width() * a.height()))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+
+            let mut added_panels = 0usize;
+            for ax_clipped in panels {
+                if added_panels >= 3 {
+                    break;
+                }
+                let lbl = if tw_name.is_empty() {
+                    t("子区域", "Panel").to_string()
+                } else {
+                    format!("{tw_name} · {}", t("子区域", "Panel"))
+                };
+                if push_unique(ax_clipped, lbl, 24.0) {
+                    added_panels += 1;
+                }
+            }
         }
 
         // Underlying OS windows beneath the cursor
@@ -596,11 +634,11 @@ impl CaptureOverlayState {
             } else {
                 w.title.clone()
             };
-            push_unique(r, lbl);
+            push_unique(r, lbl, 16.0);
         }
 
         // Outermost fallback: full active screen (works seamlessly on empty desktop too!)
-        push_unique(viewport_rect, t("全屏", "Full Screen").to_string());
+        push_unique(viewport_rect, t("全屏", "Full Screen").to_string(), 16.0);
 
         self.snap_candidates = candidates;
         if self.snap_candidates.is_empty() {

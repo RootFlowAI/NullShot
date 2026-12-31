@@ -100,6 +100,7 @@ impl CaptureOverlayState {
             show_watermark_panel: false,
             wm_preview_tex: None,
             wm_preview_hash: 0,
+            wm_logo_pick_rx: None,
             beautify: default_beautify,
             show_beautify_panel: false,
             beautify_preview_tex: None,

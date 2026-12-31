@@ -555,4 +555,14 @@ pub trait PlatformBackend: Send + Sync {
     fn set_ui_language(&self, _is_english: bool) {}
     /// Syncs native OS floating panels with the user's chosen appearance (`0 = System, 1 = Light, 2 = Dark`).
     fn set_ui_appearance(&self, _mode: u8) {}
+
+    /// Opens an asynchronous, non-blocking OS image file picker strictly ABOVE fullscreen
+    /// `NSScreenSaverWindowLevel` capture overlays so it never freezes or hides behind the overlay.
+    fn pick_image_file_above_overlay(
+        &self,
+        _title: &str,
+        on_done: Box<dyn FnOnce(Option<std::path::PathBuf>) + Send>,
+    ) {
+        on_done(None);
+    }
 }

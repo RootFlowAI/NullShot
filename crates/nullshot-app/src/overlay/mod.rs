@@ -281,6 +281,7 @@ pub struct CaptureOverlayState {
     pub show_watermark_panel: bool,
     wm_preview_tex: Option<(TextureHandle, u32, u32)>,
     wm_preview_hash: u64,
+    wm_logo_pick_rx: Option<mpsc::Receiver<(Option<std::path::PathBuf>, bool)>>,
     pub beautify: BeautifySettings,
     pub show_beautify_panel: bool,
     beautify_preview_tex: Option<(TextureHandle, u32, u32, f32)>,
@@ -339,6 +340,26 @@ pub fn show_capture_overlay(
 
     ctx.show_viewport_immediate(state.viewport_id, builder, |ui, _class| {
         let vp_ctx = ui.ctx().clone();
+        if let Some(rx) = &state.wm_logo_pick_rx {
+            match rx.try_recv() {
+                Ok((Some(path), switch_style)) => {
+                    state.wm_logo_pick_rx = None;
+                    state.watermark.logo_path = Some(path);
+                    if switch_style {
+                        state.watermark.style = WatermarkStyle::ImageWatermark;
+                    }
+                    state.watermark.visible_enabled = true;
+                    state.wm_preview_hash = 0;
+                    vp_ctx.request_repaint();
+                }
+                Ok((None, _)) | Err(mpsc::TryRecvError::Disconnected) => {
+                    state.wm_logo_pick_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    vp_ctx.request_repaint_after(Duration::from_millis(80));
+                }
+            }
+        }
         if !state.window_enhanced {
             platform.enhance_overlay_windows_for_display(state.display.id);
             state.start_background_loupe_snapshot(platform, &vp_ctx);
@@ -504,7 +525,9 @@ pub fn show_capture_overlay(
                 }
             }
 
-            if vp_ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.viewport().close_requested()) {
+            if state.wm_logo_pick_rx.is_none()
+                && vp_ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.viewport().close_requested())
+            {
                 if state.selected_annotation.is_some() {
                     state.selected_annotation = None;
                 } else {
@@ -513,7 +536,8 @@ pub fn show_capture_overlay(
                 }
             }
             // Right-click exits screenshot overlay cleanly (just like WeChat / Snipaste)
-            if !state.is_standalone_image
+            if state.wm_logo_pick_rx.is_none()
+                && !state.is_standalone_image
                 && !vp_ctx.egui_wants_keyboard_input()
                 && vp_ctx.input(|i| i.pointer.secondary_clicked())
             {
@@ -3700,15 +3724,19 @@ pub fn show_capture_overlay(
                                         mac_slider(ui, &mut sc, 25, 250, "%", &p);
                                         state.watermark.logo_scale = sc as f32 / 100.0;
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            if mac_button(ui, t("上传 PNG…", "Upload PNG…"), MacBtnStyle::Secondary, &p).clicked() {
-                                                if let Some(path) = rfd::FileDialog::new()
-                                                    .set_title(t("选择 PNG 水印图片", "Select PNG Watermark Image"))
-                                                    .add_filter(t("PNG / 图片", "PNG / Image"), &["png", "jpg", "jpeg"])
-                                                    .pick_file()
-                                                {
-                                                    state.watermark.logo_path = Some(path);
-                                                    state.watermark.visible_enabled = true;
-                                                }
+                                            if mac_button(ui, t("上传 PNG…", "Upload PNG…"), MacBtnStyle::Secondary, &p).clicked()
+                                                && state.wm_logo_pick_rx.is_none()
+                                            {
+                                                let (tx, rx) = mpsc::channel();
+                                                let ctx_c = vp_ctx.clone();
+                                                state.wm_logo_pick_rx = Some(rx);
+                                                platform.pick_image_file_above_overlay(
+                                                    t("选择 PNG 水印图片", "Select PNG Watermark Image"),
+                                                    Box::new(move |picked| {
+                                                        let _ = tx.send((picked, false));
+                                                        ctx_c.request_repaint();
+                                                    }),
+                                                );
                                             }
                                         });
                                     });
@@ -3734,16 +3762,18 @@ pub fn show_capture_overlay(
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         if state.watermark.style != WatermarkStyle::ImageWatermark
                                             && mac_button(ui, t("上传 PNG…", "Upload PNG…"), MacBtnStyle::Secondary, &p).clicked()
+                                            && state.wm_logo_pick_rx.is_none()
                                         {
-                                            if let Some(path) = rfd::FileDialog::new()
-                                                .set_title(t("选择 PNG 水印图片", "Select PNG Watermark Image"))
-                                                .add_filter(t("PNG / 图片", "PNG / Image"), &["png", "jpg", "jpeg"])
-                                                .pick_file()
-                                            {
-                                                state.watermark.logo_path = Some(path);
-                                                state.watermark.style = WatermarkStyle::ImageWatermark;
-                                                state.watermark.visible_enabled = true;
-                                            }
+                                            let (tx, rx) = mpsc::channel();
+                                            let ctx_c = vp_ctx.clone();
+                                            state.wm_logo_pick_rx = Some(rx);
+                                            platform.pick_image_file_above_overlay(
+                                                t("选择 PNG 水印图片", "Select PNG Watermark Image"),
+                                                Box::new(move |picked| {
+                                                    let _ = tx.send((picked, true));
+                                                    ctx_c.request_repaint();
+                                                }),
+                                            );
                                         }
                                     });
                                 });

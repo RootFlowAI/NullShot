@@ -228,6 +228,10 @@ mod ffi {
         );
         pub fn ns_set_ui_language(is_english: bool);
         pub fn ns_set_ui_appearance(mode: u8);
+        pub fn ns_pick_image_file_above_overlay(
+            title: *const c_char,
+            on_done: extern "C" fn(*const c_char),
+        );
     }
 }
 
@@ -821,6 +825,40 @@ impl PlatformBackend for MacOsPlatform {
 
     fn set_ui_appearance(&self, mode: u8) {
         unsafe { ffi::ns_set_ui_appearance(mode) };
+    }
+
+    fn pick_image_file_above_overlay(
+        &self,
+        title: &str,
+        on_done: Box<dyn FnOnce(Option<std::path::PathBuf>) + Send>,
+    ) {
+        static PICK_HANDLER: std::sync::OnceLock<
+            Mutex<Option<Box<dyn FnOnce(Option<std::path::PathBuf>) + Send>>>,
+        > = std::sync::OnceLock::new();
+        let slot = PICK_HANDLER.get_or_init(|| Mutex::new(None));
+        *slot.lock().unwrap() = Some(on_done);
+
+        extern "C" fn trampoline(path_ptr: *const std::ffi::c_char) {
+            let picked = if path_ptr.is_null() {
+                None
+            } else {
+                unsafe { CStr::from_ptr(path_ptr) }
+                    .to_str()
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .map(std::path::PathBuf::from)
+            };
+            if let Some(slot) = PICK_HANDLER.get() {
+                let cb = slot.lock().ok().and_then(|mut g| g.take());
+                if let Some(cb) = cb {
+                    cb(picked);
+                }
+            }
+        }
+
+        if let Ok(c) = CString::new(title) {
+            unsafe { ffi::ns_pick_image_file_above_overlay(c.as_ptr(), trampoline) };
+        }
     }
 
     fn is_launch_at_login(&self) -> bool {

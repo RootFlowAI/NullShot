@@ -2868,3 +2868,65 @@ void ns_hide_countdown_overlay(void) {
         }
     });
 }
+
+// ── Non-blocking NSOpenPanel strictly ABOVE fullscreen capture overlay (never freezes Mac!) ──
+
+static BOOL gOverlayOpenPanelActive = NO;
+
+void ns_pick_image_file_above_overlay(const char *title, NsPickFileCb on_done) {
+    NSString *titleStr = title ? [NSString stringWithUTF8String:title] : @"Select PNG Image";
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (gOverlayOpenPanelActive) {
+            if (on_done) on_done(NULL);
+            return;
+        }
+        gOverlayOpenPanelActive = YES;
+
+        NSWindow *captureWin = nil;
+        for (NSWindow *win in [NSApp windows]) {
+            if ((win.styleMask & NSWindowStyleMaskTitled) == 0 &&
+                [win.title isEqualToString:@"NullShot Capture"] &&
+                win.isVisible) {
+                captureWin = win;
+            } else if ((win.styleMask & NSWindowStyleMaskTitled) != 0 &&
+                       ![win.title isEqualToString:@"NullShot Recording Editor"] &&
+                       win.isVisible) {
+                [win orderOut:nil];
+            }
+        }
+
+        // Temporarily lower the fullscreen capture overlay below the modal open panel
+        // AND raise NSOpenPanel strictly above screen-saver level so it is 100% visible & clickable!
+        if (captureWin) {
+            captureWin.level = NSFloatingWindowLevel;
+        }
+
+        NSOpenPanel *panel = [NSOpenPanel openPanel];
+        panel.title = titleStr;
+        panel.canChooseFiles = YES;
+        panel.canChooseDirectories = NO;
+        panel.allowsMultipleSelection = NO;
+        panel.allowedContentTypes = @[UTTypePNG, UTTypeJPEG];
+        panel.level = NSScreenSaverWindowLevel + 2;
+        panel.collectionBehavior =
+            NSWindowCollectionBehaviorCanJoinAllSpaces |
+            NSWindowCollectionBehaviorFullScreenAuxiliary;
+
+        [NSApp activateIgnoringOtherApps:YES];
+        [panel beginWithCompletionHandler:^(NSModalResponse result) {
+            gOverlayOpenPanelActive = NO;
+            if (captureWin && captureWin.isVisible) {
+                captureWin.level = NSScreenSaverWindowLevel;
+                [captureWin makeKeyAndOrderFront:nil];
+            }
+            if (on_done) {
+                if (result == NSModalResponseOK && panel.URL) {
+                    on_done([panel.URL.path UTF8String]);
+                } else {
+                    on_done(NULL);
+                }
+            }
+        }];
+        [panel makeKeyAndOrderFront:nil];
+    });
+}

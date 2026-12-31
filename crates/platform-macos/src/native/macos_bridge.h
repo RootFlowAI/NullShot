@@ -195,5 +195,7 @@ void ns_hide_recording_panels(void);
 void ns_show_recording_done_panel(const char *file_path, const char *format_label, uint64_t elapsed_ms);
 void ns_set_ui_language(bool is_english);
 void ns_set_ui_appearance(uint8_t mode); // 0 = system, 1 = light, 2 = dark
+typedef void (*NsPickFileCb)(const char *path);
+void ns_pick_image_file_above_overlay(const char *title, NsPickFileCb on_done);
 
 #endif

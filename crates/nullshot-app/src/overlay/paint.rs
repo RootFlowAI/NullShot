@@ -23,55 +23,61 @@ pub(super) fn sub_pill_chip(ui: &mut egui::Ui, label: &str, active: bool, p: &Pa
     resp.clicked()
 }
 
-pub(super) fn draw_record_toggle_tile(
-    painter: &egui::Painter,
-    rect: Rect,
+pub(super) fn record_bar_icon_button(
+    ui: &mut egui::Ui,
     icon: IconKind,
-    label: &str,
+    active: bool,
     enabled: bool,
     has_dropdown: bool,
-    hovered: bool,
+    menu_open: bool,
     p: &Palette,
-) {
-    if hovered {
-        painter.rect_filled(rect.shrink2(Vec2::new(2.0, 0.0)), CornerRadius::same(8), p.row_hover);
-    }
-    let icon_col = if enabled {
-        Color32::from_rgb(16, 68, 214)
-    } else {
-        p.text_muted
-    };
-    let icon_rect = Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + 14.0), Vec2::splat(22.0));
-    draw_icon(painter, icon_rect, icon, icon_col);
-
-    // Signature red diagonal slash when OFF (matches reference design!)
-    if !enabled {
-        let slash = Stroke::new(1.7, Color32::from_rgb(220, 53, 69));
-        painter.line_segment(
-            [
-                Pos2::new(icon_rect.left() + 3.5, icon_rect.top() + 3.5),
-                Pos2::new(icon_rect.right() - 3.5, icon_rect.bottom() - 3.5),
-            ],
-            slash,
-        );
-    }
-
-    // Small downward chevron next to icon when device/options menu is available
-    if has_dropdown {
-        let cx = icon_rect.right() + 5.5;
-        let cy = icon_rect.center().y + 1.0;
-        let cs = Stroke::new(1.2, p.text_muted);
-        painter.line_segment([Pos2::new(cx - 2.8, cy - 1.5), Pos2::new(cx, cy + 1.5)], cs);
-        painter.line_segment([Pos2::new(cx, cy + 1.5), Pos2::new(cx + 2.8, cy - 1.5)], cs);
-    }
-
-    painter.text(
-        Pos2::new(rect.center().x, rect.bottom() - 9.0),
-        egui::Align2::CENTER_CENTER,
-        label,
-        FontId::proportional(11.0),
-        if enabled { p.text_primary } else { p.text_secondary },
+    tooltip: &str,
+) -> egui::Response {
+    let w = if has_dropdown { 40.0 } else { 30.0 };
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(w, 29.0),
+        if enabled { Sense::click() } else { Sense::hover() },
     );
+    if enabled {
+        if active || menu_open {
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::same(7),
+                Color32::from_rgba_unmultiplied(0, 122, 255, 24),
+            );
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(7),
+                Stroke::new(0.8, Color32::from_rgba_unmultiplied(0, 122, 255, 80)),
+                StrokeKind::Inside,
+            );
+        } else if resp.hovered() {
+            ui.painter().rect_filled(rect, CornerRadius::same(7), p.pill_hover);
+        }
+    }
+    let icon_col = if !enabled {
+        p.pill_icon_disabled
+    } else if active {
+        p.accent
+    } else {
+        p.pill_icon
+    };
+    let icon_center_x = if has_dropdown {
+        rect.left() + 14.0
+    } else {
+        rect.center().x
+    };
+    let icon_rect = Rect::from_center_size(Pos2::new(icon_center_x, rect.center().y), Vec2::splat(18.0));
+    draw_icon(ui.painter(), icon_rect, icon, icon_col);
+
+    if has_dropdown {
+        let cx = rect.right() - 8.5;
+        let cy = rect.center().y + 0.5;
+        let cs = Stroke::new(1.2, if enabled { p.text_muted } else { p.pill_icon_disabled });
+        ui.painter().line_segment([Pos2::new(cx - 2.6, cy - 1.4), Pos2::new(cx, cy + 1.4)], cs);
+        ui.painter().line_segment([Pos2::new(cx, cy + 1.4), Pos2::new(cx + 2.6, cy - 1.4)], cs);
+    }
+    resp.on_hover_text(tooltip)
 }
 
 pub(super) fn toolbar_divider(ui: &mut egui::Ui, p: &Palette) {

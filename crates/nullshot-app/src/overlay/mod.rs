@@ -45,6 +45,12 @@ pub enum CaptureIntent {
     Record(RecordingFormat),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SideCardMode {
+    Ocr,
+    QrCode,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum DragMode {
     None,
@@ -253,6 +259,8 @@ pub struct CaptureOverlayState {
     ocr_rx: Option<mpsc::Receiver<AsyncOcrResult>>,
     pub busy_status: Option<String>,
     pub show_ocr_panel: bool,
+    pub(super) side_card_mode: SideCardMode,
+    pub(super) qr_count: usize,
     pub ocr_text_joined: String,
     pub ocr_copy_action: OcrCopyAction,
     pending_copied_text_exit: Option<String>,
@@ -2900,25 +2908,36 @@ pub fn show_capture_overlay(
                                         }
                                     }
                                 }
-                                if tool_icon_button(ui, IconKind::QrCode, false, true, &p, t("二维码 / 条码识别", "Scan QR / Barcode")).clicked() {
-                                    if let Some(session) = &state.session {
-                                        match platform.detect_barcodes(&session.base_image) {
+                                let qr_active = state.show_ocr_panel && state.side_card_mode == SideCardMode::QrCode;
+                                if tool_icon_button(ui, IconKind::QrCode, qr_active, true, &p, t("二维码 / 条码识别", "Scan QR / Barcode")).clicked() {
+                                    if qr_active {
+                                        state.show_ocr_panel = false;
+                                    } else if let Some(session) = &state.session {
+                                        let scan_img = img_rect_opt
+                                            .map(|ir| session.base_image.crop(state.current_crop_physical(ir)))
+                                            .filter(|im| im.width >= 8 && im.height >= 8)
+                                            .unwrap_or_else(|| session.base_image.clone());
+                                        state.side_card_mode = SideCardMode::QrCode;
+                                        state.ocr_copied_at = None;
+                                        match platform.detect_barcodes(&scan_img) {
                                             Ok(codes) if !codes.is_empty() => {
                                                 let joined = codes
                                                     .iter()
                                                     .map(|c| c.payload.as_str())
                                                     .collect::<Vec<_>>()
                                                     .join("\n");
-                                                let _ = platform.copy_text_to_clipboard(&joined);
-                                                state.barcode_summary = Some(joined);
-                                                state.toast = Some(
-                                                    t("已识别二维码并复制到剪贴板", "QR code decoded & copied to clipboard").into(),
-                                                );
+                                                state.qr_count = codes.len();
+                                                state.barcode_summary = Some(joined.clone());
+                                                state.ocr_text_joined = joined;
+                                                state.show_ocr_panel = true;
+                                                state.toast = None;
                                             }
                                             _ => {
-                                                state.toast = Some(
-                                                    t("选区内未检测到二维码", "No QR / barcode found in selection").into(),
-                                                );
+                                                state.qr_count = 0;
+                                                state.barcode_summary = None;
+                                                state.ocr_text_joined.clear();
+                                                state.show_ocr_panel = true;
+                                                state.toast = None;
                                             }
                                         }
                                     }
@@ -2927,20 +2946,22 @@ pub fn show_capture_overlay(
                                 toolbar_divider(ui, &p);
 
                                 // Group 3: Prominent 滚动 / 录屏 / 提取文本 right inside the toolbar
+                                let ocr_active = state.show_ocr_panel && state.side_card_mode == SideCardMode::Ocr;
                                 if tool_labeled_button(
                                     ui,
                                     IconKind::Ocr,
                                     t("提取文本", "OCR"),
-                                    state.show_ocr_panel,
+                                    ocr_active,
                                     None,
                                     &p,
                                     t("离线 OCR 文本提取 (Apple Vision)", "Offline OCR Text Extraction (Apple Vision)"),
                                 )
                                 .clicked()
                                 {
-                                    if state.show_ocr_panel {
+                                    if ocr_active {
                                         state.show_ocr_panel = false;
                                     } else {
+                                        state.side_card_mode = SideCardMode::Ocr;
                                         state.trigger_async_full_ocr(platform, &vp_ctx, viewport_rect, false);
                                     }
                                 }
@@ -3683,8 +3704,9 @@ pub fn show_capture_overlay(
             }
         }
 
-        // OCR Frosted Side-Card — docked cleanly next to the right edge of the screenshot!
+        // Unified OCR & QR/Barcode Frosted Side-Card — docked cleanly next to the right edge of the screenshot!
         if state.show_ocr_panel {
+            let is_qr_mode = state.side_card_mode == SideCardMode::QrCode;
             let line_count = state.session.as_ref().map_or(0, |s| s.ocr_blocks.len());
             let card_w = 340.0f32;
             let visible_anchor = state
@@ -3694,7 +3716,11 @@ pub fn show_capture_overlay(
                 .or(state.selection)
                 .unwrap_or(stage_clip);
             let max_card_h = (viewport_rect.height() - 156.0).clamp(240.0, 520.0);
-            let card_h = visible_anchor.height().clamp(260.0, max_card_h);
+            let card_h = if is_qr_mode {
+                visible_anchor.height().clamp(210.0, 320.0)
+            } else {
+                visible_anchor.height().clamp(260.0, max_card_h)
+            };
 
             // Preferred: right beside screenshot right edge; fallback: left edge or right edge of screen
             let margin = 14.0;
@@ -3736,17 +3762,33 @@ pub fn show_capture_overlay(
                             // 1. Sleek Draggable Header (Icon + Title + Count Badge + Circular Close)
                             let hdr_resp = ui.horizontal(|ui| {
                                 let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-                                draw_icon(ui.painter(), ic_r, IconKind::Ocr, p.accent);
+                                draw_icon(
+                                    ui.painter(),
+                                    ic_r,
+                                    if is_qr_mode { IconKind::QrCode } else { IconKind::Ocr },
+                                    p.accent,
+                                );
                                 ui.add_space(2.0);
                                 ui.label(
-                                    egui::RichText::new(t("提取文本", "Extracted Text"))
-                                        .size(13.5)
-                                        .strong()
-                                        .color(p.text_primary),
+                                    egui::RichText::new(if is_qr_mode {
+                                        t("二维码 / 条码识别", "QR / Barcode")
+                                    } else {
+                                        t("提取文本", "Extracted Text")
+                                    })
+                                    .size(13.5)
+                                    .strong()
+                                    .color(p.text_primary),
                                 );
-                                let count_txt = match current_lang() {
-                                    Lang::Zh => format!("{line_count} 行"),
-                                    Lang::En => format!("{line_count} lines"),
+                                let count_txt = if is_qr_mode {
+                                    match current_lang() {
+                                        Lang::Zh => format!("{} 个", state.qr_count),
+                                        Lang::En => format!("{} found", state.qr_count),
+                                    }
+                                } else {
+                                    match current_lang() {
+                                        Lang::Zh => format!("{line_count} 行"),
+                                        Lang::En => format!("{line_count} lines"),
+                                    }
                                 };
                                 egui::Frame::new()
                                     .fill(p.track_bg)
@@ -3803,7 +3845,7 @@ pub fn show_capture_overlay(
                             ui.add_space(8.0);
 
                             // 2. Clean Recessed Text Canvas (Selectable, Editable, Smooth Scrolling, Zero Ugly Border)
-                            let body_h = (card_h - 102.0).max(140.0);
+                            let body_h = (card_h - 102.0).max(96.0);
                             egui::Frame::new()
                                 .fill(p.track_bg)
                                 .corner_radius(CornerRadius::same(9))
@@ -3817,9 +3859,13 @@ pub fn show_capture_overlay(
                                             egui::Layout::centered_and_justified(egui::Direction::TopDown),
                                             |ui| {
                                                 ui.label(
-                                                    egui::RichText::new(t("选区内未识别到文字", "No text detected in selection"))
-                                                        .size(12.5)
-                                                        .color(p.text_muted),
+                                                    egui::RichText::new(if is_qr_mode {
+                                                        t("选区内未检测到二维码 / 条码", "No QR / barcode found in selection")
+                                                    } else {
+                                                        t("选区内未识别到文字", "No text detected in selection")
+                                                    })
+                                                    .size(12.5)
+                                                    .color(p.text_muted),
                                                 );
                                             },
                                         );
@@ -3841,13 +3887,23 @@ pub fn show_capture_overlay(
 
                             ui.add_space(10.0);
 
-                            // 3. Refined Footer Actions (Apple Vision caption + Join Lines + Primary Copy Button)
+                            // 3. Refined Footer Actions (Apple Vision caption + Open URL / Join Lines + Primary Copy Button)
                             let just_copied = state
                                 .ocr_copied_at
                                 .is_some_and(|t0| t0.elapsed() < Duration::from_secs(2));
                             if just_copied {
                                 vp_ctx.request_repaint_after(Duration::from_millis(250));
                             }
+                            let first_url = if is_qr_mode {
+                                state
+                                    .ocr_text_joined
+                                    .lines()
+                                    .map(str::trim)
+                                    .find(|l| l.starts_with("http://") || l.starts_with("https://"))
+                                    .map(str::to_string)
+                            } else {
+                                None
+                            };
                             ui.horizontal(|ui| {
                                 ui.label(
                                     egui::RichText::new(t("Apple Vision · 本地离线", "Apple Vision · Offline"))
@@ -3863,6 +3919,8 @@ pub fn show_capture_overlay(
                                     };
                                     let copy_lbl = if just_copied {
                                         t("已复制 ✓", "Copied ✓")
+                                    } else if is_qr_mode {
+                                        t("复制内容", "Copy")
                                     } else {
                                         t("复制全部", "Copy All")
                                     };
@@ -3880,7 +3938,11 @@ pub fn show_capture_overlay(
                                         .clicked()
                                     {
                                         if platform.copy_text_to_clipboard(&state.ocr_text_joined).is_ok() {
-                                            let msg = t("已复制全部 OCR 文本", "Copied all OCR text").to_string();
+                                            let msg = if is_qr_mode {
+                                                t("已复制二维码内容", "Copied QR payload").to_string()
+                                            } else {
+                                                t("已复制全部 OCR 文本", "Copied all OCR text").to_string()
+                                            };
                                             match state.ocr_copy_action {
                                                 OcrCopyAction::KeepOpen => {
                                                     state.ocr_copied_at = Some(Instant::now());
@@ -3898,28 +3960,48 @@ pub fn show_capture_overlay(
                                         }
                                     }
 
-                                    let join_btn = egui::Button::new(
-                                        egui::RichText::new(t("合并换行", "Join Lines"))
-                                            .size(11.5)
-                                            .color(p.text_secondary),
-                                    )
-                                    .fill(p.track_bg)
-                                    .stroke(Stroke::new(0.7, p.border))
-                                    .corner_radius(CornerRadius::same(7))
-                                    .min_size(Vec2::new(66.0, 27.0));
-                                    if ui
-                                        .add_enabled(state.ocr_text_joined.contains('\n'), join_btn)
-                                        .on_hover_text(t("将多行识别结果合并为连续段落", "Merge line breaks into a single paragraph"))
-                                        .clicked()
-                                    {
-                                        let joined = state
-                                            .ocr_text_joined
-                                            .lines()
-                                            .map(str::trim)
-                                            .filter(|l| !l.is_empty())
-                                            .collect::<Vec<_>>()
-                                            .join(" ");
-                                        state.ocr_text_joined = joined;
+                                    if let Some(url) = first_url {
+                                        let open_btn = egui::Button::new(
+                                            egui::RichText::new(t("打开链接", "Open URL"))
+                                                .size(11.5)
+                                                .color(p.text_primary),
+                                        )
+                                        .fill(p.track_bg)
+                                        .stroke(Stroke::new(0.7, p.border))
+                                        .corner_radius(CornerRadius::same(7))
+                                        .min_size(Vec2::new(66.0, 27.0));
+                                        if ui
+                                            .add(open_btn)
+                                            .on_hover_text(t("在默认浏览器中打开二维码链接", "Open decoded URL in browser"))
+                                            .clicked()
+                                        {
+                                            let _ = std::process::Command::new("open").arg(&url).spawn();
+                                            state.toast = Some(t("已在浏览器打开链接", "Opened URL in browser").into());
+                                        }
+                                    } else if !is_qr_mode {
+                                        let join_btn = egui::Button::new(
+                                            egui::RichText::new(t("合并换行", "Join Lines"))
+                                                .size(11.5)
+                                                .color(p.text_secondary),
+                                        )
+                                        .fill(p.track_bg)
+                                        .stroke(Stroke::new(0.7, p.border))
+                                        .corner_radius(CornerRadius::same(7))
+                                        .min_size(Vec2::new(66.0, 27.0));
+                                        if ui
+                                            .add_enabled(state.ocr_text_joined.contains('\n'), join_btn)
+                                            .on_hover_text(t("将多行识别结果合并为连续段落", "Merge line breaks into a single paragraph"))
+                                            .clicked()
+                                        {
+                                            let joined = state
+                                                .ocr_text_joined
+                                                .lines()
+                                                .map(str::trim)
+                                                .filter(|l| !l.is_empty())
+                                                .collect::<Vec<_>>()
+                                                .join(" ");
+                                            state.ocr_text_joined = joined;
+                                        }
                                     }
                                 });
                             });

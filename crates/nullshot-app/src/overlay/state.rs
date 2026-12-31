@@ -77,6 +77,8 @@ impl CaptureOverlayState {
             ocr_rx: None,
             busy_status: None,
             show_ocr_panel: false,
+            side_card_mode: SideCardMode::Ocr,
+            qr_count: 0,
             ocr_text_joined: String::new(),
             ocr_copy_action,
             pending_copied_text_exit: None,
@@ -777,6 +779,7 @@ impl CaptureOverlayState {
         // 0 ms instant cache hit (including speculative pre-scan that finished while moving mouse!)
         if self.cached_full_ocr {
             let (joined, count) = self.format_ocr_text_for_crop(viewport_rect);
+            self.side_card_mode = SideCardMode::Ocr;
             self.ocr_text_joined = joined;
             self.show_ocr_panel = true;
             if auto_copy && !self.ocr_text_joined.is_empty() {
@@ -1029,6 +1032,7 @@ impl CaptureOverlayState {
                 if should_show {
                     let do_copy = auto_copy || pending_ui == Some(true);
                     let (joined, count) = self.format_ocr_text_for_crop(viewport_rect);
+                    self.side_card_mode = SideCardMode::Ocr;
                     self.ocr_text_joined = joined;
                     self.show_ocr_panel = true;
                     if do_copy && !self.ocr_text_joined.is_empty() {

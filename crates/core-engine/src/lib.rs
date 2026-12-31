@@ -76,12 +76,13 @@ impl BeautifyBackground {
 
     pub fn gradient_stops(self) -> ([u8; 3], [u8; 3], [u8; 3]) {
         match self {
-            Self::OceanBlue => ([26, 86, 219], [56, 189, 248], [99, 102, 241]),
-            Self::SunsetGlow => ([249, 115, 22], [236, 72, 153], [168, 85, 247]),
-            Self::EmeraldMint => ([16, 185, 129], [20, 184, 166], [14, 165, 233]),
-            Self::LavenderMist => ([129, 140, 248], [192, 132, 252], [244, 114, 182]),
-            Self::PureWhite => ([244, 246, 250], [236, 240, 247], [248, 249, 252]),
-            Self::CarbonDark => ([24, 27, 34], [38, 43, 56], [18, 20, 26]),
+            // Refined Apple / CleanShot X studio palettes (deep anchor, mid tone, soft radial glow)
+            Self::OceanBlue => ([20, 34, 72], [44, 102, 206], [122, 168, 248]),
+            Self::SunsetGlow => ([68, 32, 78], [218, 98, 128], [248, 184, 134]),
+            Self::EmeraldMint => ([16, 46, 54], [26, 128, 122], [122, 210, 188]),
+            Self::LavenderMist => ([108, 118, 222], [166, 136, 230], [238, 202, 226]),
+            Self::PureWhite => ([232, 236, 244], [244, 246, 250], [254, 254, 255]),
+            Self::CarbonDark => ([16, 18, 24], [32, 36, 46], [62, 68, 86]),
         }
     }
 }
@@ -93,6 +94,7 @@ pub struct BeautifySettings {
     pub padding_px: u32,
     pub corner_radius: u32,
     pub shadow_strength: f32,
+    pub glass_frame: bool,
     pub background: BeautifyBackground,
 }
 
@@ -100,9 +102,10 @@ impl Default for BeautifySettings {
     fn default() -> Self {
         Self {
             enabled: false,
-            padding_px: 48,
-            corner_radius: 16,
-            shadow_strength: 0.42,
+            padding_px: 44,
+            corner_radius: 12,
+            shadow_strength: 0.45,
+            glass_frame: true,
             background: BeautifyBackground::OceanBlue,
         }
     }
@@ -612,37 +615,54 @@ impl CaptureSession {
     }
 }
 
-/// Wraps a screenshot inside a sleek macOS-style gradient backdrop with anti-aliased rounded corners & soft drop shadow.
+/// Wraps a screenshot inside a studio-grade mesh gradient backdrop with optional frosted glass bezel,
+/// crisp anti-aliased rounded corners, and a realistic 2-layer elevation drop shadow (contact + ambient).
 pub fn apply_beautifier(src: &RgbaImage, cfg: &BeautifySettings) -> RgbaImage {
     let scale = src.scale().max(1.0);
     let pad = ((cfg.padding_px as f32) * scale).round().clamp(16.0, 260.0) as u32;
+    let bezel = if cfg.glass_frame {
+        (7.0 * scale).round().clamp(4.0, 18.0)
+    } else {
+        0.0
+    };
+    let bezel_u = bezel as u32;
     let rad = ((cfg.corner_radius as f32) * scale)
         .round()
-        .min((src.width.min(src.height) as f32) * 0.35);
-    let out_w = src.width + pad * 2;
-    let out_h = src.height + pad * 2;
+        .min((src.width.min(src.height) as f32) * 0.22);
+    let outer_rad = rad + bezel * 0.85;
+
+    let out_w = src.width + (pad + bezel_u) * 2;
+    let out_h = src.height + (pad + bezel_u) * 2;
     let mut pixels = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
 
     let (c0, c1, c2) = cfg.background.gradient_stops();
+    let is_light_bg = matches!(cfg.background, BeautifyBackground::PureWhite | BeautifyBackground::LavenderMist);
     let shadow_alpha = cfg.shadow_strength.clamp(0.0, 0.85);
-    let shadow_blur = (pad as f32 * 0.55).clamp(12.0, 64.0);
-    let shadow_dy = (pad as f32 * 0.22).clamp(4.0, 28.0);
 
-    let ox = pad as f32;
-    let oy = pad as f32;
+    // Two-layer studio shadow: tight contact shadow + wide soft ambient elevation shadow
+    let amb_blur = (pad as f32 * 0.62).clamp(14.0, 72.0);
+    let amb_dy = (pad as f32 * 0.26).clamp(5.0, 30.0);
+    let con_blur = (pad as f32 * 0.16).clamp(4.0, 16.0);
+    let con_dy = (pad as f32 * 0.06).clamp(2.0, 8.0);
+
+    let img_ox = pad + bezel_u;
+    let img_oy = pad + bezel_u;
     let sw = src.width as f32;
     let sh = src.height as f32;
     let half_w = sw * 0.5;
     let half_h = sh * 0.5;
-    let cx = ox + half_w;
-    let cy = oy + half_h;
+    let outer_hw = half_w + bezel;
+    let outer_hh = half_h + bezel;
+    let cx = img_ox as f32 + half_w;
+    let cy = img_oy as f32 + half_h;
 
     let sdf_round_box = |px: f32, py: f32, bcx: f32, bcy: f32, hw: f32, hh: f32, r: f32| -> f32 {
-        let qx = (px - bcx).abs() - (hw - r);
-        let qy = (py - bcy).abs() - (hh - r);
+        let rr = r.min(hw.min(hh));
+        let qx = (px - bcx).abs() - (hw - rr);
+        let qy = (py - bcy).abs() - (hh - rr);
         let outside = qx.max(0.0).hypot(qy.max(0.0));
         let inside = qx.max(qy).min(0.0);
-        outside + inside - r
+        outside + inside - rr
     };
 
     for y in 0..out_h {
@@ -650,58 +670,101 @@ pub fn apply_beautifier(src: &RgbaImage, cfg: &BeautifySettings) -> RgbaImage {
         let row_off = (y as usize) * (out_w as usize) * 4;
         for x in 0..out_w {
             let fx = x as f32 / (out_w.max(1) as f32);
-            // Smooth 3-stop diagonal mesh gradient
-            let t1 = (fx * 0.72 + fy * 0.28).clamp(0.0, 1.0);
-            let t2 = (fy * 0.80 + (1.0 - fx) * 0.20).clamp(0.0, 1.0);
-            let mut br = c0[0] as f32 * (1.0 - t1) + c1[0] as f32 * t1;
-            let mut bg = c0[1] as f32 * (1.0 - t1) + c1[1] as f32 * t1;
-            let mut bb = c0[2] as f32 * (1.0 - t1) + c1[2] as f32 * t1;
-            br = br * (1.0 - t2 * 0.45) + c2[0] as f32 * (t2 * 0.45);
-            bg = bg * (1.0 - t2 * 0.45) + c2[1] as f32 * (t2 * 0.45);
-            bb = bb * (1.0 - t2 * 0.45) + c2[2] as f32 * (t2 * 0.45);
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
 
-            // Soft drop shadow outside the card
-            if shadow_alpha > 0.01 {
-                let sd = sdf_round_box(
-                    x as f32 + 0.5,
-                    y as f32 + 0.5,
-                    cx,
-                    cy + shadow_dy,
-                    half_w,
-                    half_h,
-                    rad,
-                );
-                if sd > -2.0 && sd < shadow_blur * 1.8 {
-                    let norm = (sd.max(0.0) / shadow_blur).clamp(0.0, 2.0);
-                    let falloff = (-norm * norm * 2.2).exp() * shadow_alpha;
-                    let inv = 1.0 - falloff;
-                    br *= inv;
-                    bg *= inv;
-                    bb *= inv;
+            // Smooth studio mesh gradient: diagonal base + soft top-right radial glow + subtle corner vignette
+            let diag = (fx * 0.62 + (1.0 - fy) * 0.38).clamp(0.0, 1.0);
+            let mut br = c0[0] as f32 * (1.0 - diag) + c1[0] as f32 * diag;
+            let mut bg = c0[1] as f32 * (1.0 - diag) + c1[1] as f32 * diag;
+            let mut bb = c0[2] as f32 * (1.0 - diag) + c1[2] as f32 * diag;
+
+            let gx = fx - 0.78;
+            let gy = fy - 0.16;
+            let glow = (-(gx * gx * 2.1 + gy * gy * 2.6)).exp() * 0.58;
+            br = br * (1.0 - glow) + c2[0] as f32 * glow;
+            bg = bg * (1.0 - glow) + c2[1] as f32 * glow;
+            bb = bb * (1.0 - glow) + c2[2] as f32 * glow;
+
+            // Subtle vignette at outer corners for studio depth
+            let vx = (fx - 0.5) * 2.0;
+            let vy = (fy - 0.5) * 2.0;
+            let vig = (1.0 - (vx * vx + vy * vy) * if is_light_bg { 0.03 } else { 0.12 }).clamp(0.82, 1.0);
+            br *= vig;
+            bg *= vig;
+            bb *= vig;
+
+            let d_outer = sdf_round_box(px, py, cx, cy, outer_hw, outer_hh, outer_rad);
+            let d_card = sdf_round_box(px, py, cx, cy, half_w, half_h, rad);
+
+            // Realistic 2-layer drop shadow everywhere outside the outer frame (ZERO un-shadowed gap!)
+            if shadow_alpha > 0.01 && d_outer > -1.0 {
+                let sd_amb = sdf_round_box(px, py, cx, cy + amb_dy, outer_hw * 0.985, outer_hh * 0.985, outer_rad);
+                let mut total_sh = 0.0f32;
+                if sd_amb < amb_blur * 2.4 {
+                    let norm = (sd_amb.max(0.0) / amb_blur).clamp(0.0, 2.5);
+                    total_sh += (-norm * norm * 2.1).exp() * shadow_alpha * 0.72;
+                }
+                let sd_con = sdf_round_box(px, py, cx, cy + con_dy, outer_hw, outer_hh, outer_rad);
+                if sd_con < con_blur * 2.2 {
+                    let norm = (sd_con.max(0.0) / con_blur).clamp(0.0, 2.5);
+                    total_sh += (-norm * norm * 2.8).exp() * shadow_alpha * 0.45;
+                }
+                let sh_clamp = total_sh.clamp(0.0, 0.86);
+                let inv = 1.0 - sh_clamp;
+                // Slightly cool-tinted shadow for natural Apple look
+                br = br * inv + 6.0 * sh_clamp * (1.0 - inv);
+                bg = bg * inv + 9.0 * sh_clamp * (1.0 - inv);
+                bb = bb * inv + 16.0 * sh_clamp * (1.0 - inv);
+            }
+
+            // Optional frosted glass outer bezel ring around the screenshot
+            if cfg.glass_frame {
+                let outer_cov = (0.5 - d_outer).clamp(0.0, 1.0);
+                if outer_cov > 0.001 {
+                    let glass_tint = if is_light_bg { 0.48 } else { 0.17 };
+                    let top_spec =
+                        (1.0 - ((py - (cy - outer_hh)) / (outer_hh * 2.0)).clamp(0.0, 1.0)) * 0.09;
+                    let a = (glass_tint + top_spec) * outer_cov;
+                    br = br * (1.0 - a) + 255.0 * a;
+                    bg = bg * (1.0 - a) + 255.0 * a;
+                    bb = bb * (1.0 - a) + 255.0 * a;
+                }
+                // Crisp 1px outer glass specular edge
+                if d_outer.abs() <= 0.9 {
+                    let rim_strength = if is_light_bg { 0.55 } else { 0.34 };
+                    let rim = (1.0 - d_outer.abs() / 0.9) * rim_strength;
+                    br = br * (1.0 - rim) + 255.0 * rim;
+                    bg = bg * (1.0 - rim) + 255.0 * rim;
+                    bb = bb * (1.0 - rim) + 255.0 * rim;
                 }
             }
 
-            let d_card = sdf_round_box(x as f32 + 0.5, y as f32 + 0.5, cx, cy, half_w, half_h, rad);
+            // Composite crisp anti-aliased rounded screenshot inside the card
             let card_cov = (0.5 - d_card).clamp(0.0, 1.0);
-            if card_cov > 0.001 && x >= pad && x < pad + src.width && y >= pad && y < pad + src.height {
-                let sp = src.get_pixel(x - pad, y - pad);
+            if card_cov > 0.001 && x >= img_ox && x < img_ox + src.width && y >= img_oy && y < img_oy + src.height {
+                let sp = src.get_pixel(x - img_ox, y - img_oy);
                 let inv = 1.0 - card_cov;
                 br = sp[0] as f32 * card_cov + br * inv;
                 bg = sp[1] as f32 * card_cov + bg * inv;
                 bb = sp[2] as f32 * card_cov + bb * inv;
             }
-            // Subtle 1px inner highlight rim on the rounded card
+
+            // Crisp 1px inner hairline border around the screenshot itself
             if d_card.abs() <= 0.85 {
-                let rim = (1.0 - d_card.abs() / 0.85) * 0.18;
-                br = br * (1.0 - rim) + 255.0 * rim;
-                bg = bg * (1.0 - rim) + 255.0 * rim;
-                bb = bb * (1.0 - rim) + 255.0 * rim;
+                let rim = (1.0 - d_card.abs() / 0.85) * if cfg.glass_frame { 0.22 } else { 0.26 };
+                let rim_col = if is_light_bg { 140.0 } else { 255.0 };
+                br = br * (1.0 - rim) + rim_col * rim;
+                bg = bg * (1.0 - rim) + rim_col * rim;
+                bb = bb * (1.0 - rim) + rim_col * rim;
             }
 
+            // Micro-dither (0.5 LSB) to eliminate 8-bit gradient banding completely
+            let dither = ((((x.wrapping_mul(73856093)) ^ (y.wrapping_mul(19349663))) & 0xFF) as f32 / 255.0 - 0.5) * 0.8;
             let idx = row_off + (x as usize) * 4;
-            pixels[idx] = br.round().clamp(0.0, 255.0) as u8;
-            pixels[idx + 1] = bg.round().clamp(0.0, 255.0) as u8;
-            pixels[idx + 2] = bb.round().clamp(0.0, 255.0) as u8;
+            pixels[idx] = (br + dither).round().clamp(0.0, 255.0) as u8;
+            pixels[idx + 1] = (bg + dither).round().clamp(0.0, 255.0) as u8;
+            pixels[idx + 2] = (bb + dither).round().clamp(0.0, 255.0) as u8;
             pixels[idx + 3] = 255;
         }
     }
@@ -787,6 +850,7 @@ mod tests {
             padding_px: 24,
             corner_radius: 12,
             shadow_strength: 0.4,
+            glass_frame: false,
             background: BeautifyBackground::OceanBlue,
         };
         let out = sess.render_flattened(false);
@@ -795,5 +859,13 @@ mod tests {
         // Corner backdrop pixel should have blue gradient tint (not white)
         let corner = out.get_pixel(4, 4);
         assert!(corner[2] > corner[0], "expected ocean blue backdrop, got {:?}", corner);
+        // Pixel immediately below bottom edge of card must be shadowed (no bright un-shadowed gap!)
+        let top_above = out.get_pixel(out.width / 2, 18);
+        let bottom_below = out.get_pixel(out.width / 2, 24 + 80 + 3);
+        let luma = |p: [u8; 4]| p[0] as u32 + p[1] as u32 + p[2] as u32;
+        assert!(
+            luma(bottom_below) < luma(top_above),
+            "expected continuous shadow under card bottom edge: top={top_above:?}, bottom={bottom_below:?}"
+        );
     }
 }

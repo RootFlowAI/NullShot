@@ -174,6 +174,7 @@ fn main() {
             padding_px: 18,
             corner_radius: 12,
             shadow_strength: 0.45,
+            glass_frame: true,
             background: BeautifyBackground::CarbonDark,
         },
     );
@@ -184,6 +185,7 @@ fn main() {
             padding_px: 18,
             corner_radius: 12,
             shadow_strength: 0.45,
+            glass_frame: true,
             background: BeautifyBackground::OceanBlue,
         },
     );
@@ -239,6 +241,7 @@ fn main() {
         padding_px: 26,
         corner_radius: 14,
         shadow_strength: 0.45,
+        glass_frame: true,
         background: BeautifyBackground::SunsetGlow,
     };
     let beautified = b_sess.render_flattened(false);
@@ -264,6 +267,7 @@ fn main() {
         padding_px: 26,
         corner_radius: 14,
         shadow_strength: 0.45,
+        glass_frame: true,
         background: BeautifyBackground::EmeraldMint,
     };
     let watermarked = wm_sess.render_flattened(false);

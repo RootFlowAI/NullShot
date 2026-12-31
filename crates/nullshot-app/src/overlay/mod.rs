@@ -2586,20 +2586,31 @@ pub fn show_capture_overlay(
                                 if tool_icon_button(
                                     ui,
                                     IconKind::Beautify,
-                                    state.show_beautify_panel || state.beautify.enabled,
+                                    state.beautify.enabled,
                                     true,
                                     &p,
-                                    t(
-                                        "一键美化外壳（渐变背景 + 圆角 + 柔和阴影）",
-                                        "Beautify Frame (Gradient Backdrop + Rounded Corners + Shadow)",
-                                    ),
+                                    if state.beautify.enabled {
+                                        t(
+                                            "美化外壳已开启（再次点击直接关闭）",
+                                            "Beautify Frame ON (click again to turn off)",
+                                        )
+                                    } else {
+                                        t(
+                                            "开启美化外壳（高级渐变背景 + 玻璃外框 + 阴影）",
+                                            "Enable Beautify Frame (Studio Backdrop + Glass Bezel + Shadow)",
+                                        )
+                                    },
                                 )
                                 .clicked()
                                 {
-                                    state.show_beautify_panel = !state.show_beautify_panel;
-                                    if state.show_beautify_panel {
-                                        state.show_watermark_panel = false;
+                                    // Direct 1-click ON / 1-click OFF right from the toolbar!
+                                    if state.beautify.enabled {
+                                        state.beautify.enabled = false;
+                                        state.show_beautify_panel = false;
+                                    } else {
                                         state.beautify.enabled = true;
+                                        state.show_beautify_panel = true;
+                                        state.show_watermark_panel = false;
                                     }
                                 }
                                 if tool_icon_button(ui, IconKind::Pin, false, true, &p, t("贴图到屏幕置顶 (Pin)", "Pin on Screen")).clicked() {
@@ -2931,18 +2942,18 @@ pub fn show_capture_overlay(
             }
         }
 
-        // Compact Frosted Beautifier Popover (Gradient Backdrop + Padding + Rounded Corners + Shadow)
+        // Compact Frosted Beautifier Popover (Studio Backdrop Swatches + Glass Frame + Padding + Radius + Shadow)
         if state.show_beautify_panel {
             if let Some(sel) = state.selection {
-                let panel_w = 340.0;
+                let panel_w = 336.0;
                 let (px, py) = if state.is_standalone_image {
-                    (20.0, (viewport_rect.bottom() - 302.0).max(60.0))
+                    (20.0, (viewport_rect.bottom() - 322.0).max(60.0))
                 } else {
                     (
                         (sel.center().x - panel_w * 0.5)
                             .clamp(14.0, (viewport_rect.right() - panel_w - 14.0).max(14.0)),
                         (sel.bottom() + 60.0)
-                            .min(viewport_rect.bottom() - 210.0)
+                            .min(viewport_rect.bottom() - 236.0)
                             .max(60.0),
                     )
                 };
@@ -2962,53 +2973,163 @@ pub fn show_capture_overlay(
                             })
                             .inner_margin(egui::Margin::symmetric(12, 10))
                             .show(ui, |ui| {
-                                ui.set_width(panel_w - 24.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(t("截图美化外壳", "Beautify Frame"))
-                                            .size(12.5)
-                                            .strong()
-                                            .color(p.text_primary),
-                                    );
-                                    mac_toggle(ui, &mut state.beautify.enabled, &p);
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if mac_button(ui, t("收起", "Close"), MacBtnStyle::Ghost, &p).clicked() {
+                                let inner_w = panel_w - 24.0;
+                                ui.set_width(inner_w);
+                                // Aligned header row
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(inner_w, 24.0),
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if mac_button(ui, t("收起", "Done"), MacBtnStyle::Ghost, &p).clicked() {
                                             state.show_beautify_panel = false;
                                         }
-                                    });
-                                });
-                                ui.add_space(6.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-                                    for bg in BeautifyBackground::ALL {
-                                        let active = state.beautify.background == bg;
-                                        if sub_pill_chip(ui, beautify_bg_label(bg), active, &p) {
-                                            state.beautify.background = bg;
-                                            state.beautify.enabled = true;
+                                        let lw = ui.available_width().max(120.0);
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(lw, 24.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 8.0;
+                                                ui.label(
+                                                    egui::RichText::new(t("美化外壳", "Beautify Frame"))
+                                                        .size(12.5)
+                                                        .strong()
+                                                        .color(p.text_primary),
+                                                );
+                                                if mac_toggle(ui, &mut state.beautify.enabled, &p).changed()
+                                                    && !state.beautify.enabled
+                                                {
+                                                    state.show_beautify_panel = false;
+                                                }
+                                            },
+                                        );
+                                    },
+                                );
+                                ui.add_space(8.0);
+                                // Visual studio wallpaper swatches (preview real palette colors at a glance!)
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(inner_w, 30.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        let sw_w = ((inner_w - 8.0 * 5.0) / 6.0).floor().max(32.0);
+                                        for bg in BeautifyBackground::ALL {
+                                            let active = state.beautify.background == bg;
+                                            let (c0, c1, c2) = bg.gradient_stops();
+                                            let (r, resp) = ui.allocate_exact_size(
+                                                Vec2::new(sw_w, 26.0),
+                                                Sense::click(),
+                                            );
+                                            let base_col = Color32::from_rgb(c0[0], c0[1], c0[2]);
+                                            let mid_col = Color32::from_rgb(c1[0], c1[1], c1[2]);
+                                            let glow_col = Color32::from_rgba_unmultiplied(c2[0], c2[1], c2[2], 180);
+                                            ui.painter().rect_filled(r, CornerRadius::same(7), base_col);
+                                            ui.painter().rect_filled(
+                                                Rect::from_min_max(
+                                                    Pos2::new(r.left() + r.width() * 0.35, r.top()),
+                                                    r.max,
+                                                ),
+                                                CornerRadius::same(7),
+                                                Color32::from_rgba_unmultiplied(mid_col.r(), mid_col.g(), mid_col.b(), 210),
+                                            );
+                                            ui.painter().circle_filled(
+                                                Pos2::new(r.right() - 7.0, r.top() + 7.0),
+                                                8.0,
+                                                glow_col,
+                                            );
+                                            ui.painter().rect_stroke(
+                                                r,
+                                                CornerRadius::same(7),
+                                                if active {
+                                                    Stroke::new(2.0, overlay_palette::APPLE_BLUE)
+                                                } else if resp.hovered() {
+                                                    Stroke::new(1.2, Color32::from_rgba_unmultiplied(255, 255, 255, 160))
+                                                } else {
+                                                    Stroke::new(0.8, p.border)
+                                                },
+                                                StrokeKind::Inside,
+                                            );
+                                            if resp.on_hover_text(beautify_bg_label(bg)).clicked() {
+                                                state.beautify.background = bg;
+                                                state.beautify.enabled = true;
+                                            }
                                         }
-                                    }
-                                });
-                                ui.add_space(6.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new(t("留白", "Padding")).size(11.5).color(p.text_secondary));
-                                    let mut pad = state.beautify.padding_px as i32;
-                                    mac_slider(ui, &mut pad, 16, 120, " px", &p);
-                                    state.beautify.padding_px = pad.max(16) as u32;
-                                });
+                                    },
+                                );
+                                ui.add_space(8.0);
+                                // Glass Bezel toggle row
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(inner_w, 22.0),
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        mac_toggle(ui, &mut state.beautify.glass_frame, &p);
+                                        let lw = ui.available_width().max(80.0);
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(lw, 22.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    egui::RichText::new(t("磨砂玻璃外框", "Frosted Glass Bezel"))
+                                                        .size(11.5)
+                                                        .color(p.text_secondary),
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                                ui.add_space(5.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(inner_w, 22.0),
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let mut pad = state.beautify.padding_px as i32;
+                                        mac_slider(ui, &mut pad, 16, 120, " px", &p);
+                                        state.beautify.padding_px = pad.max(16) as u32;
+                                        let lw = ui.available_width().max(60.0);
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(lw, 22.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(egui::RichText::new(t("留白", "Padding")).size(11.5).color(p.text_secondary));
+                                            },
+                                        );
+                                    },
+                                );
                                 ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new(t("圆角", "Radius")).size(11.5).color(p.text_secondary));
-                                    let mut rad = state.beautify.corner_radius as i32;
-                                    mac_slider(ui, &mut rad, 0, 32, " px", &p);
-                                    state.beautify.corner_radius = rad.max(0) as u32;
-                                });
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(inner_w, 22.0),
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let mut rad = state.beautify.corner_radius as i32;
+                                        mac_slider(ui, &mut rad, 0, 24, " px", &p);
+                                        state.beautify.corner_radius = rad.max(0) as u32;
+                                        let lw = ui.available_width().max(60.0);
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(lw, 22.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(egui::RichText::new(t("圆角", "Radius")).size(11.5).color(p.text_secondary));
+                                            },
+                                        );
+                                    },
+                                );
                                 ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new(t("阴影", "Shadow")).size(11.5).color(p.text_secondary));
-                                    let mut sh = (state.beautify.shadow_strength * 100.0).round() as i32;
-                                    mac_slider(ui, &mut sh, 0, 80, "%", &p);
-                                    state.beautify.shadow_strength = sh as f32 / 100.0;
-                                });
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(inner_w, 22.0),
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let mut sh = (state.beautify.shadow_strength * 100.0).round() as i32;
+                                        mac_slider(ui, &mut sh, 0, 80, "%", &p);
+                                        state.beautify.shadow_strength = sh as f32 / 100.0;
+                                        let lw = ui.available_width().max(60.0);
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(lw, 22.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(egui::RichText::new(t("阴影", "Shadow")).size(11.5).color(p.text_secondary));
+                                            },
+                                        );
+                                    },
+                                );
                             });
                     });
             }

@@ -70,7 +70,10 @@ fn main() -> eframe::Result<()> {
         .with_resizable(true);
     #[cfg(target_os = "macos")]
     {
+        // Pass empty IconData::default() so eframe does NOT overwrite our bundle's native
+        // AppIcon.icns in the Dock with eframe's built-in black-square egui logo!
         vp = vp
+            .with_icon(Arc::new(egui::IconData::default()))
             .with_transparent(true)
             .with_fullsize_content_view(true)
             .with_title_shown(false)

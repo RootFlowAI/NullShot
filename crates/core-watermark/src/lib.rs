@@ -396,7 +396,19 @@ pub fn apply_full_watermark(
     };
 
     if settings.blind_enabled {
-        let payload = expand_template(&settings.blind_text_template, ctx);
+        let mut payload = expand_template(&settings.blind_text_template, ctx);
+        // If a long OS username (e.g. Windows "Administrator" / "runneradmin") pushes the blind payload
+        // past MAX_BLIND_PAYLOAD_BYTES (28 bytes), shorten `ctx.user` first so trailing `#{{id}}` stays intact.
+        if payload.len() > MAX_BLIND_PAYLOAD_BYTES && settings.blind_text_template.contains("{{user}}") {
+            let overflow = payload.len() - MAX_BLIND_PAYLOAD_BYTES;
+            let mut end = ctx.username.len().saturating_sub(overflow).min(ctx.username.len());
+            while end > 0 && !ctx.username.is_char_boundary(end) {
+                end -= 1;
+            }
+            let mut short_ctx = ctx.clone();
+            short_ctx.username = ctx.username[..end].to_string();
+            payload = expand_template(&settings.blind_text_template, &short_ctx);
+        }
         if !payload.trim().is_empty() {
             let _ = embed_blind_watermark(
                 &mut out,
@@ -518,7 +530,9 @@ mod tests {
         let orig = synthetic_textured_image(640, 400);
         let mut settings = WatermarkSettings::default();
         settings.apply_preset(&builtin_presets()[2]); // FooterFrame + blind
-        let ctx = WatermarkContext::new("Safari", orig.width, orig.height, 2.0);
+        let mut ctx = WatermarkContext::new("Safari", orig.width, orig.height, 2.0);
+        // Explicitly test with a long Windows-style username ("Administrator") to prove `#trace_id` is never truncated
+        ctx.username = "Administrator".into();
         let out = apply_full_watermark(&orig, &settings, &ctx, &[]);
         assert!(out.height > orig.height, "FooterFrame should extend canvas height");
 

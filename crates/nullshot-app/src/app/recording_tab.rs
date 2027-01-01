@@ -47,17 +47,26 @@ impl NullShotApp {
                         },
                     );
                     inset_divider(ui, p);
-                    setting_row(ui, tr(l, "录制帧率", "Frame Rate"), None, p, |ui| {
-                        if segmented_control(
-                            ui,
+                    let (fps, options, hint) = match self.record_setup.format {
+                        #[cfg(target_os = "windows")]
+                        RecordingFormat::Gif => (
+                            &mut self.gif_fps,
+                            [("10", 10), ("15", 15), ("20 FPS", 20)],
+                            Some(tr(l, "GIF 长边最多 1080 像素", "GIF longest side limited to 1080 px")),
+                        ),
+                        _ => (
                             &mut self.record_fps,
-                            &[("15", 15), ("30", 30), ("60 FPS", 60)],
-                            p,
-                            false,
-                        ) {
-                            self.persist_config();
-                        }
+                            [("15", 15), ("30", 30), ("60 FPS", 60)],
+                            None,
+                        ),
+                    };
+                    let mut fps_changed = false;
+                    setting_row(ui, tr(l, "录制帧率", "Frame Rate"), hint, p, |ui| {
+                        fps_changed = segmented_control(ui, fps, &options, p, false);
                     });
+                    if fps_changed {
+                        self.persist_config();
+                    }
                     inset_divider(ui, p);
                     setting_row(
                         ui,

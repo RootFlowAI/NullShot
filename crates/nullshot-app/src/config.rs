@@ -72,6 +72,8 @@ pub struct AppConfig {
     pub redact_auto_chat_identity: bool,
     pub record_format: RecordingFormat,
     pub record_fps: u32,
+    #[cfg(target_os = "windows")]
+    pub gif_fps: Option<u32>,
     pub record_audio: bool,
     pub record_mic: bool,
     pub record_mic_id: Option<String>,
@@ -112,6 +114,8 @@ impl Default for AppConfig {
             redact_auto_chat_identity: r.auto_redact_chat_identity,
             record_format: RecordingFormat::Mp4,
             record_fps: 30,
+            #[cfg(target_os = "windows")]
+            gif_fps: None,
             record_audio: false,
             record_mic: false,
             record_mic_id: None,

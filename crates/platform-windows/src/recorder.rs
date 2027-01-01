@@ -1,7 +1,7 @@
 use crate::capture::capture_physical_rect;
 use crate::displays::find_monitor_by_id;
 use platform_api::{
-    LiveRedactionZone, PlatformError, PlatformResult, RecordingConfig, RecordingFormat,
+    LiveRedactionZone, PhysicalRect, PlatformError, PlatformResult, RecordingConfig, RecordingFormat,
     RecordingStatus, RgbaImage,
 };
 use std::fs::File;
@@ -83,24 +83,24 @@ impl WindowsRecorder {
 
         let mon = find_monitor_by_id(config.display_id)?;
         let scale = mon.info.scale_factor.max(1.0);
-        let rel_x = (config.logical_x * scale).round() as i32;
-        let rel_y = (config.logical_y * scale).round() as i32;
-        let mut phys_w = (config.logical_width * scale).round().max(16.0) as u32;
-        let mut phys_h = (config.logical_height * scale).round().max(16.0) as u32;
-        // H.264 requires even dimensions
-        if phys_w % 2 != 0 {
-            phys_w = (phys_w + 1).min(mon.phys_width);
+        let mut region = PhysicalRect::new(
+            (config.logical_x * scale).round() as i32,
+            (config.logical_y * scale).round() as i32,
+            (config.logical_width * scale).round() as u32,
+            (config.logical_height * scale).round() as u32,
+        )
+        .clamp_to(mon.phys_width, mon.phys_height);
+        // Align H.264 inward so the encoder never sees pixels outside the selection.
+        if config.format == RecordingFormat::Mp4 {
+            region.width &= !1;
+            region.height &= !1;
         }
-        if phys_h % 2 != 0 {
-            phys_h = (phys_h + 1).min(mon.phys_height);
-        }
-        let phys_x = (mon.phys_left + rel_x).clamp(mon.phys_left, mon.phys_left + mon.phys_width as i32 - 2);
-        let phys_y = (mon.phys_top + rel_y).clamp(mon.phys_top, mon.phys_top + mon.phys_height as i32 - 2);
-        let phys_w = phys_w.min((mon.phys_left + mon.phys_width as i32 - phys_x) as u32) & !1;
-        let phys_h = phys_h.min((mon.phys_top + mon.phys_height as i32 - phys_y) as u32) & !1;
+        let phys_x = mon.phys_left + region.x;
+        let phys_y = mon.phys_top + region.y;
+        let (phys_w, phys_h) = (region.width, region.height);
         if phys_w < 16 || phys_h < 16 {
             return Err(PlatformError::RecordingFailed(
-                "Recording region too small".into(),
+                "Recording region must be at least 16 × 16 pixels".into(),
             ));
         }
 

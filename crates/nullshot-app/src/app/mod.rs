@@ -144,6 +144,8 @@ pub struct NullShotApp {
     custom_watermark_presets: Vec<CustomWatermarkPreset>,
     new_wm_preset_name: String,
     record_fps: u32,
+    #[cfg(target_os = "windows")]
+    gif_fps: u32,
     record_setup: RecordSetupSettings,
     save_dir: PathBuf,
     last_message: String,
@@ -259,6 +261,12 @@ impl NullShotApp {
             custom_watermark_presets: cfg.custom_watermark_presets,
             new_wm_preset_name: String::new(),
             record_fps: cfg.record_fps,
+            #[cfg(target_os = "windows")]
+            gif_fps: match cfg.gif_fps.unwrap_or(cfg.record_fps) {
+                10 => 10,
+                15 => 15,
+                _ => 20,
+            },
             record_setup: RecordSetupSettings {
                 format: cfg.record_format,
                 capture_system_audio: cfg.record_audio,
@@ -310,6 +318,8 @@ impl NullShotApp {
             redact_auto_chat_identity: self.default_redact.auto_redact_chat_identity,
             record_format: self.record_setup.format,
             record_fps: self.record_fps,
+            #[cfg(target_os = "windows")]
+            gif_fps: Some(self.gif_fps),
             record_audio: self.record_setup.capture_system_audio,
             record_mic: self.record_setup.capture_microphone,
             record_mic_id: self.record_setup.microphone_device_id.clone(),
@@ -398,6 +408,11 @@ impl NullShotApp {
             return;
         }
         self.quitting = true;
+        if !self.stop_active_recording(ctx) {
+            self.quitting = false;
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            return;
+        }
         self.cancel_hotkey_recording();
         self.pending_countdown = None;
         self.platform.hide_countdown_overlay();
@@ -406,10 +421,6 @@ impl NullShotApp {
                 self.platform.hide_native_scroll_hud();
             }
             s.cancel();
-        }
-        if self.recording_hud.take().is_some() {
-            self.platform.hide_native_recording_hud();
-            let _ = self.platform.stop_recording();
         }
         self.persist_config();
         if !self.hub_visible {
@@ -686,7 +697,11 @@ impl NullShotApp {
             logical_y: req.logical_y,
             logical_width: req.logical_w,
             logical_height: req.logical_h,
-            fps: self.record_fps,
+            fps: match format {
+                #[cfg(target_os = "windows")]
+                RecordingFormat::Gif => self.gif_fps,
+                _ => self.record_fps,
+            },
             capture_system_audio: req.settings.capture_system_audio,
             capture_microphone: req.settings.capture_microphone,
             microphone_device_id: req.settings.microphone_device_id.clone(),
@@ -1006,7 +1021,8 @@ impl NullShotApp {
         self.save_dir.join(&fname)
     }
 
-    fn stop_active_recording(&mut self, ctx: &egui::Context) {
+    /// Returns false when finalizing a recording failed and the error needs to stay visible.
+    fn stop_active_recording(&mut self, ctx: &egui::Context) -> bool {
         if let Some(hud) = self.recording_hud.take() {
             self.tray_hotkeys.set_recording_state(false, false);
             let st_before = self.platform.recording_status();
@@ -1018,11 +1034,9 @@ impl NullShotApp {
             }
             match self.platform.stop_recording() {
                 Ok(path) => {
-                    if !self.platform.show_recording_done_panel(
-                        &path,
-                        hud.format,
-                        st_before.elapsed_ms,
-                    ) {
+                    if !self.quitting
+                        && !self.platform.show_recording_done_panel(&path, hud.format, st_before.elapsed_ms)
+                    {
                         // On Windows, copy the recorded file directly to CF_HDROP clipboard so Ctrl+V
                         // pastes into WeChat/Feishu/QQ right away, and reveal it in Explorer.
                         let _ = self.platform.copy_file_to_clipboard(&path);
@@ -1045,9 +1059,11 @@ impl NullShotApp {
                 Err(e) => {
                     self.last_message = format!("{}: {e}", t("停止录屏失败", "Failed to stop recording"));
                     self.show_hub_window(ctx);
+                    return false;
                 }
             }
         }
+        true
     }
 
     fn toggle_pause_recording(&mut self) {
@@ -1471,7 +1487,9 @@ impl NullShotApp {
                 match action {
                     RecordHudAction::Continue => {}
                     RecordHudAction::TogglePause => self.toggle_pause_recording(),
-                    RecordHudAction::Stop => self.stop_active_recording(ctx),
+                    RecordHudAction::Stop => {
+                        self.stop_active_recording(ctx);
+                    }
                 }
             }
         }

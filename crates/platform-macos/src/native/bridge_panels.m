@@ -1663,8 +1663,11 @@ static NullShotRecDoneController *gRecDoneCtrl = nil;
         ns_format_timecode(keep), ns_format_timecode(self.totalDurationSec)];
     self.outTimeLabel.stringValue = [NSString stringWithFormat:NS_T(@"终点 %@", @"Out %@"), ns_format_timecode(en)];
     BOOL trimmed = (st > 0.05 || en < self.totalDurationSec - 0.05);
+    BOOL hasPendingEdit = trimmed || (self.qualitySeg && self.qualitySeg.selectedSegment != 0);
     self.btnResetTrim.enabled = trimmed;
     [self.btnResetTrim setNeedsDisplay:YES];
+    self.btnApplyTrim.enabled = hasPendingEdit;
+    [self.btnApplyTrim setNeedsDisplay:YES];
 }
 
 - (void)showGifFrameAtTime:(double)sec force:(BOOL)force {
@@ -2319,6 +2322,10 @@ void ns_show_recording_done_panel(const char *file_path, const char *format_labe
         qSeg.darkMode = isDark;
         qSeg.labels = qLabels;
         qSeg.selectedSegment = 0;
+        qSeg.onChanged = ^(NSInteger idx) {
+            (void)idx;
+            [weakCtrl updateTimeReadouts];
+        };
         [bg addSubview:qSeg];
         ctrl.qualitySeg = qSeg;
 
@@ -2334,9 +2341,10 @@ void ns_show_recording_done_panel(const char *file_path, const char *format_labe
 
         NullShotUnifiedButton *applyBtn = [[NullShotUnifiedButton alloc] initWithFrame:NSZeroRect];
         applyBtn.darkMode = isDark;
-        applyBtn.btnStyle = NullShotBtnStyleAccentTint;
+        applyBtn.btnStyle = NullShotBtnStyleSecondary;
         applyBtn.btnIcon = NullShotBtnIconTrim;
         applyBtn.btnLabel = NS_T(@"裁剪 / 压缩", @"Trim / Opt");
+        applyBtn.enabled = NO;
         applyBtn.target = ctrl;
         applyBtn.action = @selector(onApplyTrim:);
         [bg addSubview:applyBtn];

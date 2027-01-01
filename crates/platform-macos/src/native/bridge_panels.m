@@ -173,6 +173,19 @@ void ns_activate_app(void) {
     });
 }
 
+static BOOL gHubWantsDockIcon = YES;
+static BOOL gRecDonePromotedDock = NO;
+static __weak NSWindow *gRecDoneActiveWindow = nil;
+
+static void ns_restore_dock_policy_after_editor_close(void) {
+    if (gRecDonePromotedDock && !gHubWantsDockIcon && !gRecDoneActiveWindow) {
+        gRecDonePromotedDock = NO;
+        if ([NSApp activationPolicy] != NSApplicationActivationPolicyAccessory) {
+            [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        }
+    }
+}
+
 static void ns_bring_main_windows_front(void) {
     [NSApp unhide:nil];
     [NSApp activateIgnoringOtherApps:YES];
@@ -184,10 +197,23 @@ static void ns_bring_main_windows_front(void) {
             [win makeKeyAndOrderFront:nil];
         }
     }
+    NSWindow *recWin = gRecDoneActiveWindow;
+    if (recWin) {
+        recWin.alphaValue = 1.0;
+        [recWin deminiaturize:nil];
+        [recWin makeKeyAndOrderFront:nil];
+    }
 }
 
 void ns_set_dock_icon_visible(bool visible) {
     dispatch_async(dispatch_get_main_queue(), ^{
+        gHubWantsDockIcon = visible ? YES : NO;
+        // If the Recording Editor window is currently open, keep NullShot in Dock & Cmd+Tab
+        // so the user can always switch back to it after switching to another app!
+        if (!visible && gRecDoneActiveWindow != nil) {
+            gRecDonePromotedDock = YES;
+            return;
+        }
         NSApplicationActivationPolicy target = visible
             ? NSApplicationActivationPolicyRegular
             : NSApplicationActivationPolicyAccessory;
@@ -222,6 +248,15 @@ static void (*gReopenCallback)(void) = NULL;
 - (void)handleReopenEvent:(NSAppleEventDescriptor *)event withReplyEvent:(NSAppleEventDescriptor *)replyEvent {
     (void)event;
     (void)replyEvent;
+    NSWindow *recWin = gRecDoneActiveWindow;
+    if (recWin && !gHubWantsDockIcon) {
+        [NSApp unhide:nil];
+        [NSApp activateIgnoringOtherApps:YES];
+        recWin.alphaValue = 1.0;
+        [recWin deminiaturize:nil];
+        [recWin makeKeyAndOrderFront:nil];
+        return;
+    }
     ns_show_main_window();
     if (gReopenCallback) {
         gReopenCallback();
@@ -1585,15 +1620,22 @@ static NullShotRecDoneController *gRecDoneCtrl = nil;
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
     [self teardownMedia];
+    if (gRecDoneActiveWindow == self.panel) {
+        gRecDoneActiveWindow = nil;
+    }
     self.panel.delegate = nil;
     self.panel = nil;
     if (gRecDoneCtrl == self) {
         gRecDoneCtrl = nil;
     }
+    ns_restore_dock_policy_after_editor_close();
 }
 
 - (void)dismissPanel {
     [self teardownMedia];
+    if (gRecDoneActiveWindow == self.panel) {
+        gRecDoneActiveWindow = nil;
+    }
     if (self.panel) {
         self.panel.delegate = nil;
         [self.panel orderOut:nil];
@@ -1603,6 +1645,7 @@ static NullShotRecDoneController *gRecDoneCtrl = nil;
     if (gRecDoneCtrl == self) {
         gRecDoneCtrl = nil;
     }
+    ns_restore_dock_policy_after_editor_close();
 }
 
 - (void)updatePlayButtonUI {
@@ -2449,11 +2492,30 @@ void ns_show_recording_done_panel(const char *file_path, const char *format_labe
         win.contentView = bg;
         ctrl.panel = win;
         gRecDoneCtrl = ctrl;
+        gRecDoneActiveWindow = win;
 
         [bg layout];
         [ctrl loadMediaAndFilmstrip];
-        [NSApp activateIgnoringOtherApps:YES];
-        [win makeKeyAndOrderFront:nil];
+
+        // Promote Accessory -> Regular while Recording Editor is open so the user can always
+        // switch back via Cmd+Tab, Dock icon, or Menu Bar after switching to another app!
+        BOOL promoted = NO;
+        if ([NSApp activationPolicy] != NSApplicationActivationPolicyRegular) {
+            gRecDonePromotedDock = YES;
+            [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+            promoted = YES;
+        }
+        if (promoted) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [NSApp unhide:nil];
+                [NSApp activateIgnoringOtherApps:YES];
+                [win makeKeyAndOrderFront:nil];
+            });
+        } else {
+            [NSApp unhide:nil];
+            [NSApp activateIgnoringOtherApps:YES];
+            [win makeKeyAndOrderFront:nil];
+        }
     });
 }
 

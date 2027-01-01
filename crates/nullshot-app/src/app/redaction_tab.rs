@@ -114,6 +114,7 @@ impl NullShotApp {
 
         let mut redact_changed = false;
         egui::ScrollArea::vertical()
+            .id_salt("redaction_body")
             .auto_shrink([false, false])
             .max_height((ui.available_height() - 24.0).max(160.0))
             .show(ui, |ui| {

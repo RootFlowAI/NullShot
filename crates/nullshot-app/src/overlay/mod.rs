@@ -244,6 +244,7 @@ pub struct CaptureOverlayState {
     pub freehand_pts: Vec<(f32, f32)>,
     pub live_drag_end: Option<(f32, f32)>,
     drag_mode: DragMode,
+    selection_press: Option<Pos2>,
     /// Immutable GPU texture of ONLY the captured small region (uploaded once per capture).
     texture: Option<TextureHandle>,
     /// Per-redaction tiny GPU patch textures keyed by CSPRNG nonce (< 0.1ms each).
@@ -329,6 +330,7 @@ pub fn show_capture_overlay(
 
     let builder = ViewportBuilder::default()
         .with_title("NullShot Capture")
+        .with_taskbar(false)
         .with_decorations(false)
         .with_resizable(false)
         .with_always_on_top()
@@ -601,12 +603,19 @@ pub fn show_capture_overlay(
                     state.loupe_rgb_mode = !state.loupe_rgb_mode;
                 }
             }
-            let cmd_mod = vp_ctx.input(|i| i.modifiers.command || i.modifiers.ctrl);
-            let shift_mod = vp_ctx.input(|i| i.modifiers.shift);
-            if cmd_mod && vp_ctx.input(|i| i.key_pressed(egui::Key::Z)) {
+            let (redo, undo, copy) = vp_ctx.input_mut(|i| {
+                let cmd = egui::Modifiers::COMMAND;
+                (
+                    i.consume_key(cmd | egui::Modifiers::SHIFT, egui::Key::Z)
+                        || i.consume_key(cmd, egui::Key::Y),
+                    i.consume_key(cmd, egui::Key::Z),
+                    i.events.contains(&egui::Event::Copy) || i.consume_key(cmd, egui::Key::C),
+                )
+            });
+            if undo || redo {
                 if let Some(session) = &mut state.session {
                     state.selected_annotation = None;
-                    if shift_mod {
+                    if redo {
                         session.redo();
                     } else {
                         session.undo();
@@ -614,8 +623,7 @@ pub fn show_capture_overlay(
                 }
             }
             if state.session.is_some()
-                && (vp_ctx.input(|i| i.key_pressed(egui::Key::Enter))
-                    || (cmd_mod && vp_ctx.input(|i| i.key_pressed(egui::Key::C))))
+                && (vp_ctx.input(|i| i.key_pressed(egui::Key::Enter)) || copy)
             {
                 if let Some(img_rect) = state.active_image_rect(viewport_rect) {
                     let crop = state.current_crop_physical(img_rect);
@@ -654,7 +662,24 @@ pub fn show_capture_overlay(
                 .or(i.pointer.hover_pos())
                 .or(i.pointer.interact_pos())
         });
-        let press_origin = vp_ctx.input(|i| i.pointer.press_origin());
+        // A fast drag can end before egui emits drag_started. Preserve the
+        // canvas press across frames until the corresponding release.
+        let press_origin = vp_ctx.input(|i| i.pointer.press_origin().or_else(|| {
+            i.events.iter().rev().find_map(|event| match event {
+                egui::Event::PointerButton { pos, pressed: true, button: egui::PointerButton::Primary, .. } => Some(*pos),
+                _ => None,
+            })
+        }));
+        let selecting = state.session.is_none() && !state.record_setup_mode
+            && state.drag_mode == DragMode::None && !state.is_standalone_image;
+        if vp_ctx.input(|i| i.pointer.primary_pressed()) {
+            state.selection_press = press_origin.filter(|pos| selecting
+                && vp_ctx.layer_id_at(*pos) == Some(ui.layer_id()));
+        }
+        let released = vp_ctx.input(|i| i.pointer.primary_released());
+        let press_origin = if released { state.selection_press.take().or(press_origin) } else { press_origin };
+        let quick_selection = selecting && released
+            && press_origin.zip(pointer_pos).is_some_and(|(a, b)| a.distance(b) >= 8.0);
 
         if state.session.is_none()
             && !state.record_setup_mode
@@ -690,14 +715,14 @@ pub fn show_capture_overlay(
         }
 
         let pre_img_rect = state.active_image_rect(viewport_rect);
-        let canvas_has_pointer = interact_resp.hovered()
+        let canvas_has_pointer = quick_selection || interact_resp.hovered()
             || interact_resp.dragged()
             || interact_resp.drag_stopped()
             || interact_resp.clicked()
             || interact_resp.double_clicked();
         if canvas_has_pointer {
-            if interact_resp.drag_started() {
-                if let Some(raw_pos) = interact_resp.interact_pointer_pos() {
+            if interact_resp.drag_started() || quick_selection {
+                if let Some(raw_pos) = interact_resp.interact_pointer_pos().or(pointer_pos) {
                     // Use exact press_origin so drag starts at the true mouse-down pixel with zero sticky deadzone!
                     let pos = press_origin.unwrap_or(raw_pos);
                     if state.record_setup_mode {
@@ -829,7 +854,7 @@ pub fn show_capture_overlay(
                     }
                 }
             }
-            if interact_resp.dragged() {
+            if interact_resp.dragged() || interact_resp.drag_stopped() || quick_selection {
                 // Keep active drag pinned at full native display refresh rate (60/120Hz, zero damping!)
                 if state.drag_mode != DragMode::None {
                     vp_ctx.request_repaint();
@@ -1020,7 +1045,8 @@ pub fn show_capture_overlay(
                         DragMode::None => {}
                     }
                 }
-            } else if interact_resp.drag_stopped() {
+            }
+            if interact_resp.drag_stopped() || quick_selection {
                 match state.drag_mode {
                     DragMode::Selecting { .. } => {
                         let chosen = state
@@ -1494,7 +1520,7 @@ pub fn show_capture_overlay(
         if state.is_standalone_image {
             ui.painter()
                 .rect_filled(viewport_rect, 0.0, Color32::from_rgba_unmultiplied(16, 18, 24, 242));
-        } else if !is_live_recording_select && state.frozen_backdrop_tex.is_some() {
+        } else if (cfg!(target_os = "windows") || !is_live_recording_select) && state.frozen_backdrop_tex.is_some() {
             if let Some(btex) = &state.frozen_backdrop_tex {
                 let display_rect = Rect::from_min_size(
                     Pos2::new(
@@ -2550,19 +2576,24 @@ pub fn show_capture_overlay(
                                     }
 
                                     // Control 3: Camera PiP + device menu
-                                    let cam_on = is_mp4 && state.record_setup.capture_camera;
+                                    let camera_available = is_mp4 && !cfg!(target_os = "windows");
+                                    let cam_on = camera_available && state.record_setup.capture_camera;
                                     let cam_resp = record_bar_icon_button(
                                         ui,
                                         IconKind::Camera,
                                         cam_on,
-                                        is_mp4,
+                                        camera_available,
                                         true,
                                         state.record_setup_menu == RecordSetupMenu::Camera,
                                         &p,
-                                        t("左键开关摄像头画中画；点右侧箭头配置", "Toggle camera PiP; click chevron for options"),
+                                        if cfg!(target_os = "windows") {
+                                            t("Windows 暂不支持摄像头画中画", "Camera PiP unavailable on Windows")
+                                        } else {
+                                            t("左键开关摄像头画中画；点右侧箭头配置", "Toggle camera PiP; click chevron for options")
+                                        },
                                     );
                                     cam_btn_x = cam_resp.rect.left();
-                                    if cam_resp.clicked() && is_mp4 {
+                                    if cam_resp.clicked() && camera_available {
                                         let clicked_chevron = cam_resp
                                             .interact_pointer_pos()
                                             .is_some_and(|pt| pt.x > cam_resp.rect.right() - 15.0);
@@ -2585,7 +2616,7 @@ pub fn show_capture_overlay(
                                     // Control 4: Cursor / Click Ripples / Keystrokes / Countdown menu
                                     let mouse_on = state.record_setup.show_cursor
                                         || state.record_setup.show_mouse_clicks
-                                        || state.record_setup.show_keystrokes;
+                                        || (!cfg!(target_os = "windows") && state.record_setup.show_keystrokes);
                                     let ms_resp = record_bar_icon_button(
                                         ui,
                                         IconKind::CursorClick,
@@ -2815,7 +2846,11 @@ pub fn show_capture_overlay(
                                             ui.horizontal(|ui| {
                                                 ui.label(egui::RichText::new(t("显示按键提示 (HUD)", "Show Keystrokes (HUD)")).size(12.0).color(p.text_primary));
                                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                    mac_toggle(ui, &mut state.record_setup.show_keystrokes, &p);
+                                                    if cfg!(target_os = "windows") {
+                                                        ui.label(egui::RichText::new(t("暂不支持", "Unavailable")).size(11.5).color(p.text_muted));
+                                                    } else {
+                                                        mac_toggle(ui, &mut state.record_setup.show_keystrokes, &p);
+                                                    }
                                                 });
                                             });
                                             ui.separator();
@@ -3177,12 +3212,12 @@ pub fn show_capture_overlay(
                                 toolbar_divider(ui, &p);
 
                                 // Group 4: Undo, Redo, Save, Cancel, Confirm
-                                if tool_icon_button(ui, IconKind::Undo, false, can_undo, &p, t("撤销 (⌘Z)", "Undo (⌘Z)")).clicked() {
+                                if tool_icon_button(ui, IconKind::Undo, false, can_undo, &p, if cfg!(target_os = "windows") { t("撤销 (Ctrl+Z)", "Undo (Ctrl+Z)") } else { t("撤销 (⌘Z)", "Undo (⌘Z)") }).clicked() {
                                     if let Some(session) = &mut state.session {
                                         session.undo();
                                     }
                                 }
-                                if tool_icon_button(ui, IconKind::Redo, false, can_redo, &p, t("重做 (⌘⇧Z)", "Redo (⌘⇧Z)")).clicked() {
+                                if tool_icon_button(ui, IconKind::Redo, false, can_redo, &p, if cfg!(target_os = "windows") { t("重做 (Ctrl+Y)", "Redo (Ctrl+Y)") } else { t("重做 (⌘⇧Z)", "Redo (⌘⇧Z)") }).clicked() {
                                     if let Some(session) = &mut state.session {
                                         session.redo();
                                     }

@@ -36,6 +36,9 @@ pub fn show_recording_hud(
 ) -> RecordHudAction {
     let mut action = RecordHudAction::Continue;
     let st = platform.recording_status();
+    if !st.is_recording {
+        return RecordHudAction::Stop;
+    }
 
     // 1. Click-through Recording Boundary Frame (hugs the OUTSIDE of the recorded region;
     //    100% click-through via NSWindow.ignoresMouseEvents = YES and excluded from ScreenCaptureKit!)
@@ -50,6 +53,7 @@ pub fn show_recording_hud(
     );
     let frame_builder = ViewportBuilder::default()
         .with_title("NullShot Record Frame")
+        .with_taskbar(false)
         .with_decorations(false)
         .with_resizable(false)
         .with_always_on_top()
@@ -122,6 +126,7 @@ pub fn show_recording_hud(
     let hud_size = Vec2::new(356.0, 44.0);
     let builder = ViewportBuilder::default()
         .with_title("NullShot 录屏中")
+        .with_taskbar(false)
         .with_decorations(false)
         .with_resizable(false)
         .with_always_on_top()

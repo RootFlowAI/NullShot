@@ -65,6 +65,7 @@ impl CaptureOverlayState {
             freehand_pts: Vec::new(),
             live_drag_end: None,
             drag_mode: DragMode::None,
+            selection_press: None,
             texture: None,
             redaction_patches: HashMap::new(),
             toolbar_drag_offset: Vec2::ZERO,

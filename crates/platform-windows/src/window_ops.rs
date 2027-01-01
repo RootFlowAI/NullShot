@@ -1,34 +1,35 @@
 use crate::displays::{find_monitor_by_id, logical_point_to_physical};
 use platform_api::{MediaDeviceInfo, PlatformError, PlatformResult};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::OnceLock;
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute};
 use windows::Win32::Media::MediaFoundation::{
     IMFAttributes, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_GUID,
     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_ENDPOINT_ID,
     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
-    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_VERSION, MFCreateAttributes,
-    MFEnumDeviceSources, MFSTARTUP_NOSOCKET, MFStartup,
+    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MFCreateAttributes,
+    MFEnumDeviceSources,
 };
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
     RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
-use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetWindowLongW,
+    EnumThreadWindows, FindWindowW, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetWindowLongW,
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST,
-    HWND_TOPMOST, PostMessageW, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    HWND_TOPMOST, PostMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongW,
-    SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WM_MOUSEWHEEL, WS_EX_APPWINDOW,
+    SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, SetCursorPos, WM_MOUSEWHEEL, WS_EX_APPWINDOW,
     WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WindowFromPoint,
 };
 use windows::core::{BOOL, PCWSTR, w};
@@ -38,20 +39,15 @@ static SINGLE_INSTANCE_MUTEX: OnceLock<isize> = OnceLock::new();
 
 #[derive(Debug, Clone)]
 struct ClickThroughPinSpec {
-    hwnd_raw: isize,
+    hwnd: HWND,
     bar_x: f32,
     bar_y: f32,
     bar_w: f32,
     bar_h: f32,
-    pointer_state: u8, // 0 = outside, 1 = image click-through, 2 = interactive toolbar
-    currently_transparent: bool,
 }
 
-static PIN_WATCH_MAP: OnceLock<Mutex<HashMap<String, ClickThroughPinSpec>>> = OnceLock::new();
-static PIN_WATCH_THREAD_STARTED: AtomicBool = AtomicBool::new(false);
-
-fn pin_watch_map() -> &'static Mutex<HashMap<String, ClickThroughPinSpec>> {
-    PIN_WATCH_MAP.get_or_init(|| Mutex::new(HashMap::new()))
+thread_local! {
+    static PIN_BARS: RefCell<HashMap<String, ClickThroughPinSpec>> = RefCell::new(HashMap::new());
 }
 
 fn to_wide_null(s: &str) -> Vec<u16> {
@@ -108,51 +104,46 @@ fn hwnd_title(hwnd: HWND) -> String {
     }
 }
 
-fn enumerate_own_windows() -> Vec<(HWND, String)> {
-    struct Ctx {
-        self_pid: u32,
-        out: Vec<(HWND, String)>,
-    }
+// All egui windows belong to the UI thread. Reading titles of same-process windows
+// on other threads can block indefinitely on wgpu's hidden device window.
+fn ui_thread_windows() -> Vec<(HWND, String)> {
     unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
-        let ctx = unsafe { &mut *(lp.0 as *mut Ctx) };
-        let mut pid: u32 = 0;
-        unsafe {
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        }
-        if pid == ctx.self_pid {
-            ctx.out.push((hwnd, hwnd_title(hwnd)));
-        }
+        let windows = unsafe { &mut *(lp.0 as *mut Vec<(HWND, String)>) };
+        windows.push((hwnd, hwnd_title(hwnd)));
         BOOL(1)
     }
-    let mut ctx = Ctx {
-        self_pid: unsafe { GetCurrentProcessId() },
-        out: Vec::new(),
-    };
-    let ptr = &mut ctx as *mut Ctx as isize;
-    let _ = unsafe { EnumWindows(Some(cb), LPARAM(ptr)) };
-    ctx.out
+    let mut windows = Vec::new();
+    let ptr = &mut windows as *mut _ as isize;
+    let _ = unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(cb), LPARAM(ptr)) };
+    windows
 }
 
 fn find_own_window_by_title(target: &str) -> Option<HWND> {
-    enumerate_own_windows()
+    ui_thread_windows()
         .into_iter()
         .find(|(_, title)| title == target)
         .map(|(hwnd, _)| hwnd)
 }
 
-/// Injects a smooth vertical wheel event directly into the target window under `(logical_x, logical_y)`
-/// without moving or trapping the user's physical mouse cursor.
+/// Move over the selected pane once when auto-scroll starts. Scroll controls
+/// such as egui route wheel events by the actual hovered pane.
 pub fn inject_scroll(logical_x: f32, logical_y: f32, delta_lines: i32) -> PlatformResult<()> {
     let (px, py) = logical_point_to_physical(logical_x, logical_y);
     let pt = POINT { x: px, y: py };
     let hwnd = unsafe { WindowFromPoint(pt) };
-    if hwnd.is_invalid() {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if hwnd.is_invalid() || pid == unsafe { GetCurrentProcessId() } {
         return Err(PlatformError::CaptureFailed(
             "No target window found under scroll capture area".into(),
         ));
     }
-    // Scale 60Hz fine scroll deltas into Win32 WM_MOUSEWHEEL delta units (120 per detent)
-    let wheel_delta = (delta_lines * 18).clamp(-1200, 1200) as i16;
+    if delta_lines == 0 {
+        return unsafe { SetCursorPos(px, py) }
+            .map_err(|e| PlatformError::CaptureFailed(e.to_string()));
+    }
+    // One 120-unit detent moves about three lines on a default Windows desktop.
+    let wheel_delta = (delta_lines * 3).clamp(-1200, 1200) as i16;
     let wparam = WPARAM(((wheel_delta as u16 as usize) << 16) & 0xFFFF_0000);
     let lparam = LPARAM((((py as i16 as u16 as isize) << 16) | (px as i16 as u16 as isize)) as isize);
     unsafe {
@@ -166,17 +157,12 @@ pub fn inject_scroll(logical_x: f32, logical_y: f32, delta_lines: i32) -> Platfo
 /// - Places `"NullShot Capture"` strictly topmost across the exact target monitor without taskbar clutter
 /// - Sets `WDA_EXCLUDEFROMCAPTURE` on recording/scroll boundary frames & HUDs so DWM excludes them from capture
 pub fn enhance_overlay_windows_for_display(display_id: Option<u32>) {
-    let own = enumerate_own_windows();
+    let own = ui_thread_windows();
     let target_mon = display_id.and_then(|id| find_monitor_by_id(id).ok());
 
     for (hwnd, title) in own {
         unsafe {
             if title == "NullShot Capture" {
-                let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-                let new_ex = (ex | WS_EX_TOOLWINDOW.0) & !WS_EX_APPWINDOW.0;
-                if new_ex != ex {
-                    SetWindowLongW(hwnd, GWL_EXSTYLE, new_ex as i32);
-                }
                 if let Some(m) = &target_mon {
                     let _ = SetWindowPos(
                         hwnd,
@@ -199,17 +185,12 @@ pub fn enhance_overlay_windows_for_display(display_id: Option<u32>) {
                     );
                 }
             } else if title == "NullShot Record Frame"
-                || title == "NullShot Record HUD"
-                || title == "NullShot Scroll HUD"
+                || title == "NullShot 录屏中"
+                || title == "NullShot 滚动截图"
             {
                 let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-                let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-                let mut new_ex = (ex | WS_EX_TOOLWINDOW.0) & !WS_EX_APPWINDOW.0;
                 if title == "NullShot Record Frame" {
-                    new_ex |= WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
-                }
-                if new_ex != ex {
-                    SetWindowLongW(hwnd, GWL_EXSTYLE, new_ex as i32);
+                    apply_hwnd_transparent(hwnd, true);
                 }
                 let _ = SetWindowPos(
                     hwnd,
@@ -225,7 +206,28 @@ pub fn enhance_overlay_windows_for_display(display_id: Option<u32>) {
     }
 }
 
+// A queued egui visibility command runs after this frame, too late for BitBlt.
+fn hide_before_capture(title: &str) {
+    if let Some(hwnd) = find_own_window_by_title(title) {
+        unsafe {
+            let disabled = BOOL(1);
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                (&disabled as *const BOOL).cast(),
+                std::mem::size_of::<BOOL>() as u32,
+            );
+            if ShowWindow(hwnd, SW_HIDE).as_bool() {
+                let _ = DwmFlush();
+                let _ = DwmFlush();
+            }
+        }
+    }
+}
+
 pub fn save_previous_front_app() {
+    hide_before_capture("NullShot Countdown");
+    hide_before_capture("NullShot");
     unsafe {
         let fg = GetForegroundWindow();
         if fg.is_invalid() {
@@ -240,12 +242,36 @@ pub fn save_previous_front_app() {
 }
 
 pub fn restore_previous_front_app() {
+    hide_before_capture("NullShot Capture");
     let raw = PREV_FOREGROUND_HWND.swap(0, Ordering::SeqCst);
     if raw != 0 {
         unsafe {
             let hwnd = HWND(raw as *mut _);
             let _ = SetForegroundWindow(hwnd);
         }
+    }
+}
+
+pub fn hide_countdown_overlay() {
+    hide_before_capture("NullShot Countdown");
+}
+
+pub fn start_file_drag(path: &std::path::Path) -> bool {
+    use windows::Win32::System::Com::IDataObject;
+    use windows::Win32::System::Ole::{DROPEFFECT_COPY, OleInitialize, OleUninitialize};
+    use windows::Win32::UI::Shell::{BHID_DataObject, IShellItem, SHCreateItemFromParsingName, SHDoDragDrop};
+
+    let normalized: PathBuf = path.components().collect();
+    let path = windows::core::HSTRING::from(normalized.as_os_str());
+    unsafe {
+        if OleInitialize(None).is_err() {
+            return false;
+        }
+        let result = SHCreateItemFromParsingName::<_, _, IShellItem>(&path, None)
+            .and_then(|item| item.BindToHandler::<_, IDataObject>(None, &BHID_DataObject))
+            .and_then(|data| SHDoDragDrop(None, &data, None, DROPEFFECT_COPY));
+        OleUninitialize();
+        result.is_ok_and(|effect| effect == DROPEFFECT_COPY)
     }
 }
 
@@ -358,77 +384,6 @@ fn apply_hwnd_transparent(hwnd: HWND, transparent: bool) {
     }
 }
 
-fn ensure_pin_watcher_running() {
-    if PIN_WATCH_THREAD_STARTED
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return;
-    }
-    std::thread::spawn(|| loop {
-        std::thread::sleep(std::time::Duration::from_millis(28));
-        let mut guard = match pin_watch_map().lock() {
-            Ok(g) => g,
-            Err(_) => continue,
-        };
-        if guard.is_empty() {
-            continue;
-        }
-        let mut cur_pt = POINT::default();
-        if unsafe { GetCursorPos(&mut cur_pt) }.is_err() {
-            continue;
-        }
-        for spec in guard.values_mut() {
-            let hwnd = HWND(spec.hwnd_raw as *mut _);
-            let mut wr = RECT::default();
-            if unsafe { GetWindowRect(hwnd, &mut wr) }.is_err() {
-                spec.pointer_state = 0;
-                continue;
-            }
-            let inside = cur_pt.x >= wr.left
-                && cur_pt.x <= wr.right
-                && cur_pt.y >= wr.top
-                && cur_pt.y <= wr.bottom;
-            if !inside {
-                spec.pointer_state = 0;
-                if !spec.currently_transparent {
-                    apply_hwnd_transparent(hwnd, true);
-                    spec.currently_transparent = true;
-                }
-                continue;
-            }
-
-            let mut client_pt = cur_pt;
-            let _ = unsafe { ScreenToClient(hwnd, &mut client_pt) };
-            let dpi = unsafe { GetDpiForWindow(hwnd) };
-            let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
-            let lx = client_pt.x as f32 / scale;
-            let ly = client_pt.y as f32 / scale;
-
-            let on_bar = spec.bar_w > 1.0
-                && spec.bar_h > 1.0
-                && lx >= spec.bar_x - 3.0
-                && lx <= spec.bar_x + spec.bar_w + 3.0
-                && ly >= spec.bar_y - 3.0
-                && ly <= spec.bar_y + spec.bar_h + 3.0;
-
-            if on_bar {
-                spec.pointer_state = 2;
-                if spec.currently_transparent {
-                    apply_hwnd_transparent(hwnd, false);
-                    spec.currently_transparent = false;
-                }
-            } else {
-                spec.pointer_state = 1;
-                if !spec.currently_transparent {
-                    apply_hwnd_transparent(hwnd, true);
-                    spec.currently_transparent = true;
-                }
-            }
-        }
-    });
-}
-
 pub fn set_pin_window_click_through_bar(
     pin_title: &str,
     click_through: bool,
@@ -437,47 +392,42 @@ pub fn set_pin_window_click_through_bar(
     bar_w: f32,
     bar_h: f32,
 ) {
-    let Some(hwnd) = find_own_window_by_title(pin_title) else {
-        if !click_through {
-            if let Ok(mut g) = pin_watch_map().lock() {
-                g.remove(pin_title);
-            }
-        }
-        return;
-    };
-
+    PIN_BARS.with_borrow_mut(|bars| bars.remove(pin_title));
+    let Some(hwnd) = find_own_window_by_title(pin_title) else { return };
     if !click_through {
-        if let Ok(mut g) = pin_watch_map().lock() {
-            g.remove(pin_title);
-        }
         apply_hwnd_transparent(hwnd, false);
         return;
     }
-
-    ensure_pin_watcher_running();
-    apply_hwnd_transparent(hwnd, true);
-    if let Ok(mut g) = pin_watch_map().lock() {
-        g.insert(
-            pin_title.to_string(),
-            ClickThroughPinSpec {
-                hwnd_raw: hwnd.0 as isize,
-                bar_x,
-                bar_y,
-                bar_w,
-                bar_h,
-                pointer_state: 0,
-                currently_transparent: true,
-            },
-        );
-    }
+    let spec = ClickThroughPinSpec { hwnd, bar_x, bar_y, bar_w, bar_h };
+    PIN_BARS.with_borrow_mut(|bars| bars.insert(pin_title.to_owned(), spec));
+    pin_window_pointer_state(pin_title);
 }
 
+// Poll from the viewport's existing repaint timer. Style changes can dispatch
+// synchronous window messages, so always make them on the owner thread.
 pub fn pin_window_pointer_state(pin_title: &str) -> u8 {
-    pin_watch_map()
-        .lock()
-        .ok()
-        .and_then(|g| g.get(pin_title).map(|s| s.pointer_state))
-        .unwrap_or(0)
+    let Some(spec) = PIN_BARS.with_borrow(|bars| bars.get(pin_title).cloned()) else { return 0 };
+    let mut point = POINT::default();
+    let mut rect = RECT::default();
+    unsafe {
+        if GetCursorPos(&mut point).is_err() || GetWindowRect(spec.hwnd, &mut rect).is_err() {
+            return 0;
+        }
+        let inside = point.x >= rect.left && point.x < rect.right
+            && point.y >= rect.top && point.y < rect.bottom;
+        if !inside || !ScreenToClient(spec.hwnd, &mut point).as_bool() {
+            apply_hwnd_transparent(spec.hwnd, true);
+            return 0;
+        }
+        let dpi = GetDpiForWindow(spec.hwnd);
+        let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
+        let x = point.x as f32 / scale - spec.bar_x;
+        let y = point.y as f32 / scale - spec.bar_y;
+        let on_bar = (-3.0..=spec.bar_w + 3.0).contains(&x)
+            && (-3.0..=spec.bar_h + 3.0).contains(&y);
+        apply_hwnd_transparent(spec.hwnd, !on_bar);
+        if on_bar { 2 } else { 1 }
+    }
 }
 
 // ── Async Non-Blocking Image Picker Above Topmost Overlay ─────────────────
@@ -528,10 +478,7 @@ pub fn pick_image_file_above_overlay(
 fn enumerate_mf_devices(is_video: bool) -> Vec<MediaDeviceInfo> {
     let mut out = Vec::new();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        if MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_err() {
-            return out;
-        }
+        let Ok(_media) = crate::recorder::MediaSession::start() else { return out };
         let mut attrs_opt: Option<IMFAttributes> = None;
         if MFCreateAttributes(&mut attrs_opt, 1).is_err() {
             return out;
@@ -555,15 +502,14 @@ fn enumerate_mf_devices(is_video: bool) -> Vec<MediaDeviceInfo> {
         let mut count: u32 = 0;
         if MFEnumDeviceSources(&attrs, &mut sources_ptr, &mut count).is_err()
             || sources_ptr.is_null()
-            || count == 0
         {
             return out;
         }
 
-        let slice = std::slice::from_raw_parts(sources_ptr, count as usize);
-        for (idx, src_opt) in slice.iter().enumerate() {
-            let Some(src) = src_opt.as_ref() else { continue };
-            let name = read_mf_string(src, &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME)
+        let slice = std::slice::from_raw_parts_mut(sources_ptr, count as usize);
+        for (idx, src_opt) in slice.iter_mut().enumerate() {
+            let Some(src) = src_opt.take() else { continue };
+            let name = read_mf_string(&src, &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME)
                 .unwrap_or_else(|| {
                     if is_video {
                         format!("Camera {}", idx + 1)
@@ -576,7 +522,7 @@ fn enumerate_mf_devices(is_video: bool) -> Vec<MediaDeviceInfo> {
             } else {
                 &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_ENDPOINT_ID
             };
-            let id = read_mf_string(src, id_key).unwrap_or_else(|| format!("mf_{idx}"));
+            let id = read_mf_string(&src, id_key).unwrap_or_else(|| format!("mf_{idx}"));
             out.push(MediaDeviceInfo {
                 id,
                 name,

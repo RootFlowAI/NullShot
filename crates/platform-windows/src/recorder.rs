@@ -17,12 +17,38 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_VERSION, MFCreateAttributes,
     MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
     MFMediaType_Video, MFSTARTUP_NOSOCKET, MFStartup, MFVideoFormat_H264, MFVideoFormat_RGB32,
-    MFVideoInterlace_Progressive,
+    MFVideoInterlace_Progressive, MFShutdown,
 };
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 use windows::core::HSTRING;
+
+pub(crate) struct MediaSession {
+    initialized_com: bool,
+}
+
+impl MediaSession {
+    pub fn start() -> PlatformResult<Self> {
+        unsafe {
+            let initialized_com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) {
+                if initialized_com { CoUninitialize(); }
+                return Err(PlatformError::RecordingFailed(format!("MFStartup failed: {e}")));
+            }
+            Ok(Self { initialized_com })
+        }
+    }
+}
+
+impl Drop for MediaSession {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = MFShutdown();
+            if self.initialized_com { CoUninitialize(); }
+        }
+    }
+}
 
 struct ActiveRecorder {
     stop_flag: Arc<AtomicBool>,
@@ -30,8 +56,7 @@ struct ActiveRecorder {
     frames_written: Arc<AtomicU64>,
     elapsed_ms: Arc<AtomicU64>,
     output_path: PathBuf,
-    worker_err: Arc<Mutex<Option<String>>>,
-    worker: Option<JoinHandle<()>>,
+    worker: JoinHandle<PlatformResult<()>>,
 }
 
 pub struct WindowsRecorder {
@@ -80,24 +105,22 @@ impl WindowsRecorder {
         }
 
         if let Some(parent) = config.output_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent)?;
         }
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let pause_flag = Arc::new(AtomicBool::new(false));
         let frames_written = Arc::new(AtomicU64::new(0));
         let elapsed_ms = Arc::new(AtomicU64::new(0));
-        let worker_err = Arc::new(Mutex::new(None));
         let out_path = config.output_path.clone();
 
         let stop_c = stop_flag.clone();
         let pause_c = pause_flag.clone();
         let frames_c = frames_written.clone();
         let elapsed_c = elapsed_ms.clone();
-        let err_c = worker_err.clone();
 
         let worker = thread::spawn(move || {
-            let res = match config.format {
+            match config.format {
                 RecordingFormat::Mp4 => run_mp4_recorder(
                     config,
                     phys_x,
@@ -122,11 +145,6 @@ impl WindowsRecorder {
                     frames_c,
                     elapsed_c,
                 ),
-            };
-            if let Err(e) = res {
-                if let Ok(mut g) = err_c.lock() {
-                    *g = Some(e.to_string());
-                }
             }
         });
 
@@ -136,8 +154,7 @@ impl WindowsRecorder {
             frames_written,
             elapsed_ms,
             output_path: out_path,
-            worker_err,
-            worker: Some(worker),
+            worker,
         });
         Ok(())
     }
@@ -169,7 +186,7 @@ impl WindowsRecorder {
     }
 
     pub fn stop(&self) -> PlatformResult<PathBuf> {
-        let mut active = {
+        let active = {
             let mut guard = self
                 .active
                 .lock()
@@ -179,13 +196,9 @@ impl WindowsRecorder {
                 .ok_or_else(|| PlatformError::RecordingFailed("No active recording".into()))?
         };
         active.stop_flag.store(true, Ordering::SeqCst);
-        if let Some(handle) = active.worker.take() {
-            let _ = handle.join();
-        }
-        if let Ok(g) = active.worker_err.lock() {
-            if let Some(msg) = g.as_ref() {
-                return Err(PlatformError::RecordingFailed(msg.clone()));
-            }
+        active.worker.join().map_err(|_| PlatformError::RecordingFailed("Recorder stopped unexpectedly".into()))??;
+        if active.frames_written.load(Ordering::Relaxed) == 0 {
+            return Err(PlatformError::RecordingFailed("No frames captured".into()));
         }
         Ok(active.output_path)
     }
@@ -205,7 +218,7 @@ impl WindowsRecorder {
         };
         if let Some(rec) = guard.as_ref() {
             RecordingStatus {
-                is_recording: true,
+                is_recording: !rec.worker.is_finished(),
                 is_paused: rec.pause_flag.load(Ordering::Relaxed),
                 elapsed_ms: rec.elapsed_ms.load(Ordering::Relaxed),
                 frames_written: rec.frames_written.load(Ordering::Relaxed),
@@ -362,9 +375,7 @@ fn run_mp4_recorder(
     elapsed_ms: Arc<AtomicU64>,
 ) -> PlatformResult<()> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)
-            .map_err(|e| PlatformError::RecordingFailed(format!("MFStartup failed: {e}")))?;
+        let _media = MediaSession::start()?;
 
         let mut attrs_opt: Option<IMFAttributes> = None;
         MFCreateAttributes(&mut attrs_opt, 1)
@@ -410,6 +421,8 @@ fn run_mp4_recorder(
         writer
             .SetInputMediaType(stream_index, &in_type, None)
             .map_err(|e| PlatformError::RecordingFailed(format!("SetInputMediaType failed: {e}")))?;
+        let audio_error = |e: windows::core::Error| PlatformError::RecordingFailed(format!("Audio: {e}"));
+        let mut audio = crate::audio::AudioTrack::create(&config, &writer).map_err(audio_error)?;
         writer
             .BeginWriting()
             .map_err(|e| PlatformError::RecordingFailed(format!("BeginWriting failed: {e}")))?;
@@ -418,53 +431,65 @@ fn run_mp4_recorder(
         let frame_interval = Duration::from_secs_f64(1.0 / fps as f64);
         let byte_len = width * height * 4;
         let mut pts_hns: i64 = 0;
+        let mut previous_tick = None;
         let mut next_tick = Instant::now();
+        let mut paused = true;
 
         while !stop_flag.load(Ordering::Relaxed) {
-            if pause_flag.load(Ordering::Relaxed) {
+            let pause_requested = pause_flag.load(Ordering::Relaxed);
+            if paused != pause_requested {
+                paused = pause_requested;
+                if paused && previous_tick.is_some() {
+                    pts_hns += frame_dur_hns;
+                }
+                previous_tick = None;
+                if let Some(track) = &mut audio {
+                    track.set_paused(paused).map_err(audio_error)?;
+                }
+            }
+            if paused {
                 thread::sleep(Duration::from_millis(25));
                 next_tick = Instant::now();
                 continue;
             }
 
-            if let Ok(mut frame) = capture_physical_rect(phys_x, phys_y, width, height, scale) {
-                apply_frame_overlays(
-                    &mut frame,
-                    phys_x,
-                    phys_y,
-                    &config.live_redactions,
-                    config.watermark_overlay.as_ref(),
-                    config.show_cursor,
-                    config.show_mouse_clicks,
-                );
-
-                if let Ok(buffer) = MFCreateMemoryBuffer(byte_len) {
-                    let mut dst_ptr: *mut u8 = std::ptr::null_mut();
-                    if buffer.Lock(&mut dst_ptr, None, None).is_ok() && !dst_ptr.is_null() {
-                        let dst = std::slice::from_raw_parts_mut(dst_ptr, byte_len as usize);
-                        // RGBA -> BGRA for MFVideoFormat_RGB32
-                        for (d, s) in dst.chunks_exact_mut(4).zip(frame.pixels.chunks_exact(4)) {
-                            d[0] = s[2];
-                            d[1] = s[1];
-                            d[2] = s[0];
-                            d[3] = 255;
-                        }
-                        let _ = buffer.Unlock();
-                        let _ = buffer.SetCurrentLength(byte_len);
-
-                        if let Ok(sample) = MFCreateSample() {
-                            let _ = sample.AddBuffer(&buffer);
-                            let _ = sample.SetSampleTime(pts_hns);
-                            let _ = sample.SetSampleDuration(frame_dur_hns);
-                            if writer.WriteSample(stream_index, &sample).is_ok() {
-                                pts_hns += frame_dur_hns;
-                                frames_written.fetch_add(1, Ordering::Relaxed);
-                                elapsed_ms.store((pts_hns / 10_000) as u64, Ordering::Relaxed);
-                            }
-                        }
-                    }
-                }
+            let tick = Instant::now();
+            if let Some(previous) = previous_tick {
+                let elapsed = tick.duration_since(previous);
+                pts_hns += (elapsed.as_nanos() / 100) as i64;
             }
+            previous_tick = Some(tick);
+            let mut frame = capture_physical_rect(phys_x, phys_y, width, height, scale)?;
+            apply_frame_overlays(
+                &mut frame,
+                phys_x,
+                phys_y,
+                &config.live_redactions,
+                config.watermark_overlay.as_ref(),
+                config.show_cursor,
+                config.show_mouse_clicks,
+            );
+
+            let failed = |e: windows::core::Error| PlatformError::RecordingFailed(e.to_string());
+            let buffer = MFCreateMemoryBuffer(byte_len).map_err(failed)?;
+            let mut dst_ptr = std::ptr::null_mut();
+            buffer.Lock(&mut dst_ptr, None, None).map_err(failed)?;
+            let dst = std::slice::from_raw_parts_mut(dst_ptr, byte_len as usize);
+            for (d, s) in dst.chunks_exact_mut(4).zip(frame.pixels.chunks_exact(4)) {
+                d.copy_from_slice(&[s[2], s[1], s[0], 255]);
+            }
+            buffer.Unlock().map_err(failed)?;
+            buffer.SetCurrentLength(byte_len).map_err(failed)?;
+            let sample = MFCreateSample().map_err(failed)?;
+            sample.AddBuffer(&buffer).map_err(failed)?;
+            sample.SetSampleTime(pts_hns).map_err(failed)?;
+            sample.SetSampleDuration(frame_dur_hns).map_err(failed)?;
+            writer.WriteSample(stream_index, &sample).map_err(failed)?;
+            if let Some(track) = &mut audio {
+                track.write_until(&writer, pts_hns).map_err(audio_error)?;
+            }
+            frames_written.fetch_add(1, Ordering::Relaxed);
+            elapsed_ms.store(((pts_hns + frame_dur_hns) / 10_000) as u64, Ordering::Relaxed);
 
             next_tick += frame_interval;
             let now = Instant::now();
@@ -475,7 +500,11 @@ fn run_mp4_recorder(
             }
         }
 
-        let _ = writer.Finalize();
+        if let Some(mut track) = audio {
+            let end = if paused { pts_hns } else { pts_hns + frame_dur_hns };
+            track.write_until(&writer, end).map_err(audio_error)?;
+        }
+        writer.Finalize().map_err(|e| PlatformError::RecordingFailed(format!("Finalize failed: {e}")))?;
         Ok(())
     }
 }
@@ -511,8 +540,8 @@ fn run_gif_recorder(
         .map_err(|e| PlatformError::RecordingFailed(format!("GIF repeat failed: {e}")))?;
 
     let frame_interval = Duration::from_secs_f64(1.0 / fps as f64);
-    let delay_cs = ((100.0 / fps as f32).round() as u16).max(4);
-    let mut total_ms: u64 = 0;
+    let mut total_cs = 0;
+    let mut count = 0u64;
     let mut next_tick = Instant::now();
 
     while !stop_flag.load(Ordering::Relaxed) {
@@ -522,41 +551,41 @@ fn run_gif_recorder(
             continue;
         }
 
-        if let Ok(mut frame) = capture_physical_rect(phys_x, phys_y, width, height, scale) {
-            apply_frame_overlays(
-                &mut frame,
-                phys_x,
-                phys_y,
-                &config.live_redactions,
-                config.watermark_overlay.as_ref(),
-                config.show_cursor,
-                config.show_mouse_clicks,
-            );
+        let mut frame = capture_physical_rect(phys_x, phys_y, width, height, scale)?;
+        apply_frame_overlays(
+            &mut frame,
+            phys_x,
+            phys_y,
+            &config.live_redactions,
+            config.watermark_overlay.as_ref(),
+            config.show_cursor,
+            config.show_mouse_clicks,
+        );
 
-            let mut buf = if out_w as u32 == width && out_h as u32 == height {
-                frame.pixels
-            } else {
-                let mut resized = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
-                for y in 0..out_h as u32 {
-                    let sy = ((y as f32 / ratio) as u32).min(height - 1);
-                    for x in 0..out_w as u32 {
-                        let sx = ((x as f32 / ratio) as u32).min(width - 1);
-                        let p = frame.get_pixel(sx, sy);
-                        let di = ((y as usize) * (out_w as usize) + (x as usize)) * 4;
-                        resized[di..di + 4].copy_from_slice(&p);
-                    }
+        let mut buf = if out_w as u32 == width && out_h as u32 == height {
+            frame.pixels
+        } else {
+            let mut resized = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+            for y in 0..out_h as u32 {
+                let sy = ((y as f32 / ratio) as u32).min(height - 1);
+                for x in 0..out_w as u32 {
+                    let sx = ((x as f32 / ratio) as u32).min(width - 1);
+                    let p = frame.get_pixel(sx, sy);
+                    let di = ((y as usize) * (out_w as usize) + (x as usize)) * 4;
+                    resized[di..di + 4].copy_from_slice(&p);
                 }
-                resized
-            };
-
-            let mut gf = gif::Frame::from_rgba_speed(out_w, out_h, &mut buf, 10);
-            gf.delay = delay_cs;
-            if encoder.write_frame(&gf).is_ok() {
-                total_ms += (delay_cs as u64) * 10;
-                frames_written.fetch_add(1, Ordering::Relaxed);
-                elapsed_ms.store(total_ms, Ordering::Relaxed);
             }
-        }
+            resized
+        };
+
+        let mut gf = gif::Frame::from_rgba_speed(out_w, out_h, &mut buf, 10);
+        count += 1;
+        let next_cs = (count * 100 + fps as u64 / 2) / fps as u64;
+        gf.delay = (next_cs - total_cs) as u16;
+        encoder.write_frame(&gf).map_err(|e| PlatformError::RecordingFailed(e.to_string()))?;
+        total_cs = next_cs;
+        frames_written.store(count, Ordering::Relaxed);
+        elapsed_ms.store(total_cs * 10, Ordering::Relaxed);
 
         next_tick += frame_interval;
         let now = Instant::now();
@@ -567,5 +596,6 @@ fn run_gif_recorder(
         }
     }
 
+    encoder.into_inner()?;
     Ok(())
 }

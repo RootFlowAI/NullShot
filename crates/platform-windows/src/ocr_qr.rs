@@ -13,6 +13,15 @@ fn create_ocr_engine() -> PlatformResult<OcrEngine> {
     unsafe {
         let _ = RoInitialize(RO_INIT_MULTITHREADED);
     }
+    // The profile can prefer English even on Chinese Windows. The Chinese
+    // recognizer supports both scripts, while English misreads Chinese glyphs.
+    if crate::detect_windows_ui_lang() == "zh" {
+        if let Ok(lang) = Language::CreateLanguage(&HSTRING::from("zh-CN")) {
+            if let Ok(engine) = OcrEngine::TryCreateFromLanguage(&lang) {
+                return Ok(engine);
+            }
+        }
+    }
     if let Ok(engine) = OcrEngine::TryCreateFromUserProfileLanguages() {
         return Ok(engine);
     }
@@ -79,8 +88,51 @@ pub fn recognize_text(image: &RgbaImage) -> PlatformResult<Vec<OcrTextBlock>> {
     )
     .map_err(|e| PlatformError::OcrFailed(format!("SoftwareBitmap creation failed: {e}")))?;
 
+    let mut blocks = recognize_bitmap(&engine, &bitmap, image, scale_down)?;
+    // Chinese OCR sometimes omits digits next to a dot. Keep the complete
+    // line and its matching UTF-16 spans together when using the second pass.
+    if blocks.iter().any(|b| numeric_line(&b.text))
+        && let Ok(lang) = engine.RecognizerLanguage().and_then(|l| l.LanguageTag())
+        && lang.to_string().starts_with("zh")
+        && let Ok(en) = Language::CreateLanguage(&HSTRING::from("en-US"))
+            .and_then(|l| OcrEngine::TryCreateFromLanguage(&l))
+        && let Ok(alternatives) = recognize_bitmap(&en, &bitmap, image, scale_down)
+    {
+        for block in blocks.iter_mut().filter(|b| numeric_line(&b.text)) {
+            let digits = |s: &str| s.bytes().filter(u8::is_ascii_digit).count();
+            for alt in &alternatives {
+                let overlap = block.rect.intersect(alt.rect);
+                if overlap.height * 2 >= block.rect.height.max(alt.rect.height)
+                    && overlap.width * 2 >= block.rect.width.max(alt.rect.width)
+                    && numeric_line(&alt.text)
+                    && digits(&alt.text) > digits(&block.text)
+                {
+                    *block = alt.clone();
+                }
+            }
+        }
+    }
+    // QR finder patterns can look like Chinese characters to WinRT.
+    if blocks.iter().any(|b| b.text.contains('回')) {
+        let codes = detect_barcodes(image)?;
+        blocks.retain(|b| !codes.iter().any(|c| c.rect.intersect(b.rect) == b.rect));
+    }
+    Ok(blocks)
+}
+
+fn numeric_line(text: &str) -> bool {
+    text.contains('.') && text.bytes().any(|c| c.is_ascii_digit())
+        && text.is_ascii() && !text.bytes().any(|c| c.is_ascii_alphabetic())
+}
+
+fn recognize_bitmap(
+    engine: &OcrEngine,
+    bitmap: &SoftwareBitmap,
+    image: &RgbaImage,
+    scale_down: f32,
+) -> PlatformResult<Vec<OcrTextBlock>> {
     let async_op = engine
-        .RecognizeAsync(&bitmap)
+        .RecognizeAsync(bitmap)
         .map_err(|e| PlatformError::OcrFailed(format!("RecognizeAsync failed: {e}")))?;
     let result = async_op
         .join()
@@ -102,12 +154,22 @@ pub fn recognize_text(image: &RgbaImage) -> PlatformResult<Vec<OcrTextBlock>> {
 
         for word in words {
             let Ok(wtext_h) = word.Text() else { continue };
-            let wtext = wtext_h.to_string();
+            let wtext = wtext_h.to_string().replace('．', ".");
             if wtext.is_empty() {
                 continue;
             }
             let first_ascii = wtext.chars().next().is_some_and(|c| c.is_ascii());
-            if !line_text.is_empty() && (prev_was_ascii || first_ascii) {
+            // WinRT often splits an IP address or email at each separator.
+            // Join the fragments before computing UTF-16 offsets for redaction.
+            let separator = ['.', '@', '_'];
+            let adjacent = word.BoundingRect().is_ok_and(|b| {
+                let line_height = (b.Height * inv_scale).max(union_rect.height as f32);
+                b.X * inv_scale - union_rect.right() as f32 <= line_height * 0.4
+            });
+            if !line_text.is_empty()
+                && (prev_was_ascii || first_ascii)
+                && !(adjacent && (line_text.ends_with(separator) || wtext.starts_with(separator)))
+            {
                 line_text.push(' ');
             }
             let start_utf16 = line_text.encode_utf16().count();

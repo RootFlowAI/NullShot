@@ -139,7 +139,6 @@ impl ScrollStitcher {
             frame,
             roi_top,
             roi_bottom,
-            self.config.min_scroll_delta_px,
         ) else {
             return StitchEvent::IgnoredLowConfidence { best_score: 0.0 };
         };
@@ -419,7 +418,6 @@ fn estimate_vertical_shift(
     curr: &RgbaImage,
     roi_top: u32,
     roi_bottom: u32,
-    min_dy: u32,
 ) -> Option<(u32, f32)> {
     let step_x = ((prev.width / 180).max(1)) as usize;
     let (prev_luma, w, h) = extract_luma_roi(prev, roi_top, roi_bottom, step_x);
@@ -432,38 +430,30 @@ fn estimate_vertical_shift(
     // Max displacement keeps at least 15% overlap (or 16px) to verify alignment reliably.
     let min_overlap = (h / 7).max(16).min(h - 1);
     let max_dy = h.saturating_sub(min_overlap);
-    let min_dy = (min_dy as usize).min(max_dy);
-    if max_dy < min_dy {
-        return None;
-    }
-
-    // Coarse search (step 3 rows, subsampled vertically)
-    let coarse_step = 3usize;
-    let mut best_dy = min_dy;
+    // Test every displacement, including sub-threshold motion. Skipping even
+    // one pixel can make a repeated row farther down win over the true match.
+    // Subsample the overlap instead to keep the work per candidate bounded.
+    let mut best_dy = 0;
     let mut best_score = -1.0f32;
 
-    let mut dy = min_dy;
-    while dy <= max_dy {
+    for dy in 0..=max_dy {
         let overlap = h - dy;
-        let band_h = overlap.min(h / 2).max(12);
-        // Compare bottom part of overlap in prev (rows `dy..dy+band_h`) with top of curr (`0..band_h`)
-        let score = band_similarity(&prev_luma, &curr_luma, w, dy, 0, band_h, 2);
+        let step = overlap.div_ceil(64);
+        let score = band_similarity(&prev_luma, &curr_luma, w, dy, 0, overlap, step);
         if score > best_score {
             best_score = score;
             best_dy = dy;
         }
-        dy += coarse_step;
     }
 
     // Fine search (+/- 4 pixels at exact 1px resolution across full overlap)
-    let fine_lo = best_dy.saturating_sub(4).max(min_dy);
+    let fine_lo = best_dy.saturating_sub(4);
     let fine_hi = (best_dy + 4).min(max_dy);
     let mut refined_dy = best_dy;
     let mut refined_score = -1.0f32;
     for candidate in fine_lo..=fine_hi {
         let overlap = h - candidate;
-        let band_h = overlap.min(240);
-        let score = band_similarity(&prev_luma, &curr_luma, w, candidate, 0, band_h, 1);
+        let score = band_similarity(&prev_luma, &curr_luma, w, candidate, 0, overlap, 1);
         if score > refined_score {
             refined_score = score;
             refined_dy = candidate;

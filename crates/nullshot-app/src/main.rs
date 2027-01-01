@@ -30,25 +30,13 @@ fn build_platform() -> Arc<dyn PlatformBackend> {
 
 #[cfg(target_os = "windows")]
 fn build_windows_app_icon() -> Option<egui::IconData> {
-    const SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-      <rect x="4" y="4" width="56" height="56" rx="14" fill="#0A84FF"/>
-      <rect x="14" y="14" width="36" height="36" rx="8" fill="none" stroke="#FFFFFF" stroke-width="4.2"/>
-      <rect x="22" y="22" width="20" height="20" rx="4" fill="#FFFFFF"/>
-    </svg>"##;
-    let size = 64u32;
-    let opts = resvg::usvg::Options::default();
-    let resolvers = resvg::usvg::Resolvers::default();
-    let tree = resvg::usvg::Tree::from_str(SVG, &opts, &resolvers).ok()?;
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(size, size)?;
-    resvg::render(
-        &tree,
-        resvg::tiny_skia::Transform::identity(),
-        &mut pixmap.as_mut(),
-    );
+    let icon = image::load_from_memory(include_bytes!("../../../assets/AppIcon-windows.png"))
+        .ok()?
+        .into_rgba8();
     Some(egui::IconData {
-        rgba: pixmap.take(),
-        width: size,
-        height: size,
+        width: icon.width(),
+        height: icon.height(),
+        rgba: icon.into_raw(),
     })
 }
 

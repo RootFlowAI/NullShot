@@ -393,6 +393,15 @@ typedef NS_ENUM(NSInteger, NullShotBtnIcon) {
 - (void)drawVectorIcon:(NullShotBtnIcon)icon inRect:(NSRect)r color:(NSColor *)col {
     if (icon == NullShotBtnIconNone) return;
     CGFloat cx = NSMidX(r), cy = NSMidY(r);
+    [NSGraphicsContext saveGraphicsState];
+    // NSButton is flipped (+Y downward) by default in AppKit, while all vector icon paths
+    // below use standard +Y upward math; mirror vertically around `cy` when flipped.
+    if (self.isFlipped) {
+        NSAffineTransform *flip = [NSAffineTransform transform];
+        [flip translateXBy:0.0 yBy:2.0 * cy];
+        [flip scaleXBy:1.0 yBy:-1.0];
+        [flip concat];
+    }
     [col setStroke];
     [col setFill];
     NSBezierPath *p = [NSBezierPath bezierPath];
@@ -525,6 +534,7 @@ typedef NS_ENUM(NSInteger, NullShotBtnIcon) {
         }
         default: break;
     }
+    [NSGraphicsContext restoreGraphicsState];
 }
 
 - (void)drawRect:(NSRect)dirtyRect {

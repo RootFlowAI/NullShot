@@ -38,7 +38,8 @@ pub enum StitchEvent {
     ReachedLimit,
 }
 
-/// Real-time vertical scrolling capture stitcher with automatic sticky header/footer exclusion.
+/// Real-time vertical scrolling capture stitcher with automatic sticky header/footer exclusion,
+/// left/right stationary sidebar masking, and hover-tooltip immunity.
 pub struct ScrollStitcher {
     config: StitchConfig,
     width: u32,
@@ -100,40 +101,60 @@ impl ScrollStitcher {
 
         // Fast global check: did anything move at all?
         let global_mad = frame_mad(&self.last_frame, frame, 0, self.frame_height);
-        if global_mad < self.config.sticky_mad_threshold {
+        if global_mad < self.config.sticky_mad_threshold * 0.6 {
             return StitchEvent::NoMovement;
         }
 
-        // Detect sticky header and sticky footer on the first real scroll transition.
-        if !self.sticky_detected {
-            let (top, bottom) = detect_sticky_bars(
+        // Determine candidate sticky insets BEFORE locking.
+        // Crucially, NEVER lock `sticky_detected = true` on a transient hover tooltip / cursor blink
+        // before an actual vertical scroll (`dy >= min_scroll_delta_px`) is verified!
+        let min_usable_roi = (self.frame_height / 5).max(32).min(self.frame_height);
+        let (cand_top, cand_bottom) = if !self.sticky_detected {
+            let (t, b) = detect_sticky_bars(
                 &self.last_frame,
                 frame,
                 self.config.sticky_mad_threshold,
             );
-            // Only lock sticky bars if they leave a usable scrollable ROI (>= 25% of height).
-            if top + bottom + (self.frame_height / 4).max(16) < self.frame_height {
-                self.sticky_top = top;
-                self.sticky_bottom = bottom;
-                let row_bytes = (self.width as usize) * 4;
-                self.header_pixels =
-                    self.last_frame.pixels[0..(top as usize) * row_bytes].to_vec();
-                let body_start = (top as usize) * row_bytes;
-                let body_end = ((self.frame_height - bottom) as usize) * row_bytes;
-                self.body_pixels = self.last_frame.pixels[body_start..body_end].to_vec();
-                self.body_height = self.frame_height - top - bottom;
+            if t + b + min_usable_roi <= self.frame_height {
+                (t, b)
+            } else {
+                // Most of the viewport didn't move (e.g. only a tiny tooltip/button hovered).
+                // Keep full ROI for shift verification, and do NOT lock sticky bars yet!
+                (0, 0)
             }
-            self.sticky_detected = true;
-        }
+        } else {
+            (self.sticky_top, self.sticky_bottom)
+        };
 
-        let roi_top = self.sticky_top;
-        let roi_bottom = self.frame_height.saturating_sub(self.sticky_bottom);
-        let roi_h = roi_bottom.saturating_sub(roi_top);
+        let mut roi_top = cand_top;
+        let mut roi_bottom = self.frame_height.saturating_sub(cand_bottom);
+        let mut roi_h = roi_bottom.saturating_sub(roi_top);
         if roi_h < 16 {
             return StitchEvent::IgnoredLowConfidence { best_score: 0.0 };
         }
 
-        // Estimate vertical scroll displacement `dy` (content moved UP by `dy` pixels).
+        // If sticky bars were already locked with `sticky_bottom == 0`, detect any late-appearing
+        // textured sticky pagination/toolbar footer and exclude it BEFORE estimating shift so it
+        // never corrupts the seam check or gets stamped repeatedly into the body!
+        let mut newly_promoted_footer = 0u32;
+        if self.sticky_detected && self.sticky_bottom == 0 {
+            let (_, det_b) = detect_sticky_bars(
+                &self.last_frame,
+                frame,
+                self.config.sticky_mad_threshold,
+            );
+            if det_b >= 12
+                && self.sticky_top + det_b + min_usable_roi <= self.frame_height
+                && has_textured_footer(frame, det_b)
+            {
+                newly_promoted_footer = det_b;
+                roi_bottom = self.frame_height.saturating_sub(newly_promoted_footer);
+                roi_h = roi_bottom.saturating_sub(roi_top);
+            }
+        }
+
+        // Estimate vertical scroll displacement `dy` (content moved UP by `dy` pixels)
+        // focusing strictly on horizontally active scrolling columns (excluding stationary sidebars!).
         let Some((dy, score)) = estimate_vertical_shift(
             &self.last_frame,
             frame,
@@ -150,6 +171,34 @@ impl ScrollStitcher {
         if dy < self.config.min_scroll_delta_px {
             return StitchEvent::NoMovement;
         }
+
+        // Genuine scroll verified! Now commit sticky insets if this is the first real scroll.
+        if !self.sticky_detected {
+            let row_bytes = (self.width as usize) * 4;
+            if cand_top + cand_bottom + min_usable_roi <= self.frame_height {
+                self.sticky_top = cand_top;
+                self.sticky_bottom = cand_bottom;
+                self.header_pixels =
+                    self.last_frame.pixels[0..(cand_top as usize) * row_bytes].to_vec();
+                let body_start = (cand_top as usize) * row_bytes;
+                let body_end = ((self.frame_height - cand_bottom) as usize) * row_bytes;
+                self.body_pixels = self.last_frame.pixels[body_start..body_end].to_vec();
+                self.body_height = self.frame_height - cand_top - cand_bottom;
+            }
+            self.sticky_detected = true;
+            roi_top = self.sticky_top;
+            roi_bottom = self.frame_height.saturating_sub(self.sticky_bottom);
+            roi_h = roi_bottom.saturating_sub(roi_top);
+        } else if newly_promoted_footer > 0 {
+            let row_bytes = (self.width as usize) * 4;
+            let trim_rows = newly_promoted_footer.min(self.body_height.saturating_sub(1));
+            self.body_height -= trim_rows;
+            self.body_pixels.truncate((self.body_height as usize) * row_bytes);
+            self.sticky_bottom = newly_promoted_footer;
+            roi_bottom = self.frame_height.saturating_sub(self.sticky_bottom);
+            roi_h = roi_bottom.saturating_sub(roi_top);
+        }
+        let _ = roi_top;
 
         let remaining_cap = self.config.max_total_height.saturating_sub(self.current_height());
         let append_rows = dy.min(roi_h).min(remaining_cap);
@@ -222,6 +271,33 @@ fn row_mad(a: &RgbaImage, b: &RgbaImage, y: u32, step_x: usize) -> f32 {
     }
 }
 
+/// Trimmed row MAD that discards the top 9% most-changed columns on the row.
+/// This makes sticky header/footer detection immune to compact mouse hover tooltips (e.g. "SunBrowser"),
+/// cursors, thin scrollbars, or live status badges covering a small portion of a stationary bar,
+/// while still reacting accurately even on sparse scrolling text lines.
+fn row_trimmed_mad(a: &RgbaImage, b: &RgbaImage, y: u32, step_x: usize) -> f32 {
+    let stride = (a.width as usize) * 4;
+    let base = (y as usize) * stride;
+    let est_cols = (a.width as usize).div_ceil(step_x);
+    let mut diffs = Vec::with_capacity(est_cols);
+    let mut x = 0usize;
+    while x < a.width as usize {
+        let idx = base + x * 4;
+        let d = (a.pixels[idx] as i32 - b.pixels[idx] as i32).unsigned_abs()
+            + (a.pixels[idx + 1] as i32 - b.pixels[idx + 1] as i32).unsigned_abs()
+            + (a.pixels[idx + 2] as i32 - b.pixels[idx + 2] as i32).unsigned_abs();
+        diffs.push(d as u16);
+        x += step_x;
+    }
+    if diffs.is_empty() {
+        return 0.0;
+    }
+    diffs.sort_unstable();
+    let keep = ((diffs.len() * 91) / 100).max(1);
+    let sum: u64 = diffs[..keep].iter().map(|&v| v as u64).sum();
+    (sum as f32) / (keep as f32 * 3.0)
+}
+
 fn frame_mad(a: &RgbaImage, b: &RgbaImage, y_start: u32, y_end: u32) -> f32 {
     let step_x = ((a.width / 160).max(1)) as usize;
     let step_y = ((y_end - y_start) / 96).max(1);
@@ -264,6 +340,20 @@ fn row_horizontal_variance(img: &RgbaImage, y: u32, step_x: usize) -> f32 {
     (sum_sq / n - mean * mean).max(0.0) as f32
 }
 
+fn has_textured_footer(img: &RgbaImage, footer_h: u32) -> bool {
+    let step_x = ((img.width / 160).max(1)) as usize;
+    let start = img.height.saturating_sub(footer_h);
+    let step_y = (footer_h / 16).max(1);
+    let mut y = start;
+    while y < img.height {
+        if row_horizontal_variance(img, y, step_x) >= 4.0 {
+            return true;
+        }
+        y += step_y;
+    }
+    false
+}
+
 fn row_median_color(img: &RgbaImage, y: u32) -> [u8; 4] {
     let mut rs = [0u8; 7];
     let mut gs = [0u8; 7];
@@ -283,10 +373,12 @@ fn row_median_color(img: &RgbaImage, y: u32) -> [u8; 4] {
 
 fn detect_sticky_bars(prev: &RgbaImage, curr: &RgbaImage, threshold: f32) -> (u32, u32) {
     let step_x = ((prev.width / 200).max(1)) as usize;
-    let max_bar = prev.height / 3;
+    // Allow tall SaaS dashboard headers (up to 60% of viewport) and sticky pagination footers (up to 40%)
+    let max_top = (prev.height * 60) / 100;
+    let max_bottom = (prev.height * 40) / 100;
 
     let mut top = 0u32;
-    while top < max_bar && row_mad(prev, curr, top, step_x) <= threshold {
+    while top < max_top && row_trimmed_mad(prev, curr, top, step_x) <= threshold {
         top += 1;
     }
     if top > 0 && top < prev.height {
@@ -307,8 +399,8 @@ fn detect_sticky_bars(prev: &RgbaImage, curr: &RgbaImage, threshold: f32) -> (u3
     }
 
     let mut bottom = 0u32;
-    while bottom < max_bar
-        && row_mad(prev, curr, prev.height - 1 - bottom, step_x) <= threshold
+    while bottom < max_bottom
+        && row_trimmed_mad(prev, curr, prev.height - 1 - bottom, step_x) <= threshold
     {
         bottom += 1;
     }
@@ -333,25 +425,76 @@ fn detect_sticky_bars(prev: &RgbaImage, curr: &RgbaImage, threshold: f32) -> (u3
     (top, bottom)
 }
 
-/// Extracts subsampled luma rows for fast coarse-to-fine NCC matching.
-fn extract_luma_roi(img: &RgbaImage, roi_top: u32, roi_bottom: u32, step_x: usize) -> (Vec<f32>, usize, usize) {
+/// Extracts subsampled luma rows for fast coarse-to-fine NCC matching, restricting columns
+/// to the active scrolling horizontal columns whenever a stationary left/right sidebar is present.
+fn extract_active_luma_roi(
+    prev: &RgbaImage,
+    curr: &RgbaImage,
+    roi_top: u32,
+    roi_bottom: u32,
+    step_x: usize,
+) -> (Vec<f32>, Vec<f32>, usize, usize) {
     let h = (roi_bottom - roi_top) as usize;
-    let w = (img.width as usize).div_ceil(step_x);
-    let mut buf = Vec::with_capacity(w * h);
-    let stride = (img.width as usize) * 4;
+    let total_cols = (prev.width as usize).div_ceil(step_x);
+    let stride = (prev.width as usize) * 4;
+
+    // Identify columns that actually changed vertically inside the ROI so stationary
+    // left/right sidebars (e.g. dashboard nav panels) do not bias shift estimation toward dy = 0!
+    let sample_step_y = (h / 48).max(1);
+    let mut active_x: Vec<usize> = Vec::with_capacity(total_cols);
+    let mut col_x = 0usize;
+    while col_x < prev.width as usize {
+        let mut diff_sum = 0u64;
+        let mut samples = 0u64;
+        let mut dy = 0usize;
+        while dy < h {
+            let idx = ((roi_top as usize + dy) * stride) + col_x * 4;
+            let d = (prev.pixels[idx] as i32 - curr.pixels[idx] as i32).unsigned_abs()
+                + (prev.pixels[idx + 1] as i32 - curr.pixels[idx + 1] as i32).unsigned_abs()
+                + (prev.pixels[idx + 2] as i32 - curr.pixels[idx + 2] as i32).unsigned_abs();
+            diff_sum += d as u64;
+            samples += 3;
+            dy += sample_step_y;
+        }
+        let col_mad = if samples > 0 {
+            diff_sum as f32 / samples as f32
+        } else {
+            0.0
+        };
+        if col_mad > 1.2 {
+            active_x.push(col_x);
+        }
+        col_x += step_x;
+    }
+
+    // Use the active scrolling columns when they represent a clear scrolling pane (>= 15% of width);
+    // otherwise fall back to full width (e.g. very subtle or uniform motion).
+    let use_cols: Vec<usize> = if active_x.len() * 100 >= total_cols * 15
+        && active_x.len() * 100 <= total_cols * 95
+    {
+        active_x
+    } else {
+        (0..prev.width as usize).step_by(step_x).collect()
+    };
+
+    let w = use_cols.len();
+    let mut prev_buf = Vec::with_capacity(w * h);
+    let mut curr_buf = Vec::with_capacity(w * h);
     for y in roi_top..roi_bottom {
         let row_base = (y as usize) * stride;
-        let mut x = 0usize;
-        while x < img.width as usize {
+        for &x in &use_cols {
             let idx = row_base + x * 4;
-            let luma = 0.299 * img.pixels[idx] as f32
-                + 0.587 * img.pixels[idx + 1] as f32
-                + 0.114 * img.pixels[idx + 2] as f32;
-            buf.push(luma);
-            x += step_x;
+            let lp = 0.299 * prev.pixels[idx] as f32
+                + 0.587 * prev.pixels[idx + 1] as f32
+                + 0.114 * prev.pixels[idx + 2] as f32;
+            let lc = 0.299 * curr.pixels[idx] as f32
+                + 0.587 * curr.pixels[idx + 1] as f32
+                + 0.114 * curr.pixels[idx + 2] as f32;
+            prev_buf.push(lp);
+            curr_buf.push(lc);
         }
     }
-    (buf, w, h)
+    (prev_buf, curr_buf, w, h)
 }
 
 /// Computes normalized cross-correlation (and exact-match fallback for flat regions)
@@ -413,6 +556,40 @@ fn band_similarity(
     (0.75 * ncc + 0.25 * mad_score) as f32
 }
 
+/// Checks continuity right across the splice seam (where `curr` will be appended below `prev`).
+fn seam_is_consistent(
+    prev: &[f32],
+    curr: &[f32],
+    w: usize,
+    h: usize,
+    dy: usize,
+) -> bool {
+    let overlap = h.saturating_sub(dy);
+    if overlap < 8 {
+        return false;
+    }
+    let seam_h = overlap.min(48).max(8);
+    let prev_y = h - seam_h;
+    let curr_y = overlap - seam_h;
+
+    let mut mad_sum = 0.0f64;
+    let mut n = 0.0f64;
+    for r in 0..seam_h {
+        let oa = (prev_y + r) * w;
+        let ob = (curr_y + r) * w;
+        for x in 0..w {
+            mad_sum += (prev[oa + x] as f64 - curr[ob + x] as f64).abs();
+            n += 1.0;
+        }
+    }
+    let seam_mad = if n > 0.0 { mad_sum / n } else { 255.0 };
+    if seam_mad <= 4.0 {
+        return true;
+    }
+    let seam_score = band_similarity(prev, curr, w, prev_y, curr_y, seam_h, 1);
+    seam_score >= 0.70
+}
+
 fn estimate_vertical_shift(
     prev: &RgbaImage,
     curr: &RgbaImage,
@@ -420,19 +597,16 @@ fn estimate_vertical_shift(
     roi_bottom: u32,
 ) -> Option<(u32, f32)> {
     let step_x = ((prev.width / 180).max(1)) as usize;
-    let (prev_luma, w, h) = extract_luma_roi(prev, roi_top, roi_bottom, step_x);
-    let (curr_luma, _, _) = extract_luma_roi(curr, roi_top, roi_bottom, step_x);
+    let (prev_luma, curr_luma, w, h) =
+        extract_active_luma_roi(prev, curr, roi_top, roi_bottom, step_x);
 
-    if h < 20 {
+    if h < 20 || w < 4 {
         return None;
     }
 
     // Max displacement keeps at least 15% overlap (or 16px) to verify alignment reliably.
     let min_overlap = (h / 7).max(16).min(h - 1);
     let max_dy = h.saturating_sub(min_overlap);
-    // Test every displacement, including sub-threshold motion. Skipping even
-    // one pixel can make a repeated row farther down win over the true match.
-    // Subsample the overlap instead to keep the work per candidate bounded.
     let mut best_dy = 0;
     let mut best_score = -1.0f32;
 
@@ -458,6 +632,10 @@ fn estimate_vertical_shift(
             refined_score = score;
             refined_dy = candidate;
         }
+    }
+
+    if refined_dy > 0 && !seam_is_consistent(&prev_luma, &curr_luma, w, h, refined_dy) {
+        return Some((refined_dy as u32, (refined_score * 0.6).min(0.65)));
     }
 
     Some((refined_dy as u32, refined_score))
@@ -561,5 +739,179 @@ mod tests {
                 y
             );
         }
+    }
+
+    #[test]
+    fn stitches_saas_dashboard_with_tall_header_left_sidebar_sticky_footer_and_hover_tooltip() {
+        // Reproduces New-API-style SaaS dashboard:
+        // - 45% tall stationary top header (navbar + KPI cards + filter toolbar, exceeding 33%!)
+        // - 20% stationary left navigation sidebar
+        // - 48px sticky bottom pagination footer with distinct accent badge
+        // - Transient hover tooltip ("SunBrowser") over the footer BEFORE and DURING initial scroll!
+        let width = 400u32;
+        let viewport_h = 300u32;
+        let header_h = 135u32; // 45% of viewport height!
+        let footer_h = 44u32;
+        let sidebar_w = 80u32; // 20% stationary left sidebar!
+        let body_h = viewport_h - header_h - footer_h; // 121px scrollable middle pane
+
+        let page = make_synthetic_long_page(width, 900);
+        let render_dash = |scroll_y: u32, with_tooltip: bool| -> RgbaImage {
+            let mut frame = RgbaImage::from_solid(width, viewport_h, [250, 251, 254, 255]);
+            // Stationary top dashboard header (distinct structured pattern ending with a bottom divider)
+            for y in 0..header_h {
+                for x in 0..width {
+                    let v = if y < 24 {
+                        236
+                    } else if y == header_h - 1 || y % 36 < 2 {
+                        215
+                    } else {
+                        246
+                    };
+                    frame.set_pixel(x, y, [v, v + 1, v + 3, 255]);
+                }
+            }
+            // Scrollable right-side card grid
+            for dy in 0..body_h {
+                for x in sidebar_w..width {
+                    frame.set_pixel(x, header_h + dy, page.get_pixel(x, scroll_y + dy));
+                }
+            }
+            // Stationary left sidebar
+            for y in header_h..(viewport_h - footer_h) {
+                for x in 0..sidebar_w {
+                    let accent = if (y / 18) % 2 == 0 && x > 10 && x < 60 { 224 } else { 244 };
+                    frame.set_pixel(x, y, [accent, accent + 2, 248, 255]);
+                }
+            }
+            // Sticky bottom pagination bar with distinctive blue page-1 circle marker [16, 120, 240]
+            for y in (viewport_h - footer_h)..viewport_h {
+                for x in 0..width {
+                    let col = if y == viewport_h - footer_h {
+                        [210, 214, 224, 255]
+                    } else if x >= 330 && x <= 350 && y >= viewport_h - 30 && y <= viewport_h - 14 {
+                        [16, 120, 240, 255]
+                    } else {
+                        [242, 244, 248, 255]
+                    };
+                    frame.set_pixel(x, y, col);
+                }
+            }
+            // Hover tooltip (~6.5% width, like "SunBrowser") floating over the sticky bottom bar
+            if with_tooltip {
+                for y in (viewport_h - footer_h + 4)..(viewport_h - 10) {
+                    for x in 286..312 {
+                        frame.set_pixel(x, y, [40, 42, 48, 255]);
+                    }
+                }
+            }
+            frame
+        };
+
+        let f0 = render_dash(0, false);
+        // Frame 1: user hasn't scrolled yet, ONLY hovered mouse -> tooltip appears!
+        let f_hover_only = render_dash(0, true);
+        // Slow manual scrolling frames (14px lands inside textured band so row 0 changes cleanly)
+        let f1 = render_dash(14, true);
+        let f2 = render_dash(38, false);
+        let f3 = render_dash(66, false);
+        let f4 = render_dash(100, false);
+        let f5 = render_dash(138, false);
+
+        let mut stitcher = ScrollStitcher::new(f0, StitchConfig::default());
+
+        // Hover-only frame BEFORE scrolling MUST NOT lock broken sticky_insets=(0,0) or append!
+        let ev_hover = stitcher.push_frame(&f_hover_only);
+        assert!(
+            matches!(ev_hover, StitchEvent::NoMovement | StitchEvent::IgnoredLowConfidence { .. }),
+            "hover-only frame must not append, got {:?}",
+            ev_hover
+        );
+
+        let e1 = stitcher.push_frame(&f1);
+        let e2 = stitcher.push_frame(&f2);
+        let e3 = stitcher.push_frame(&f3);
+        let e4 = stitcher.push_frame(&f4);
+        let e5 = stitcher.push_frame(&f5);
+
+        assert!(matches!(e1, StitchEvent::Appended { delta_y: 14, .. }), "e1={:?}", e1);
+        assert!(matches!(e2, StitchEvent::Appended { delta_y: 24, .. }), "e2={:?}", e2);
+        assert!(matches!(e3, StitchEvent::Appended { delta_y: 28, .. }), "e3={:?}", e3);
+        assert!(matches!(e4, StitchEvent::Appended { delta_y: 34, .. }), "e4={:?}", e4);
+        assert!(matches!(e5, StitchEvent::Appended { delta_y: 38, .. }), "e5={:?}", e5);
+
+        let (st, sb) = stitcher.sticky_insets();
+        assert_eq!(st, header_h, "tall 45% dashboard header must be detected");
+        assert_eq!(sb, footer_h, "sticky bottom pagination bar must be detected despite hover tooltip");
+
+        let stitched = stitcher.finish();
+        assert_eq!(stitched.height, header_h + body_h + 138 + footer_h);
+
+        // Verify the blue pagination marker [16, 120, 240] NEVER appears inside the stitched body!
+        for y in header_h..(stitched.height - footer_h) {
+            assert_ne!(
+                stitched.get_pixel(340, y),
+                [16, 120, 240, 255],
+                "sticky pagination footer leaked into stitched body at row {}",
+                y
+            );
+        }
+        // Verify the blue pagination marker DOES appear cleanly once at the very bottom!
+        assert_eq!(stitched.get_pixel(340, stitched.height - 22), [16, 120, 240, 255]);
+    }
+
+    #[test]
+    fn late_appearing_sticky_footer_is_auto_promoted_and_not_repeated() {
+        // Simulates a web app where a sticky bottom bar only appears / stabilizes after frame 1
+        // (or a wide popup occluded the footer during the initial scroll frame).
+        let width = 320u32;
+        let viewport_h = 240u32;
+        let header_h = 32u32;
+        let footer_h = 36u32;
+        let page = make_synthetic_long_page(width, 900);
+
+        let render = |scroll_y: u32, with_sticky_footer: bool| -> RgbaImage {
+            let mut frame = RgbaImage::from_solid(width, viewport_h, [252, 253, 255, 255]);
+            for y in 0..header_h {
+                for x in 0..width {
+                    frame.set_pixel(x, y, [26, 30, 42, 255]);
+                }
+            }
+            for dy in 0..(viewport_h - header_h) {
+                for x in 0..width {
+                    frame.set_pixel(x, header_h + dy, page.get_pixel(x, scroll_y + dy));
+                }
+            }
+            if with_sticky_footer {
+                for y in (viewport_h - footer_h)..viewport_h {
+                    for x in 0..width {
+                        let col = if y == viewport_h - footer_h {
+                            [200, 206, 218, 255]
+                        } else if x >= 240 && x <= 268 && y >= viewport_h - 24 && y <= viewport_h - 10 {
+                            [18, 125, 245, 255]
+                        } else {
+                            [238, 241, 247, 255]
+                        };
+                        frame.set_pixel(x, y, col);
+                    }
+                }
+            }
+            frame
+        };
+
+        let f0 = render(0, false);
+        let f1 = render(36, true); // Footer first appears here -> sticky_bottom starts at 0
+        let f2 = render(72, true); // Stationary hit #1
+        let f3 = render(108, true); // Stationary hit #2 -> auto-promotes sticky_bottom!
+        let f4 = render(144, true);
+
+        let mut stitcher = ScrollStitcher::new(f0, StitchConfig::default());
+        assert!(matches!(stitcher.push_frame(&f1), StitchEvent::Appended { .. }));
+        assert!(matches!(stitcher.push_frame(&f2), StitchEvent::Appended { .. }));
+        assert!(matches!(stitcher.push_frame(&f3), StitchEvent::Appended { .. }));
+        assert!(matches!(stitcher.push_frame(&f4), StitchEvent::Appended { .. }));
+
+        let (_st, sb) = stitcher.sticky_insets();
+        assert_eq!(sb, footer_h, "late-appearing sticky footer must be auto-promoted");
     }
 }

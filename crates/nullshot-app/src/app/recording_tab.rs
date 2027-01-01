@@ -22,6 +22,7 @@ impl NullShotApp {
         ui.add_space(14.0);
 
         egui::ScrollArea::vertical()
+            .id_salt("recording_body")
             .auto_shrink([false, false])
             .max_height((ui.available_height() - 24.0).max(160.0))
             .show(ui, |ui| {
@@ -96,12 +97,14 @@ impl NullShotApp {
                         )),
                         p,
                         |ui| {
-                            if mac_toggle(ui, &mut self.record_setup.capture_camera, p).changed() {
+                            if cfg!(target_os = "windows") {
+                                ui.label(tr(l, "Windows 暂不支持", "Unavailable on Windows"));
+                            } else if mac_toggle(ui, &mut self.record_setup.capture_camera, p).changed() {
                                 self.persist_config();
                             }
                         },
                     );
-                    if self.record_setup.capture_camera {
+                    if !cfg!(target_os = "windows") && self.record_setup.capture_camera {
                         inset_divider(ui, p);
                         setting_row(ui, tr(l, "摄像头圆窗大小", "Camera Bubble Size"), None, p, |ui| {
                             let mut pct = (self.record_setup.camera_pip_scale * 100.0).round() as i32;
@@ -149,7 +152,9 @@ impl NullShotApp {
                         Some(tr(l, "按下快捷键时在录屏底部实时显示按键", "Displays pressed shortcuts at the bottom of the recording")),
                         p,
                         |ui| {
-                            if mac_toggle(ui, &mut self.record_setup.show_keystrokes, p).changed() {
+                            if cfg!(target_os = "windows") {
+                                ui.label(tr(l, "Windows 暂不支持", "Unavailable on Windows"));
+                            } else if mac_toggle(ui, &mut self.record_setup.show_keystrokes, p).changed() {
                                 self.persist_config();
                             }
                         },

@@ -182,6 +182,7 @@ impl NullShotApp {
         ui.add_space(10.0);
 
         egui::ScrollArea::vertical()
+            .id_salt("watermark_body")
             .auto_shrink([false, false])
             .max_height((ui.available_height() - 24.0).max(160.0))
             .show(ui, |ui| {

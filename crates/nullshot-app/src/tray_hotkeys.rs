@@ -21,8 +21,7 @@ pub enum AppCommand {
     PinClipboard,
     TogglePins,
     RestoreClickThroughPins,
-    StartRecordMp4,
-    StartRecordGif,
+    ToggleRecording(Option<platform_api::RecordingFormat>),
     TogglePauseRecording,
     StopRecording,
     ScrollToggleAuto,
@@ -106,7 +105,7 @@ impl HotkeySlot {
         match self {
             HotkeySlot::Capture => AppCommand::StartCapture,
             HotkeySlot::Scroll => AppCommand::StartScrollCapture,
-            HotkeySlot::Record => AppCommand::StartRecordMp4,
+            HotkeySlot::Record => AppCommand::ToggleRecording(None),
             HotkeySlot::Ocr => AppCommand::StartQuickOcr,
             HotkeySlot::PinClipboard => AppCommand::PinClipboard,
             HotkeySlot::TogglePins => AppCommand::TogglePins,
@@ -724,9 +723,9 @@ impl TrayAndHotkeys {
             } else if ev.id == id_m_scroll {
                 Some(AppCommand::StartScrollCapture)
             } else if ev.id == id_m_rec_mp4 {
-                Some(AppCommand::StartRecordMp4)
+                Some(AppCommand::ToggleRecording(Some(platform_api::RecordingFormat::Mp4)))
             } else if ev.id == id_m_rec_gif {
-                Some(AppCommand::StartRecordGif)
+                Some(AppCommand::ToggleRecording(Some(platform_api::RecordingFormat::Gif)))
             } else if ev.id == id_m_pause_rec {
                 Some(AppCommand::TogglePauseRecording)
             } else if ev.id == id_m_stop_rec {

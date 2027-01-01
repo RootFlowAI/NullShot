@@ -33,7 +33,13 @@ pub fn spawn_update_check(ctx: egui::Context) -> mpsc::Receiver<UpdateCheckState
 }
 
 fn check_once() -> UpdateCheckState {
-    let out = std::process::Command::new("curl")
+    let mut curl = std::process::Command::new("curl");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        curl.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    let out = curl
         .args([
             "-fsSL",
             "--max-time",

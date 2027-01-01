@@ -116,6 +116,8 @@ pub struct NullShotApp {
     quitting: bool,
     close_to_tray: bool,
     start_minimized: bool,
+    #[cfg(target_os = "windows")]
+    hide_after_first_paint: bool,
     launch_at_login: bool,
     export_format: ImageExportFormat,
     jpeg_quality: u8,
@@ -128,6 +130,7 @@ pub struct NullShotApp {
     pending_countdown: Option<PendingCountdown>,
     history: HistoryStore,
     history_thumbs: HashMap<String, TextureHandle>,
+    history_drag: Option<(PathBuf, Rect, bool)>,
     overlay: Option<CaptureOverlayState>,
     pins: Vec<PinWindow>,
     next_pin_id: u64,
@@ -228,6 +231,8 @@ impl NullShotApp {
             quitting: false,
             close_to_tray: cfg.close_to_tray,
             start_minimized,
+            #[cfg(target_os = "windows")]
+            hide_after_first_paint: start_minimized,
             launch_at_login,
             export_format: cfg.export_format,
             jpeg_quality: cfg.jpeg_quality.clamp(50, 100),
@@ -240,6 +245,7 @@ impl NullShotApp {
             pending_countdown: None,
             history: HistoryStore::load(),
             history_thumbs: HashMap::new(),
+            history_drag: None,
             overlay: None,
             pins: Vec::new(),
             next_pin_id: 1,
@@ -337,7 +343,8 @@ impl NullShotApp {
             return;
         }
         self.pins_hidden = !self.pins_hidden;
-        for pin in &self.pins {
+        for pin in &mut self.pins {
+            pin.last_registered_bar_rect = None;
             ctx.send_viewport_cmd_to(pin.viewport_id, ViewportCommand::Visible(!self.pins_hidden));
         }
         if !self.pins_hidden {
@@ -513,6 +520,7 @@ impl NullShotApp {
 
     fn has_active_child_viewports(&self) -> bool {
         self.overlay.is_some()
+            || (cfg!(target_os = "windows") && self.pending_countdown.is_some())
             || !self.pins.is_empty()
             || self.scroll_session.as_ref().is_some_and(|s| !s.native_mode)
             || self.recording_hud.as_ref().is_some_and(|h| !h.native_mode)
@@ -542,6 +550,10 @@ impl NullShotApp {
             self.last_message = t("未检测到可用显示器", "No active display detected").into();
             return;
         };
+        #[cfg(target_os = "windows")]
+        if self.hub_visible {
+            self.hide_hub_to_tray(ctx);
+        }
         let fire_at = Instant::now() + Duration::from_secs(secs.max(1) as u64);
         self.platform.show_countdown_overlay(
             disp.logical_x,
@@ -771,6 +783,7 @@ impl NullShotApp {
                     Lang::Zh => format!("启动录屏失败: {e}"),
                     Lang::En => format!("Failed to start recording: {e}"),
                 };
+                self.show_hub_window(ctx);
             }
         }
     }
@@ -919,7 +932,8 @@ impl NullShotApp {
         // context menus, and hover popovers on ANY monitor stay frozen intact and cross-monitor
         // mouse movement is instantaneous!
         let mut display_backdrops: HashMap<u32, RgbaImage> = HashMap::new();
-        if matches!(intent, CaptureIntent::Standard | CaptureIntent::QuickOcr) {
+        // Windows swap chains can render transparent selection surfaces as black.
+        if cfg!(target_os = "windows") || matches!(intent, CaptureIntent::Standard | CaptureIntent::QuickOcr) {
             if all_displays.len() <= 1 {
                 if let Ok(img) = self.platform.capture_display(target_disp_id) {
                     display_backdrops.insert(target_disp_id, img);
@@ -1030,6 +1044,7 @@ impl NullShotApp {
                 }
                 Err(e) => {
                     self.last_message = format!("{}: {e}", t("停止录屏失败", "Failed to stop recording"));
+                    self.show_hub_window(ctx);
                 }
             }
         }
@@ -1080,18 +1095,15 @@ impl NullShotApp {
                     )
                     .into();
                 }
-                AppCommand::StartRecordMp4 => {
+                AppCommand::ToggleRecording(format) => {
                     if self.recording_hud.is_some() {
                         self.stop_active_recording(ctx);
+                    } else if matches!(self.pending_countdown, Some(PendingCountdown::DelayedRecord { .. })) {
+                        self.pending_countdown = None;
+                        self.platform.hide_countdown_overlay();
                     } else {
-                        self.launch_capture(ctx, CaptureIntent::Record(RecordingFormat::Mp4));
-                    }
-                }
-                AppCommand::StartRecordGif => {
-                    if self.recording_hud.is_some() {
-                        self.stop_active_recording(ctx);
-                    } else {
-                        self.launch_capture(ctx, CaptureIntent::Record(RecordingFormat::Gif));
+                        let format = format.unwrap_or(self.record_setup.format);
+                        self.launch_capture(ctx, CaptureIntent::Record(format));
                     }
                 }
                 AppCommand::TogglePauseRecording => {
@@ -1137,6 +1149,37 @@ impl NullShotApp {
     }
 
     fn render_active_overlays(&mut self, ctx: &egui::Context) {
+        #[cfg(target_os = "windows")]
+        if let Some(countdown) = &self.pending_countdown {
+            let (fire_at, center, title) = match countdown {
+                PendingCountdown::DelayedCapture { fire_at, display } => (
+                    fire_at,
+                    Pos2::new(display.logical_x + display.logical_width / 2.0, display.logical_y + 78.0),
+                    t("即将截图", "Capture"),
+                ),
+                PendingCountdown::DelayedRecord { fire_at, global_x, global_y, logical_w, logical_h, .. } => (
+                    fire_at,
+                    Pos2::new(global_x + logical_w / 2.0, global_y + logical_h / 2.0),
+                    t("即将录屏", "Recording"),
+                ),
+            };
+            let seconds = fire_at.saturating_duration_since(Instant::now()).as_secs_f32().ceil().max(1.0);
+            let size = Vec2::new(148.0, 42.0);
+            let builder = egui::ViewportBuilder::default()
+                .with_title("NullShot Countdown")
+                .with_taskbar(false)
+                .with_active(false)
+                .with_mouse_passthrough(true)
+                .with_decorations(false)
+                .with_always_on_top()
+                .with_position(center - size / 2.0)
+                .with_inner_size(size);
+            ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("countdown"), builder, |ui, _| {
+                ui.painter().rect_filled(ui.max_rect(), 0.0, Color32::from_rgb(24, 28, 36));
+                ui.painter().text(ui.max_rect().center(), egui::Align2::CENTER_CENTER,
+                    format!("{title}  {seconds}"), FontId::proportional(17.0), Color32::WHITE);
+            });
+        }
         if self.cleanup_frames > 0 {
             self.cleanup_frames -= 1;
             ctx.request_repaint();
@@ -1276,12 +1319,8 @@ impl NullShotApp {
                         }),
                     ) {
                         Ok(s) => {
-                            let native = s.native_mode;
                             self.scroll_session = Some(s);
                             self.last_message = t("滚动截图采集中…", "Scroll capturing…").into();
-                            if !native {
-                                self.platform.enhance_overlay_windows();
-                            }
                         }
                         Err(e) => {
                             self.last_message = format!("{}: {e}", t("滚动截图启动失败", "Failed to start scroll capture"));
@@ -1373,7 +1412,7 @@ impl NullShotApp {
         self.tray_hotkeys
             .set_click_through_pins_active(any_click_through);
 
-        if let Some(scroll) = self.scroll_session.take() {
+        if let Some(mut scroll) = self.scroll_session.take() {
             if scroll.native_mode {
                 scroll.sync_native_hud(&self.platform);
                 self.scroll_session = Some(scroll);
@@ -1382,6 +1421,10 @@ impl NullShotApp {
                 let vp_id = scroll.viewport_id;
                 match show_scroll_hud(ctx, &scroll) {
                     ScrollHudAction::Continue => {
+                        if scroll.needs_capture_exclusion {
+                            self.platform.enhance_overlay_windows();
+                            scroll.needs_capture_exclusion = false;
+                        }
                         self.scroll_session = Some(scroll);
                     }
                     ScrollHudAction::Cancel => {
@@ -1423,46 +1466,12 @@ impl NullShotApp {
                 ctx.request_repaint_after(Duration::from_millis(200));
                 self.recording_hud = Some(hud);
             } else {
-                let vp_id = hud.viewport_id;
-                let frame_vp_id = hud.frame_viewport_id;
-                match show_recording_hud(ctx, &mut hud, &self.platform) {
-                    RecordHudAction::Continue => {
-                        self.recording_hud = Some(hud);
-                    }
-                    RecordHudAction::TogglePause => {
-                        let st = self.platform.recording_status();
-                        if st.is_paused {
-                            let _ = self.platform.resume_recording();
-                        } else {
-                            let _ = self.platform.pause_recording();
-                        }
-                        self.recording_hud = Some(hud);
-                    }
-                    RecordHudAction::Stop => {
-                        let st_before = self.platform.recording_status();
-                        self.close_child_viewport(ctx, vp_id);
-                        self.close_child_viewport(ctx, frame_vp_id);
-                        match self.platform.stop_recording() {
-                            Ok(path) => {
-                                let kind = match hud.format {
-                        RecordingFormat::Mp4 => HistoryKind::RecordingMp4,
-                        RecordingFormat::Gif => HistoryKind::RecordingGif,
-                    };
-                    let summary = format!(
-                        "{:?} {} ({}s)",
-                        hud.format,
-                        t("录屏", "Recording"),
-                        (st_before.elapsed_ms / 1000).max(1)
-                    );
-                    self.history
-                        .record_video(kind, path.clone(), summary, self.max_history_items);
-                    self.push_history(format!("{}: {}", t("录屏已保存", "Recording saved"), path.display()));
-                            }
-                            Err(e) => {
-                                self.last_message = format!("{}: {e}", t("停止录屏失败", "Failed to stop recording"));
-                            }
-                        }
-                    }
+                let action = show_recording_hud(ctx, &mut hud, &self.platform);
+                self.recording_hud = Some(hud);
+                match action {
+                    RecordHudAction::Continue => {}
+                    RecordHudAction::TogglePause => self.toggle_pause_recording(),
+                    RecordHudAction::Stop => self.stop_active_recording(ctx),
                 }
             }
         }
@@ -1477,6 +1486,22 @@ impl eframe::App for NullShotApp {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // A second Windows launch can restore the HWND outside egui. Check before
+        // processing commands so a hide requested this frame is never undone.
+        #[cfg(target_os = "windows")]
+        if !self.hub_visible
+            && !self.quitting
+            && ctx.current_pass_index() == 0
+            && _frame.winit_window().and_then(|w| w.is_visible()) == Some(true)
+        {
+            // eframe shows the root once after painting even when the
+            // initial viewport requested a hidden window.
+            if std::mem::take(&mut self.hide_after_first_paint) {
+                self.hide_hub_to_tray(ctx);
+            } else {
+                self.show_hub_window(ctx);
+            }
+        }
         self.sync_system_appearance(ctx);
         self.process_commands(ctx);
         self.tick_countdown(ctx);
@@ -1529,11 +1554,10 @@ impl eframe::App for NullShotApp {
 
         // Native macOS/Windows Hub shortcuts (disabled while recording a custom hotkey)
         if self.recording_hotkey.is_none() {
-            let (quit_pressed, hide_pressed) = ctx.input(|i| {
-                let cmd = i.modifiers.command;
+            let (quit_pressed, hide_pressed) = ctx.input_mut(|i| {
                 (
-                    cmd && i.key_pressed(egui::Key::Q),
-                    cmd && i.key_pressed(egui::Key::W),
+                    i.consume_key(egui::Modifiers::COMMAND, egui::Key::Q),
+                    i.consume_key(egui::Modifiers::COMMAND, egui::Key::W),
                 )
             });
             if quit_pressed {
@@ -1944,20 +1968,24 @@ fn sidebar_primary_capture_button(
     ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
     let icon_rect = Rect::from_min_size(Pos2::new(rect.left() + 8.0, rect.top() + 6.5), Vec2::splat(21.0));
     draw_icon(ui.painter(), icon_rect, IconKind::Rect, Color32::WHITE);
-    ui.painter().text(
+    let label_rect = ui.painter().text(
         Pos2::new(rect.left() + 34.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         label,
         FontId::proportional(12.5),
         Color32::WHITE,
     );
-    ui.painter().text(
-        Pos2::new(rect.right() - 10.0, rect.center().y),
-        egui::Align2::RIGHT_CENTER,
-        shortcut,
-        FontId::monospace(10.5),
-        Color32::from_rgba_unmultiplied(255, 255, 255, 195),
+    let hint = ui.painter().layout_no_wrap(
+        shortcut.to_owned(),
+        FontId::proportional(10.5),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 215),
     );
+    let pos = Pos2::new(rect.right() - 8.0 - hint.size().x, rect.center().y - hint.size().y / 2.0);
+    if pos.x > label_rect.right() + 4.0 {
+        ui.painter().galley(pos, hint, Color32::WHITE);
+    } else {
+        resp.clone().on_hover_text(shortcut);
+    }
     resp.clicked()
 }
 

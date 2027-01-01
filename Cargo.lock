@@ -755,7 +755,7 @@ dependencies = [
 
 [[package]]
 name = "core-engine"
-version = "0.3.0"
+version = "0.3.2"
 dependencies = [
  "ab_glyph",
  "core-redact",
@@ -811,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "core-redact"
-version = "0.3.0"
+version = "0.3.2"
 dependencies = [
  "platform-api",
  "rand",
@@ -822,7 +822,7 @@ dependencies = [
 
 [[package]]
 name = "core-stitch"
-version = "0.3.0"
+version = "0.3.2"
 dependencies = [
  "platform-api",
  "rayon",
@@ -831,7 +831,7 @@ dependencies = [
 
 [[package]]
 name = "core-watermark"
-version = "0.3.0"
+version = "0.3.2"
 dependencies = [
  "ab_glyph",
  "chrono",
@@ -1150,6 +1150,12 @@ checksum = "81529a8267210f2d5956e1b248113915992b98046a2815a1e3e9989bf30e2c75"
 dependencies = [
  "bytemuck",
 ]
+
+[[package]]
+name = "embedinator"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3256cbdc89c2df68120db69147af2c080d8aabb6bffbae7644eb8d8fdd4e3130"
 
 [[package]]
 name = "endi"
@@ -2614,7 +2620,7 @@ dependencies = [
 
 [[package]]
 name = "nullshot-app"
-version = "0.3.0"
+version = "0.3.2"
 dependencies = [
  "chrono",
  "core-engine",
@@ -2624,6 +2630,7 @@ dependencies = [
  "directories",
  "eframe",
  "egui",
+ "embedinator",
  "global-hotkey",
  "image",
  "platform-api",
@@ -3240,7 +3247,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "platform-api"
-version = "0.3.0"
+version = "0.3.2"
 dependencies = [
  "serde",
  "thiserror 2.0.27",
@@ -3248,7 +3255,7 @@ dependencies = [
 
 [[package]]
 name = "platform-macos"
-version = "0.3.0"
+version = "0.3.2"
 dependencies = [
  "cc",
  "core-engine",
@@ -3261,7 +3268,7 @@ dependencies = [
 
 [[package]]
 name = "platform-windows"
-version = "0.3.0"
+version = "0.3.2"
 dependencies = [
  "gif",
  "image",

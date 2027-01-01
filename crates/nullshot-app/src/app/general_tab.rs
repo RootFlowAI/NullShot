@@ -31,6 +31,7 @@ impl NullShotApp {
         let is_custom_dir = self.save_dir != default_dl;
 
         egui::ScrollArea::vertical()
+            .id_salt("general_body")
             .auto_shrink([false, false])
             .max_height((ui.available_height() - 24.0).max(160.0))
             .show(ui, |ui| {
@@ -506,7 +507,7 @@ impl NullShotApp {
                         },
                     );
                     inset_divider(ui, p);
-                    setting_row(ui, tr(l, "外观主题", "Appearance"), Some(tr(l, "默认自动跟随 macOS 深浅色切换", "Follows macOS Light / Dark mode automatically")), p, |ui| {
+                    setting_row(ui, tr(l, "外观主题", "Appearance"), Some(tr(l, "默认自动跟随系统深浅色切换", "Follows the system appearance by default")), p, |ui| {
                         let mut pref = self.appearance_pref;
                         if segmented_control(
                             ui,
@@ -573,7 +574,9 @@ impl NullShotApp {
                         Some(tr(l, "录屏时开启语音解说（按需启用）", "Optional, used for voice narration while recording")),
                         p,
                         |ui| {
-                            if has_mic {
+                            if cfg!(target_os = "windows") {
+                                ui.label(tr(l, "录制时检查", "Checked at recording start"));
+                            } else if has_mic {
                                 mac_badge(ui, tr(l, "✓ 已授权", "✓ Granted"), p.green, granted_bg);
                             } else if mac_button(ui, tr(l, "去授权", "Grant"), MacBtnStyle::Secondary, p).clicked() {
                                 self.platform.request_microphone_permission();
@@ -587,7 +590,9 @@ impl NullShotApp {
                         Some(tr(l, "录屏时开启圆形画中画自拍（按需启用）", "Optional, used for picture-in-picture camera while recording")),
                         p,
                         |ui| {
-                            if has_cam {
+                            if cfg!(target_os = "windows") {
+                                ui.label(tr(l, "暂不支持", "Unavailable"));
+                            } else if has_cam {
                                 mac_badge(ui, tr(l, "✓ 已授权", "✓ Granted"), p.green, granted_bg);
                             } else if mac_button(ui, tr(l, "去授权", "Grant"), MacBtnStyle::Secondary, p).clicked() {
                                 self.platform.request_camera_permission();

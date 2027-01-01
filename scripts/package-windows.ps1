@@ -13,7 +13,7 @@ $CargoToml = Get-Content (Join-Path $RootDir "Cargo.toml") -Raw
 if ($CargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
     $Version = $Matches[1]
 } else {
-    $Version = "0.3.0"
+    throw "Cannot determine the workspace version from Cargo.toml"
 }
 
 $Arch = if ($Target -like "aarch64*") { "arm64" } else { "x64" }

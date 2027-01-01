@@ -118,7 +118,7 @@ pub fn show_pin_window(
             return;
         }
         // Cmd+Z inside pin window undoes last quick draw/redaction
-        if !pin.click_through && vp_ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z)) {
+        if !pin.click_through && vp_ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)) {
             if let Some(prev) = pin.undo_snapshots.pop() {
                 pin.image = prev;
                 pin.texture = None;
@@ -127,8 +127,8 @@ pub fn show_pin_window(
         }
 
         let scroll_y = vp_ctx.input(|i| i.smooth_scroll_delta.y);
-        if !pin.click_through && scroll_y.abs() > 0.5 && pin.tool == PinTool::Move {
-            let factor = if scroll_y > 0.0 { 1.08 } else { 0.92 };
+        if !pin.click_through && scroll_y != 0.0 && pin.tool == PinTool::Move {
+            let factor = 1.08_f32.powf(scroll_y / 50.0);
             pin.zoom = (pin.zoom * factor).clamp(0.25, 3.0);
             vp_ctx.send_viewport_cmd(ViewportCommand::InnerSize(pin.logical_size()));
         }
@@ -194,7 +194,8 @@ pub fn show_pin_window(
             (fx * pin.image.width as f32, fy * pin.image.height as f32)
         };
 
-        if !pin.click_through && !pointer_in_bar {
+        let press_origin = vp_ctx.input(|i| i.pointer.press_origin());
+        if !pin.click_through && (!pointer_in_bar || sense_resp.drag_stopped()) {
             match pin.tool {
                 PinTool::Move => {
                     if sense_resp.drag_started() {
@@ -208,14 +209,18 @@ pub fn show_pin_window(
                 PinTool::Draw => {
                     if sense_resp.drag_started() {
                         pin.stroke_pts.clear();
-                        if let Some(p) = sense_resp.interact_pointer_pos() {
+                        if let Some(p) = press_origin {
                             pin.stroke_pts.push(to_img(p));
                         }
-                    } else if sense_resp.dragged() {
+                    }
+                    if sense_resp.dragged() {
                         if let Some(p) = sense_resp.interact_pointer_pos() {
                             pin.stroke_pts.push(to_img(p));
                         }
                     } else if sense_resp.drag_stopped() && !pin.stroke_pts.is_empty() {
+                        if let Some(p) = sense_resp.interact_pointer_pos() {
+                            pin.stroke_pts.push(to_img(p));
+                        }
                         pin.push_undo();
                         let pts = std::mem::take(&mut pin.stroke_pts);
                         let mut sess = CaptureSession::new(pin.image.clone());
@@ -232,7 +237,7 @@ pub fn show_pin_window(
                     if sense_resp.drag_started() {
                         if let Some(p) = sense_resp.interact_pointer_pos() {
                             let pt = to_img(p);
-                            pin.redact_start = Some(pt);
+                            pin.redact_start = Some(press_origin.map(to_img).unwrap_or(pt));
                             pin.redact_curr = Some(pt);
                         }
                     } else if sense_resp.dragged() {
@@ -240,6 +245,9 @@ pub fn show_pin_window(
                             pin.redact_curr = Some(to_img(p));
                         }
                     } else if sense_resp.drag_stopped() {
+                        if let Some(p) = sense_resp.interact_pointer_pos() {
+                            pin.redact_curr = Some(to_img(p));
+                        }
                         if let (Some(a), Some(b)) = (pin.redact_start.take(), pin.redact_curr.take()) {
                             let x0 = a.0.min(b.0).floor() as i32;
                             let y0 = a.1.min(b.1).floor() as i32;

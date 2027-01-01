@@ -295,7 +295,12 @@ pub fn reveal_file_in_file_manager(path: &std::path::Path) {
     }
     #[cfg(target_os = "windows")]
     {
-        let arg = format!("/select,{}", path.display());
-        let _ = std::process::Command::new("explorer").arg(arg).spawn();
+        use std::os::windows::process::CommandExt;
+        let mut normalized = PathBuf::new();
+        normalized.extend(path.components());
+        let _ = std::process::Command::new("explorer.exe")
+            .raw_arg("/select,")
+            .arg(normalized)
+            .spawn();
     }
 }

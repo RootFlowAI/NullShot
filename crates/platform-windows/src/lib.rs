@@ -1,4 +1,6 @@
 #[cfg(target_os = "windows")]
+mod audio;
+#[cfg(target_os = "windows")]
 mod capture;
 #[cfg(target_os = "windows")]
 mod clipboard;
@@ -225,6 +227,14 @@ impl PlatformBackend for WindowsPlatform {
 
     fn show_main_window(&self) {
         window_ops::show_main_window();
+    }
+
+    fn hide_countdown_overlay(&self) {
+        window_ops::hide_countdown_overlay();
+    }
+
+    fn start_file_drag(&self, path: &Path) -> bool {
+        window_ops::start_file_drag(path)
     }
 
     fn set_dock_icon_visible(&self, visible: bool) {

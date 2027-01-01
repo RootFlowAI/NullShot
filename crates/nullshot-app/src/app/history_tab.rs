@@ -65,8 +65,16 @@ impl NullShotApp {
         let mut to_delete: Option<String> = None;
 
         let mut to_drag_out: Option<PathBuf> = None;
+        let press = ctx.input(|i| i.events.iter().find_map(|event| match event {
+            egui::Event::PointerButton { pos, pressed: true, button: egui::PointerButton::Primary, .. } => Some(*pos),
+            _ => None,
+        }));
+        if press.is_some() {
+            self.history_drag = None;
+        }
 
         egui::ScrollArea::vertical()
+            .id_salt("history_body")
             .auto_shrink([false, false])
             .max_height((ui.available_height() - 24.0).max(160.0))
             .show(ui, |ui| {
@@ -148,7 +156,13 @@ impl NullShotApp {
                                     // Crisp aspect-preserving 68x46 rounded thumbnail (drag out to any app!)
                                     let (tr_r, tr_resp) =
                                         ui.allocate_exact_size(Vec2::new(68.0, 46.0), Sense::drag());
-                                    if tr_resp.drag_started() {
+                                    // OLE runs a nested message loop on Windows. Keep drops onto
+                                    // our own hub in egui and hand off when leaving the window.
+                                    if cfg!(target_os = "windows") {
+                                        if press.is_some_and(|pos| tr_r.intersect(ui.clip_rect()).contains(pos)) {
+                                            self.history_drag = Some((entry.file_path.clone(), tr_r, is_img));
+                                        }
+                                    } else if tr_resp.drag_started() {
                                         to_drag_out = Some(entry.file_path.clone());
                                     }
                                     let tr_resp = tr_resp.on_hover_text(tr(
@@ -310,6 +324,21 @@ impl NullShotApp {
                     };
                 }
                 Err(e) => self.last_message = format!("{}: {e}", tr(l, "贴图失败", "Pin failed")),
+            }
+        }
+        if let Some((path, origin, is_img)) = self.history_drag.take() {
+            let (pos, down, released, bounds) = ctx.input(|i| (
+                i.pointer.interact_pos(), i.pointer.primary_down(), i.pointer.primary_released(), i.content_rect(),
+            ));
+            let inside = pos.is_some_and(|p| bounds.contains(p));
+            if down && inside {
+                self.history_drag = Some((path, origin, is_img));
+            } else if down {
+                ctx.stop_dragging();
+                to_drag_out = Some(path);
+            } else if is_img && released && inside && pos.is_some_and(|p| !origin.contains(p)) {
+                self.active_tab = NavTab::Watermark;
+                self.start_forensic_decode(ctx, path);
             }
         }
         if let Some(p_drag) = to_drag_out {

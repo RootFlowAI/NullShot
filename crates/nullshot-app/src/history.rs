@@ -206,7 +206,8 @@ impl HistoryStore {
 pub fn load_rgba_from_file(path: &Path) -> Result<RgbaImage, String> {
     let img = image::open(path).map_err(|e| e.to_string())?.to_rgba8();
     let (w, h) = img.dimensions();
-    Ok(RgbaImage::new(w, h, img.into_raw()).with_scale(2.0))
+    let scale = if cfg!(target_os = "macos") { 2.0 } else { 1.0 };
+    Ok(RgbaImage::new(w, h, img.into_raw()).with_scale(scale))
 }
 
 fn make_thumbnail(src: &RgbaImage, max_side: u32) -> RgbaImage {

@@ -26,6 +26,7 @@ pub struct ActiveScrollSession {
     pub viewport_id: ViewportId,
     pub hud_pos: egui::Pos2,
     pub native_mode: bool,
+    pub needs_capture_exclusion: bool,
     stop_flag: Arc<AtomicBool>,
     auto_scroll_flag: Arc<AtomicBool>,
     stats: Arc<Mutex<ScrollHudStats>>,
@@ -85,8 +86,9 @@ impl ActiveScrollSession {
         let stats_c = stats.clone();
         let result_c = result.clone();
 
-        // Dedicated 60Hz continuous smooth-scroll ticker (completely decoupled from capture & stitching
-        // so the target page glides like silk with ZERO stop-and-go pauses!).
+        // Windows clients often require a full wheel detent. Space these out
+        // so the stitcher can sample each step. macOS accepts pixel deltas.
+        let (delta, interval) = if cfg!(target_os = "windows") { (-40, 130) } else { (-7, 16) };
         let scroll_stop = stop_flag.clone();
         let scroll_auto = auto_scroll_flag.clone();
         let scroll_stats = stats.clone();
@@ -94,15 +96,18 @@ impl ActiveScrollSession {
         let scroll_cx = global_x + logical_w * 0.5;
         let scroll_cy = global_y + logical_h * 0.5;
         let scroll_worker = thread::spawn(move || {
+            let mut starting = true;
             let mut next_tick = std::time::Instant::now();
             while !scroll_stop.load(Ordering::Relaxed) {
                 if scroll_auto.load(Ordering::Acquire) {
-                    if scroll_plat.inject_scroll(scroll_cx, scroll_cy, -7).is_err() {
+                    let step = if cfg!(target_os = "windows") && starting { 0 } else { delta };
+                    starting = false;
+                    if scroll_plat.inject_scroll(scroll_cx, scroll_cy, step).is_err() {
                         scroll_auto.store(false, Ordering::Relaxed);
                         if let Ok(mut s) = scroll_stats.lock() {
                             s.last_status = t(
-                                "需要辅助功能权限才能自动滚动（也可手动滚轮）",
-                                "Accessibility permission required for auto-scroll (or scroll manually)",
+                                "无法自动滚动，请手动滚动页面",
+                                "Auto-scroll unavailable, scroll manually",
                             )
                             .into();
                         }
@@ -110,7 +115,7 @@ impl ActiveScrollSession {
                         next_tick = std::time::Instant::now();
                         continue;
                     }
-                    next_tick += Duration::from_millis(16); // smooth 60fps (~437 px/s)
+                    next_tick += Duration::from_millis(interval);
                     let now = std::time::Instant::now();
                     if next_tick > now {
                         thread::sleep(next_tick - now);
@@ -118,12 +123,24 @@ impl ActiveScrollSession {
                         next_tick = now;
                     }
                 } else {
+                    starting = true;
                     thread::sleep(Duration::from_millis(35));
                     next_tick = std::time::Instant::now();
                 }
             }
         });
 
+        let mut hud_pos = egui::pos2(global_x, global_y + logical_h + 10.0);
+        if !native_mode && let Some(d) = platform.displays().unwrap_or_default()
+            .into_iter().find(|d| d.id == display_id)
+        {
+            let bottom = d.logical_y + d.logical_height;
+            hud_pos.x = hud_pos.x.min(d.logical_x + d.logical_width - 502.0).max(d.logical_x);
+            if hud_pos.y + 100.0 > bottom {
+                hud_pos.y = (global_y - 62.0).max(d.logical_y + 8.0);
+            }
+        }
+        let needs_capture_exclusion = hud_pos.y < global_y + logical_h && hud_pos.y + 52.0 > global_y;
         let worker = thread::spawn(move || {
             let mut stitcher = ScrollStitcher::new(first, StitchConfig::default());
             let mut idle_ticks = 0u32;
@@ -177,6 +194,8 @@ impl ActiveScrollSession {
                             }
                         }
                         StitchEvent::ReachedLimit => {
+                            auto_c.store(false, Ordering::Relaxed);
+                            stop_c.store(true, Ordering::Relaxed);
                             if let Ok(mut s) = stats_c.lock() {
                                 s.last_status =
                                     t("已达最大拼接高度", "Reached max stitch height").into();
@@ -184,6 +203,12 @@ impl ActiveScrollSession {
                             break;
                         }
                         StitchEvent::IgnoredLowConfidence { best_score } => {
+                            if auto_c.load(Ordering::Relaxed) {
+                                idle_ticks += 1;
+                                if idle_ticks >= 11 {
+                                    auto_c.store(false, Ordering::Relaxed);
+                                }
+                            }
                             if let Ok(mut s) = stats_c.lock() {
                                 s.last_status = format!(
                                     "{} ({:.0}%)",
@@ -192,6 +217,11 @@ impl ActiveScrollSession {
                                 );
                             }
                         }
+                    }
+                } else {
+                    auto_c.store(false, Ordering::Relaxed);
+                    if let Ok(mut s) = stats_c.lock() {
+                        s.last_status = t("画面采集失败，已暂停滚动", "Capture failed, scrolling paused").into();
                     }
                 }
             }
@@ -202,8 +232,9 @@ impl ActiveScrollSession {
 
         Ok(Self {
             viewport_id: ViewportId::from_hash_of(format!("nullshot_scroll_hud_{session_seq}")),
-            hud_pos: egui::pos2(global_x.max(12.0), global_y + logical_h + 10.0),
+            hud_pos,
             native_mode,
+            needs_capture_exclusion,
             stop_flag,
             auto_scroll_flag,
             stats,
@@ -304,6 +335,7 @@ pub fn show_scroll_hud(ctx: &egui::Context, session: &ActiveScrollSession) -> Sc
     let hud_size = Vec2::new(490.0, 52.0);
     let builder = ViewportBuilder::default()
         .with_title("NullShot 滚动截图")
+        .with_taskbar(false)
         .with_decorations(false)
         .with_resizable(false)
         .with_always_on_top()
@@ -389,7 +421,7 @@ pub fn show_scroll_hud(ctx: &egui::Context, session: &ActiveScrollSession) -> Sc
                         auto_lbl,
                         if auto_on { overlay_palette::APPLE_BLUE } else { Color32::from_rgb(46, 46, 52) },
                         Color32::WHITE,
-                    ) {
+                    ) && !session.stop_flag.load(Ordering::Relaxed) {
                         auto_on = !auto_on;
                         session.auto_scroll_flag.store(auto_on, Ordering::Relaxed);
                     }

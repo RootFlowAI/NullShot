@@ -7,6 +7,9 @@ edition.workspace = true
 name = "nullshot"
 path = "src/main.rs"
 
+[build-dependencies]
+embedinator = "0.1.0"
+
 [dependencies]
 chrono.workspace = true
 core-engine = { path = "../core-engine" }

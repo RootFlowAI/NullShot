@@ -267,7 +267,7 @@ export function App() {
         <OpticalPipeline25D copy={copy} isDark={isDark} />
 
         {/* SECTION 3: INTERACTIVE ANTI-AI REDACTION LAB */}
-        <RedactionLab copy={copy} />
+        <RedactionLab copy={copy} lang={lang} isDark={isDark} />
 
         {/* SECTION 4: BIT-EXACT 2D-DCT BLIND WATERMARK LAB */}
         <WatermarkLab copy={copy} />

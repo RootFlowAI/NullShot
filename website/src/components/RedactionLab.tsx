@@ -1,10 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { ShieldAlert, ShieldCheck, MoveHorizontal } from 'lucide-react';
-import type { Copy } from '../lib/i18n';
+import type { Copy, Lang } from '../lib/i18n';
 import { applyZeroMiRedaction, type RedactMode } from '../lib/redactEngine';
+import { RedactionPlayground } from './RedactionPlayground';
 
 interface RedactionLabProps {
   copy: Copy;
+  lang: Lang;
+  isDark: boolean;
 }
 
 const LAB_W = 860;
@@ -56,7 +59,7 @@ function drawTerminalBase(ctx: CanvasRenderingContext2D) {
   ctx.fillText('NullShot core-redact · Rust + Metal', 252, 284);
 }
 
-export function RedactionLab({ copy }: RedactionLabProps) {
+export function RedactionLab({ copy, lang, isDark }: RedactionLabProps) {
   const leftCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const rightCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -359,6 +362,19 @@ export function RedactionLab({ copy }: RedactionLabProps) {
               {copy.redactionLab.rightExif}
             </div>
           </div>
+        </div>
+
+        {/* Interactive Click-to-Redact & 11x11 Loupe Playground */}
+        <div className="mt-8">
+          <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+            <h3 className="text-lg font-bold tracking-tight">
+              {lang === 'zh' ? '亲手试打码 · 实时取景框与 11×11 像素放大镜' : 'Try Redacting Live · Viewfinder & 11×11 Pixel Loupe'}
+            </h3>
+            <span className="font-mono-tech text-[11px]" style={{ color: 'var(--ns-ink-muted)' }}>
+              {lang === 'zh' ? '支持伪马赛克 / 无痕擦除 / 斜纹遮挡 / 一键脱敏' : 'FakeMosaic · SmartErase · SemanticMask · Auto Scan'}
+            </span>
+          </div>
+          <RedactionPlayground copy={copy} lang={lang} isDark={isDark} />
         </div>
 
         {/* 3 Engineering Proofs */}

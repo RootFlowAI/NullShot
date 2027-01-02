@@ -1458,9 +1458,12 @@ bool ns_copy_file_to_clipboard(const char *file_path) {
 @property (nonatomic, strong) NullShotPreviewStageView *previewStage;
 @property (nonatomic, strong) NullShotTrimTimelineView *timelineView;
 @property (nonatomic, strong) NullShotUnifiedButton *btnPlay;
+@property (nonatomic, strong) NullShotUnifiedButton *btnSave;
 @property (nonatomic, strong) NullShotUnifiedButton *btnCopy;
 @property (nonatomic, strong) NullShotUnifiedButton *btnApplyTrim;
 @property (nonatomic, strong) NullShotUnifiedButton *btnResetTrim;
+@property (nonatomic, assign) BOOL finishSaveAfterApply;
+@property (nonatomic, assign) BOOL isProcessingMedia;
 @property (nonatomic, strong) NullShotSegmentedControl *qualitySeg;
 @property (nonatomic, strong) NSTextField *metaLabel;
 @property (nonatomic, strong) NSTextField *inTimeLabel;
@@ -1468,6 +1471,24 @@ bool ns_copy_file_to_clipboard(const char *file_path) {
 @property (nonatomic, strong) NSTextField *outTimeLabel;
 @property (nonatomic, strong) NSTextField *statusLabel;
 @end
+
+static NSString *ns_unique_save_as_filename(NSString *dirPath, NSString *fileName) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (![fm fileExistsAtPath:[dirPath stringByAppendingPathComponent:fileName]]) {
+        return fileName;
+    }
+    NSString *stem = [fileName stringByDeletingPathExtension];
+    NSString *ext = [fileName pathExtension];
+    for (int idx = 2; idx < 1000; idx++) {
+        NSString *candidate = ext.length > 0
+            ? [NSString stringWithFormat:@"%@_%d.%@", stem, idx, ext]
+            : [NSString stringWithFormat:@"%@_%d", stem, idx];
+        if (![fm fileExistsAtPath:[dirPath stringByAppendingPathComponent:candidate]]) {
+            return candidate;
+        }
+    }
+    return fileName;
+}
 
 static NSString *ns_format_bytes(unsigned long long bytes) {
     if (bytes >= 1024ULL * 1024ULL) {
@@ -1965,9 +1986,32 @@ static NullShotRecDoneController *gRecDoneCtrl = nil;
     [self updateTimeReadouts];
 }
 
+- (void)completeSilentSaveFeedbackWithSize:(unsigned long long)bytes {
+    NSString *dirName = [[self.filePath stringByDeletingLastPathComponent] lastPathComponent];
+    if (dirName.length == 0) {
+        dirName = NS_T(@"默认目录", @"folder");
+    }
+    self.statusLabel.textColor = [NSColor colorWithSRGBRed:40.0/255.0 green:184.0/255.0 blue:88.0/255.0 alpha:1.0];
+    if (bytes > 0) {
+        self.statusLabel.stringValue = [NSString stringWithFormat:NS_T(@"已保存至 %@ · %@ ✓", @"Saved to %@ · %@ ✓"),
+            dirName, ns_format_bytes(bytes)];
+    } else {
+        self.statusLabel.stringValue = [NSString stringWithFormat:NS_T(@"已保存至 %@ ✓", @"Saved to %@ ✓"), dirName];
+    }
+    self.btnSave.btnStyle = NullShotBtnStyleSuccessSolid;
+    [self.btnSave setNeedsDisplay:YES];
+    __weak NullShotRecDoneController *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.70 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        NullShotRecDoneController *strongSelf = weakSelf;
+        if (strongSelf) {
+            [strongSelf dismissPanel];
+        }
+    });
+}
+
 - (void)onApplyTrim:(id)sender {
     (void)sender;
-    if (!self.filePath || self.totalDurationSec <= 0.25) return;
+    if (!self.filePath || self.totalDurationSec <= 0.25 || self.isProcessingMedia) return;
     double st = self.timelineView.inTime;
     double en = self.timelineView.outTime;
     if (en - st < 0.2) return;
@@ -1976,6 +2020,12 @@ static NullShotRecDoneController *gRecDoneCtrl = nil;
     BOOL hasTrim = (st > 0.05 || en < self.totalDurationSec - 0.05);
     BOOL hasCompress = (qMode != 0);
     if (!hasTrim && !hasCompress) {
+        if (self.finishSaveAfterApply) {
+            self.finishSaveAfterApply = NO;
+            unsigned long long curBytes = [[[NSFileManager defaultManager] attributesOfItemAtPath:self.filePath error:nil] fileSize];
+            [self completeSilentSaveFeedbackWithSize:curBytes];
+            return;
+        }
         self.statusLabel.textColor = self.darkMode
             ? [NSColor colorWithCalibratedWhite:0.72 alpha:1.0]
             : [NSColor colorWithCalibratedWhite:0.42 alpha:1.0];
@@ -1984,11 +2034,13 @@ static NullShotRecDoneController *gRecDoneCtrl = nil;
     }
 
     [self pausePlayback];
+    self.isProcessingMedia = YES;
     NSString *srcPath = [self.filePath copy];
     unsigned long long oldBytes = [[[NSFileManager defaultManager] attributesOfItemAtPath:srcPath error:nil] fileSize];
 
     NSColor *accentBlue = [NSColor colorWithSRGBRed:0.0 green:0.478 blue:1.0 alpha:1.0];
     self.btnApplyTrim.enabled = NO;
+    self.btnSave.enabled = NO;
     self.statusLabel.textColor = accentBlue;
     self.statusLabel.stringValue = NS_T(@"正在处理视频…", @"Processing…");
     self.btnApplyTrim.btnLabel = NS_T(@"处理中…", @"Working…");
@@ -2004,7 +2056,11 @@ static NullShotRecDoneController *gRecDoneCtrl = nil;
             double newDur = MAX(0.25, en - st);
             BOOL ok = ns_process_gif_trim_compress(srcPath, tmpPath, st, en, qMode, &newDur);
             dispatch_async(dispatch_get_main_queue(), ^{
+                self.isProcessingMedia = NO;
                 self.btnApplyTrim.enabled = YES;
+                self.btnSave.enabled = YES;
+                BOOL shouldFinishSave = self.finishSaveAfterApply;
+                self.finishSaveAfterApply = NO;
                 NSFileManager *fm = [NSFileManager defaultManager];
                 if (ok && [fm fileExistsAtPath:tmpPath]) {
                     [fm removeItemAtPath:srcPath error:nil];
@@ -2012,6 +2068,12 @@ static NullShotRecDoneController *gRecDoneCtrl = nil;
                     unsigned long long newBytes = [[fm attributesOfItemAtPath:srcPath error:nil] fileSize];
                     self.qualitySeg.selectedSegment = 0;
                     [self.qualitySeg setNeedsDisplay:YES];
+                    self.btnApplyTrim.btnLabel = NS_T(@"裁剪 / 压缩", @"Trim / Opt");
+                    [self.btnApplyTrim setNeedsDisplay:YES];
+                    if (shouldFinishSave) {
+                        [self completeSilentSaveFeedbackWithSize:newBytes];
+                        return;
+                    }
                     [self loadMediaAndFilmstrip];
                     self.statusLabel.textColor = [NSColor colorWithSRGBRed:40.0/255.0 green:184.0/255.0 blue:88.0/255.0 alpha:1.0];
                     self.statusLabel.stringValue = [NSString stringWithFormat:NS_T(@"已完成 · %@ → %@ ✓", @"Done · %@ → %@ ✓"),
@@ -2021,9 +2083,9 @@ static NullShotRecDoneController *gRecDoneCtrl = nil;
                     [self loadMediaAndFilmstrip];
                     self.statusLabel.textColor = [NSColor colorWithSRGBRed:235.0/255.0 green:64.0/255.0 blue:52.0/255.0 alpha:1.0];
                     self.statusLabel.stringValue = NS_T(@"GIF 处理失败", @"GIF processing failed");
+                    self.btnApplyTrim.btnLabel = NS_T(@"裁剪 / 压缩", @"Trim / Opt");
+                    [self.btnApplyTrim setNeedsDisplay:YES];
                 }
-                self.btnApplyTrim.btnLabel = NS_T(@"裁剪 / 压缩", @"Trim / Opt");
-                [self.btnApplyTrim setNeedsDisplay:YES];
             });
         });
         return;
@@ -2054,7 +2116,11 @@ static NullShotRecDoneController *gRecDoneCtrl = nil;
 
     [exporter exportAsynchronouslyWithCompletionHandler:^{
         dispatch_async(dispatch_get_main_queue(), ^{
+            self.isProcessingMedia = NO;
             self.btnApplyTrim.enabled = YES;
+            self.btnSave.enabled = YES;
+            BOOL shouldFinishSave = self.finishSaveAfterApply;
+            self.finishSaveAfterApply = NO;
             if (exporter.status == AVAssetExportSessionStatusCompleted) {
                 NSFileManager *fm = [NSFileManager defaultManager];
                 [fm removeItemAtPath:srcPath error:nil];
@@ -2062,6 +2128,12 @@ static NullShotRecDoneController *gRecDoneCtrl = nil;
                 unsigned long long newBytes = [[fm attributesOfItemAtPath:srcPath error:nil] fileSize];
                 self.qualitySeg.selectedSegment = 0;
                 [self.qualitySeg setNeedsDisplay:YES];
+                self.btnApplyTrim.btnLabel = NS_T(@"裁剪 / 压缩", @"Trim / Opt");
+                [self.btnApplyTrim setNeedsDisplay:YES];
+                if (shouldFinishSave) {
+                    [self completeSilentSaveFeedbackWithSize:newBytes];
+                    return;
+                }
                 [self loadMediaAndFilmstrip];
                 self.statusLabel.textColor = [NSColor colorWithSRGBRed:40.0/255.0 green:184.0/255.0 blue:88.0/255.0 alpha:1.0];
                 self.statusLabel.stringValue = [NSString stringWithFormat:NS_T(@"已完成 · %@ → %@ ✓", @"Done · %@ → %@ ✓"),
@@ -2071,11 +2143,35 @@ static NullShotRecDoneController *gRecDoneCtrl = nil;
                 [self loadMediaAndFilmstrip];
                 self.statusLabel.textColor = [NSColor colorWithSRGBRed:235.0/255.0 green:64.0/255.0 blue:52.0/255.0 alpha:1.0];
                 self.statusLabel.stringValue = NS_T(@"处理失败（片段过短或格式受限）", @"Processing failed");
+                self.btnApplyTrim.btnLabel = NS_T(@"裁剪 / 压缩", @"Trim / Opt");
+                [self.btnApplyTrim setNeedsDisplay:YES];
             }
-            self.btnApplyTrim.btnLabel = NS_T(@"裁剪 / 压缩", @"Trim / Opt");
-            [self.btnApplyTrim setNeedsDisplay:YES];
         });
     }];
+}
+
+- (void)onSave:(id)sender {
+    if (!self.filePath) return;
+    if (([NSEvent modifierFlags] & NSEventModifierFlagOption) != 0) {
+        [self onSaveAs:sender];
+        return;
+    }
+    if (self.isProcessingMedia) {
+        self.finishSaveAfterApply = YES;
+        return;
+    }
+    double st = self.timelineView.inTime;
+    double en = self.timelineView.outTime;
+    NSInteger qMode = self.qualitySeg ? self.qualitySeg.selectedSegment : 0;
+    BOOL hasTrim = (self.totalDurationSec > 0.25 && en - st >= 0.2 && (st > 0.05 || en < self.totalDurationSec - 0.05));
+    BOOL hasCompress = (self.totalDurationSec > 0.25 && qMode != 0);
+    if (hasTrim || hasCompress) {
+        self.finishSaveAfterApply = YES;
+        [self onApplyTrim:sender];
+        return;
+    }
+    unsigned long long curBytes = [[[NSFileManager defaultManager] attributesOfItemAtPath:self.filePath error:nil] fileSize];
+    [self completeSilentSaveFeedbackWithSize:curBytes];
 }
 
 - (void)onCopy:(id)sender {
@@ -2094,16 +2190,20 @@ static NullShotRecDoneController *gRecDoneCtrl = nil;
 
 - (void)onSaveAs:(id)sender {
     (void)sender;
-    if (!self.filePath) return;
+    if (!self.filePath || self.isProcessingMedia) return;
     NSString *srcPath = [self.filePath copy];
+    NSString *dirPath = [srcPath stringByDeletingLastPathComponent];
     NSString *ext = [srcPath pathExtension];
-    NSString *fileName = [srcPath lastPathComponent];
+    NSString *fileName = ns_unique_save_as_filename(dirPath, [srcPath lastPathComponent]);
 
     [self dismissPanel];
     [NSApp activateIgnoringOtherApps:YES];
 
     NSSavePanel *sp = [NSSavePanel savePanel];
-    sp.title = NS_T(@"保存录屏文件", @"Save Recording");
+    sp.title = NS_T(@"另存录屏文件", @"Save Recording As");
+    if (dirPath.length > 0) {
+        sp.directoryURL = [NSURL fileURLWithPath:dirPath isDirectory:YES];
+    }
     sp.nameFieldStringValue = fileName;
     if (ext.length > 0) {
         UTType *ut = [UTType typeWithFilenameExtension:ext];
@@ -2118,9 +2218,7 @@ static NullShotRecDoneController *gRecDoneCtrl = nil;
             NSURL *srcURL = [NSURL fileURLWithPath:srcPath];
             if (![dstURL.path isEqualToString:srcURL.path]) {
                 [fm removeItemAtURL:dstURL error:nil];
-                if (![fm moveItemAtURL:srcURL toURL:dstURL error:nil]) {
-                    [fm copyItemAtURL:srcURL toURL:dstURL error:nil];
-                }
+                [fm copyItemAtURL:srcURL toURL:dstURL error:nil];
             }
             [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[dstURL]];
         }
@@ -2390,10 +2488,11 @@ void ns_show_recording_done_panel(const char *file_path, const char *format_labe
         saveBtn.darkMode = isDark;
         saveBtn.btnStyle = NullShotBtnStyleSecondary;
         saveBtn.btnIcon = NullShotBtnIconSave;
-        saveBtn.toolTip = NS_T(@"另存为…", @"Save As…");
+        saveBtn.toolTip = NS_T(@"保存（按住 ⌥ 点击可另存为…）", @"Save (Option-click for Save As…)");
         saveBtn.target = ctrl;
-        saveBtn.action = @selector(onSaveAs:);
+        saveBtn.action = @selector(onSave:);
         [bg addSubview:saveBtn];
+        ctrl.btnSave = saveBtn;
 
         NullShotUnifiedButton *copyBtn = [[NullShotUnifiedButton alloc] initWithFrame:NSZeroRect];
         copyBtn.darkMode = isDark;

@@ -59,7 +59,7 @@ export function OpticalPipeline25D({ copy, isDark }: OpticalPipeline25DProps) {
     >
       <div className="mx-auto max-w-6xl px-4 sm:px-6">
         {/* Section Header */}
-        <div className="flex flex-col justify-between gap-6 md:flex-row md:items-end">
+        <div className="flex flex-col justify-between gap-6 lg:flex-row lg:items-end">
           <div className="max-w-2xl">
             <p
               className="font-mono-tech mb-2.5 text-xs font-semibold tracking-wider uppercase"
@@ -67,10 +67,10 @@ export function OpticalPipeline25D({ copy, isDark }: OpticalPipeline25DProps) {
             >
               {copy.pipeline.eyebrow}
             </p>
-            <h2 className="text-2xl font-bold tracking-tight sm:text-4xl">
+            <h2 className="text-2xl font-bold tracking-tight sm:text-[32px] sm:leading-tight">
               {copy.pipeline.title}
             </h2>
-            <p className="mt-3 text-sm leading-relaxed sm:text-base" style={{ color: 'var(--ns-ink-secondary)' }}>
+            <p className="mt-3 text-sm leading-relaxed sm:text-[15px]" style={{ color: 'var(--ns-ink-secondary)' }}>
               {copy.pipeline.subtitle}
             </p>
           </div>

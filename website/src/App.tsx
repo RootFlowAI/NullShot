@@ -281,17 +281,17 @@ export function App() {
           style={{ borderColor: 'var(--ns-border)' }}
         >
           <div className="mx-auto max-w-6xl px-4 sm:px-6">
-            <div className="max-w-2xl">
+            <div className="max-w-3xl">
               <p
                 className="font-mono-tech mb-2.5 text-xs font-semibold tracking-wider uppercase"
                 style={{ color: 'var(--ns-accent)' }}
               >
                 {copy.specs.eyebrow}
               </p>
-              <h2 className="text-2xl font-bold tracking-tight sm:text-4xl">
+              <h2 className="text-2xl font-bold tracking-tight sm:text-[32px] sm:leading-tight">
                 {copy.specs.title}
               </h2>
-              <p className="mt-3 text-sm sm:text-base" style={{ color: 'var(--ns-ink-secondary)' }}>
+              <p className="mt-3 text-sm sm:text-[15px]" style={{ color: 'var(--ns-ink-secondary)' }}>
                 {copy.specs.subtitle}
               </p>
             </div>
@@ -343,17 +343,17 @@ export function App() {
         >
           <div className="mx-auto max-w-6xl px-4 sm:px-6">
             <div className="flex flex-col items-start justify-between gap-6 md:flex-row md:items-end">
-              <div className="max-w-xl">
+              <div className="max-w-2xl">
                 <p
                   className="font-mono-tech mb-2.5 text-xs font-semibold tracking-wider uppercase"
                   style={{ color: 'var(--ns-accent)' }}
                 >
                   {copy.download.eyebrow}
                 </p>
-                <h2 className="text-3xl font-bold tracking-tight sm:text-4xl">
+                <h2 className="text-2xl font-bold tracking-tight sm:text-[32px] sm:leading-tight">
                   {copy.download.title}
                 </h2>
-                <p className="mt-3 text-sm sm:text-base" style={{ color: 'var(--ns-ink-secondary)' }}>
+                <p className="mt-3 text-sm sm:text-[15px]" style={{ color: 'var(--ns-ink-secondary)' }}>
                   {copy.download.subtitle}
                 </p>
               </div>
@@ -361,7 +361,7 @@ export function App() {
                 href={release.releaseUrl}
                 target="_blank"
                 rel="noreferrer"
-                className="font-mono-tech inline-flex items-center gap-1.5 text-xs font-semibold"
+                className="font-mono-tech inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-xs font-semibold"
                 style={{ color: 'var(--ns-accent)' }}
               >
                 <span>{copy.download.allReleases}</span>

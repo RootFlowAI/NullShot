@@ -22,17 +22,17 @@ export function WorkflowGrid({ copy, lang }: WorkflowGridProps) {
       style={{ borderColor: 'var(--ns-border)' }}
     >
       <div className="mx-auto max-w-6xl px-4 sm:px-6">
-        <div className="max-w-2xl">
+        <div className="max-w-3xl">
           <p
             className="font-mono-tech mb-2.5 text-xs font-semibold tracking-wider uppercase"
             style={{ color: 'var(--ns-accent)' }}
           >
             {copy.workflow.eyebrow}
           </p>
-          <h2 className="text-2xl font-bold tracking-tight sm:text-4xl">
+          <h2 className="text-2xl font-bold tracking-tight sm:text-[32px] sm:leading-tight">
             {copy.workflow.title}
           </h2>
-          <p className="mt-3 text-sm leading-relaxed sm:text-base" style={{ color: 'var(--ns-ink-secondary)' }}>
+          <p className="mt-3 text-sm leading-relaxed sm:text-[15px]" style={{ color: 'var(--ns-ink-secondary)' }}>
             {copy.workflow.subtitle}
           </p>
         </div>

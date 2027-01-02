@@ -168,23 +168,23 @@ export function RedactionLab({ copy }: RedactionLabProps) {
     >
       <div className="mx-auto max-w-6xl px-4 sm:px-6">
         {/* Header + Controls */}
-        <div className="flex flex-col justify-between gap-6 lg:flex-row lg:items-end">
-          <div className="max-w-2xl">
+        <div className="flex flex-col justify-between gap-6 xl:flex-row xl:items-end">
+          <div className="max-w-3xl">
             <p
               className="font-mono-tech mb-2.5 text-xs font-semibold tracking-wider uppercase"
               style={{ color: 'var(--ns-accent)' }}
             >
               {copy.redactionLab.eyebrow}
             </p>
-            <h2 className="text-2xl font-bold tracking-tight sm:text-4xl">
+            <h2 className="text-2xl font-bold tracking-tight sm:text-[32px] sm:leading-tight">
               {copy.redactionLab.title}
             </h2>
-            <p className="mt-3 text-sm leading-relaxed sm:text-base" style={{ color: 'var(--ns-ink-secondary)' }}>
+            <p className="mt-3 text-sm leading-relaxed sm:text-[15px]" style={{ color: 'var(--ns-ink-secondary)' }}>
               {copy.redactionLab.subtitle}
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex shrink-0 flex-wrap items-center gap-2.5">
             {/* Mode Switch */}
             <div
               className="flex items-center rounded-lg border p-0.5 text-xs"

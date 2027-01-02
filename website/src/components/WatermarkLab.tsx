@@ -268,18 +268,18 @@ export function WatermarkLab({ copy }: WatermarkLabProps) {
     >
       <div className="mx-auto max-w-6xl px-4 sm:px-6">
         {/* Header + Mode Tabs */}
-        <div className="flex flex-col justify-between gap-6 md:flex-row md:items-end">
-          <div className="max-w-2xl">
+        <div className="flex flex-col justify-between gap-6 lg:flex-row lg:items-end">
+          <div className="max-w-3xl">
             <p
               className="font-mono-tech mb-2.5 text-xs font-semibold tracking-wider uppercase"
               style={{ color: 'var(--ns-green)' }}
             >
               {copy.watermarkLab.eyebrow}
             </p>
-            <h2 className="text-2xl font-bold tracking-tight sm:text-4xl">
+            <h2 className="text-2xl font-bold tracking-tight sm:text-[32px] sm:leading-tight">
               {copy.watermarkLab.title}
             </h2>
-            <p className="mt-3 text-sm leading-relaxed sm:text-base" style={{ color: 'var(--ns-ink-secondary)' }}>
+            <p className="mt-3 text-sm leading-relaxed sm:text-[15px]" style={{ color: 'var(--ns-ink-secondary)' }}>
               {copy.watermarkLab.subtitle}
             </p>
           </div>
@@ -406,7 +406,7 @@ export function WatermarkLab({ copy }: WatermarkLabProps) {
                       type="button"
                       disabled={!embedded}
                       onClick={handleAttackJpeg}
-                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-45"
+                      className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 py-1.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-45"
                       style={{
                         borderColor: 'var(--ns-border)',
                         backgroundColor: 'var(--ns-surface)',
@@ -420,7 +420,7 @@ export function WatermarkLab({ copy }: WatermarkLabProps) {
                       type="button"
                       disabled={!embedded}
                       onClick={handleAttackCrop}
-                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-45"
+                      className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 py-1.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-45"
                       style={{
                         borderColor: 'var(--ns-border)',
                         backgroundColor: 'var(--ns-surface)',
@@ -434,7 +434,7 @@ export function WatermarkLab({ copy }: WatermarkLabProps) {
                       type="button"
                       disabled={!embedded}
                       onClick={handleAttackBright}
-                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-45"
+                      className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 py-1.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-45"
                       style={{
                         borderColor: 'var(--ns-border)',
                         backgroundColor: 'var(--ns-surface)',

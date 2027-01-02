@@ -190,9 +190,9 @@ export const COPY: Record<Lang, Copy> = {
     },
     redactionLab: {
       eyebrow: 'ANTI-AI REDACTION LAB · 现场对比实验',
-      title: '传统模糊能被 AI 还原，NullShot 从根源销毁',
+      title: '模糊可被 AI 还原，NullShot 彻底销毁',
       subtitle:
-        '拖动中间对比杆，并开启「模拟 AI 超分还原」——看看传统高斯模糊如何泄露密钥，而 NullShot 的零原图采样打码如何保持零互信息。',
+        '拖动对比杆并开启「模拟 AI 超分还原」，直观对比传统模糊泄密与 NullShot 零互信息打码。',
       attackToggle: '模拟 AI 超分还原攻击',
       attackActive: 'AI 还原攻击运行中',
       leftBadge: '传统高斯模糊 / 均值马赛克',
@@ -220,9 +220,9 @@ export const COPY: Record<Lang, Copy> = {
     },
     watermarkLab: {
       eyebrow: 'LIVE 2D-DCT ENGINE · 浏览器同源实测',
-      title: '在浏览器里直接虐测 NullShot 暗水印',
+      title: '浏览器端现场压测 NullShot 暗水印',
       subtitle:
-        '本页内置与桌面端 Rust core-watermark 逐比特一致的 2D-DCT 引擎（纯本地运算，零网络上传）。你可以现场嵌入、压成微信画质、裁掉一半再解码，甚至直接拖入 NullShot 实拍图验真。',
+        '内置与 Rust 桌面端逐比特一致的 2D-DCT 引擎（纯本地运算，零上传）。可现场嵌入、微信压缩、裁掉一半再解码，或拖入真图验真。',
       tabSandbox: '交互压测台',
       tabVerify: '拖入实图验真',
       payloadLabel: '溯源暗水印内容（≤ 28 字节）',
@@ -261,7 +261,7 @@ export const COPY: Record<Lang, Copy> = {
         },
         {
           tag: 'PIN TO SCREEN',
-          title: '贴图置顶、贴图内标注与鼠标穿透',
+          title: '贴图置顶、原位标注与鼠标穿透',
           desc: '⌘⇧P 一键将剪贴板钉在屏幕最前，滚轮缩放、透明对照、直接画笔打码，开启穿透后点击直达底层窗口。',
           stat: '多屏无感跨屏',
         },

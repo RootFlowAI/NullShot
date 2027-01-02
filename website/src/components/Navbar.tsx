@@ -63,7 +63,7 @@ export function Navbar({
             <a
               key={item.href}
               href={item.href}
-              className="transition-colors hover:opacity-100"
+              className="whitespace-nowrap transition-colors hover:opacity-100"
               style={{ color: 'var(--ns-ink-secondary)' }}
             >
               {item.label}

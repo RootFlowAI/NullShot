@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ArrowUpRight, Check, Download, Github, Shield } from 'lucide-react';
+import { ArrowDown, ArrowUpRight, Check, Download, Github, Shield } from 'lucide-react';
 import { COPY, type Lang } from './lib/i18n';
 import {
   detectOS,
@@ -9,7 +9,6 @@ import {
   type ReleaseInfo,
 } from './lib/release';
 import { Navbar, type ThemePref } from './components/Navbar';
-import { HeroViewfinder } from './components/HeroViewfinder';
 import { OpticalPipeline25D } from './components/OpticalPipeline25D';
 import { RedactionLab } from './components/RedactionLab';
 import { WatermarkLab } from './components/WatermarkLab';
@@ -39,6 +38,12 @@ export function App() {
   );
   const [release, setRelease] = useState<ReleaseInfo>(FALLBACK_RELEASE);
   const [visitorOS] = useState(() => detectOS());
+  const [heroParallax, setHeroParallax] = useState<{ x: number; y: number; px: number; py: number }>({
+    x: 0,
+    y: 0,
+    px: 0,
+    py: 0,
+  });
 
   const isDark = themePref === 'dark' || (themePref === 'system' && systemDark);
   const copy = COPY[lang];
@@ -93,116 +98,167 @@ export function App() {
         release={release}
       />
 
-      {/* HERO SECTION — Asymmetric Swiss Editorial Split (Zero AI SaaS Clichés) */}
+      {/* HERO SECTION — Full-Bleed Physical Optical Hardware Studio Stage */}
       <main>
-        <section className="relative pt-10 pb-20 sm:pt-14 sm:pb-24">
-          <div className="mx-auto max-w-6xl px-4 sm:px-6">
-            <div className="grid items-center gap-10 lg:grid-cols-12 lg:gap-12">
-              {/* Left Editorial Column */}
-              <div className="lg:col-span-5">
-                {/* Bare tactile app icon + quiet version index (no pill badge!) */}
-                <div className="flex items-center gap-3.5">
-                  <img
-                    src="/images/app-icon-192.png"
-                    alt="NullShot App Icon"
-                    className="h-13 w-13 rounded-[14px] shadow-md"
-                    width={52}
-                    height={52}
-                  />
-                  <div>
-                    <div className="text-sm font-semibold tracking-tight">NullShot</div>
-                    <div
-                      className="font-mono-tech text-[11px]"
-                      style={{ color: 'var(--ns-ink-muted)' }}
-                    >
-                      {release.tag} · macOS &amp; Windows
-                    </div>
-                  </div>
-                </div>
+        <section
+          className="relative flex min-h-[540px] flex-col justify-between overflow-hidden sm:min-h-[620px] lg:min-h-[680px]"
+          style={{
+            backgroundColor: isDark ? '#101114' : '#E7E9ED',
+          }}
+          onMouseMove={(e) => {
+            const rect = e.currentTarget.getBoundingClientRect();
+            const nx = (e.clientX - rect.left) / rect.width - 0.5;
+            const ny = (e.clientY - rect.top) / rect.height - 0.5;
+            setHeroParallax({
+              x: nx,
+              y: ny,
+              px: Math.round(e.clientX - rect.left),
+              py: Math.round(e.clientY - rect.top),
+            });
+          }}
+          onMouseLeave={() => setHeroParallax((p) => ({ ...p, x: 0, y: 0 }))}
+        >
+          {/* Full-Bleed Studio Photograph Backdrop (Light & Dark tailored plates, subtle 2.5D pointer depth) */}
+          <div className="pointer-events-none absolute inset-0 overflow-hidden">
+            <img
+              src={isDark ? '/images/hero-studio-dark.jpg' : '/images/hero-studio-light.jpg'}
+              alt=""
+              aria-hidden="true"
+              className="h-full w-full object-cover transition-transform duration-500 ease-out"
+              style={{
+                objectPosition: isDark ? '74% 58%' : '76% 52%',
+                transform: `scale(1.035) translate3d(${(-heroParallax.x * 16).toFixed(1)}px, ${(-heroParallax.y * 10).toFixed(1)}px, 0)`,
+              }}
+            />
+            {/* Optical legibility gradient strictly on left text lane — keeps physical glass object untouched on right */}
+            <div
+              className="absolute inset-0"
+              style={{
+                background: isDark
+                  ? 'linear-gradient(92deg, rgba(14,15,18,0.82) 0%, rgba(14,15,18,0.52) 44%, rgba(14,15,18,0.08) 74%, transparent 100%)'
+                  : 'linear-gradient(92deg, rgba(242,243,245,0.86) 0%, rgba(242,243,245,0.56) 44%, rgba(242,243,245,0.06) 72%, transparent 100%)',
+              }}
+            />
+          </div>
 
-                {/* Single-ink monumental typography (no split-color gimmick) */}
-                <h1 className="mt-7 text-[40px] leading-[1.06] font-bold tracking-[-0.035em] sm:text-[52px]">
-                  {copy.hero.titleLine1}
-                  <br />
-                  {copy.hero.titleLine2}
-                </h1>
+          {/* Foreground Editorial Content (Never leaves half-screen empty at ANY width) */}
+          <div className="relative z-10 mx-auto flex w-full max-w-6xl flex-1 items-center px-5 pt-16 pb-12 sm:px-8 sm:pt-20 sm:pb-16">
+            <div className="max-w-[540px]">
+              <p
+                className="font-mono-tech text-[11px] font-medium tracking-[0.14em] uppercase"
+                style={{ color: isDark ? 'rgba(244,244,246,0.62)' : 'rgba(20,20,22,0.58)' }}
+              >
+                {copy.hero.eyebrow}
+              </p>
 
-                <p
-                  className="mt-5 max-w-md text-[15px] leading-[1.68]"
-                  style={{ color: 'var(--ns-ink-secondary)' }}
+              <h1
+                className="mt-4 text-[44px] leading-[1.06] font-bold tracking-[-0.038em] sm:text-[60px]"
+                style={{ color: isDark ? '#F5F5F7' : '#111113' }}
+              >
+                {copy.hero.titleLine1}
+                <br />
+                {copy.hero.titleLine2}
+              </h1>
+
+              <p
+                className="mt-5 max-w-[460px] text-[15px] leading-[1.7] sm:text-[16px]"
+                style={{ color: isDark ? 'rgba(244,244,246,0.74)' : 'rgba(20,20,22,0.72)' }}
+              >
+                {copy.hero.subtitle}
+              </p>
+
+              {/* Decisive Download CTA Row */}
+              <div className="mt-8 flex flex-wrap items-center gap-3">
+                <a
+                  href={primaryUrl}
+                  className="inline-flex items-center gap-2 rounded-xl px-5 py-3 text-sm font-semibold shadow-md transition-opacity hover:opacity-90"
+                  style={{
+                    backgroundColor: 'var(--ns-cta-bg)',
+                    color: 'var(--ns-cta-fg)',
+                  }}
                 >
-                  {copy.hero.subtitle}
-                </p>
+                  <Download className="h-4 w-4" />
+                  <span>
+                    {primaryLabel} · {release.tag}
+                  </span>
+                </a>
 
-                {/* Decisive primary action + quiet understated links */}
-                <div className="mt-8 flex flex-wrap items-center gap-4">
-                  <a
-                    href={primaryUrl}
-                    className="inline-flex items-center gap-2 rounded-xl px-5 py-3 text-sm font-semibold transition-opacity hover:opacity-88"
-                    style={{
-                      backgroundColor: 'var(--ns-cta-bg)',
-                      color: 'var(--ns-cta-fg)',
-                    }}
-                  >
-                    <Download className="h-4 w-4" />
-                    <span>{primaryLabel}</span>
-                  </a>
-
-                  <a
-                    href={secondaryUrl}
-                    className="text-sm font-medium underline-offset-4 hover:underline"
-                    style={{ color: 'var(--ns-ink-secondary)' }}
-                  >
-                    {secondaryLabel}
-                  </a>
-                </div>
-
-                <div className="mt-4 flex items-center gap-4 text-xs" style={{ color: 'var(--ns-ink-muted)' }}>
-                  <a
-                    href={GITHUB_REPO}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1 hover:underline"
-                    style={{ color: 'var(--ns-ink-secondary)' }}
-                  >
-                    <Github className="h-3.5 w-3.5" />
-                    <span>{copy.hero.viewGithub}</span>
-                    <ArrowUpRight className="h-3 w-3" />
-                  </a>
-                  <span>·</span>
-                  <span className="font-mono-tech">GPL-3.0</span>
-                </div>
-
-                {/* Leica-style engraved hardware datum strip */}
-                <div
-                  className="mt-10 grid grid-cols-3 gap-4 border-t pt-5"
-                  style={{ borderColor: 'var(--ns-border)' }}
+                <a
+                  href={secondaryUrl}
+                  className="inline-flex items-center gap-2 rounded-xl border px-4 py-3 text-sm font-medium backdrop-blur-md transition-colors"
+                  style={{
+                    borderColor: isDark ? 'rgba(255,255,255,0.16)' : 'rgba(20,20,22,0.15)',
+                    backgroundColor: isDark ? 'rgba(20,20,24,0.55)' : 'rgba(255,255,255,0.68)',
+                    color: isDark ? '#F5F5F7' : '#141416',
+                  }}
                 >
-                  <div>
-                    <div className="font-mono-tech text-lg font-semibold tracking-tight">15 MB</div>
-                    <div className="mt-0.5 text-[11px]" style={{ color: 'var(--ns-ink-muted)' }}>
-                      {lang === 'zh' ? 'Rust 原生体积' : 'Native binary'}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="font-mono-tech text-lg font-semibold tracking-tight">0 B</div>
-                    <div className="mt-0.5 text-[11px]" style={{ color: 'var(--ns-ink-muted)' }}>
-                      {lang === 'zh' ? '导出元数据' : 'Leaked EXIF'}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="font-mono-tech text-lg font-semibold tracking-tight">100%</div>
-                    <div className="mt-0.5 text-[11px]" style={{ color: 'var(--ns-ink-muted)' }}>
-                      {lang === 'zh' ? '离线零遥测' : 'Offline local'}
-                    </div>
-                  </div>
-                </div>
+                  <span>{secondaryLabel}</span>
+                </a>
+
+                <a
+                  href={GITHUB_REPO}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 px-2 py-2 text-xs font-medium hover:underline"
+                  style={{ color: isDark ? 'rgba(244,244,246,0.68)' : 'rgba(20,20,22,0.66)' }}
+                >
+                  <Github className="h-3.5 w-3.5" />
+                  <span>{copy.hero.viewGithub}</span>
+                  <ArrowUpRight className="h-3 w-3" />
+                </a>
+              </div>
+            </div>
+          </div>
+
+          {/* Quiet Engraved Hardware Telemetry Footer Rail inside Hero */}
+          <div
+            className="relative z-10 border-t backdrop-blur-sm"
+            style={{
+              borderColor: isDark ? 'rgba(255,255,255,0.08)' : 'rgba(20,20,22,0.08)',
+              backgroundColor: isDark ? 'rgba(14,15,18,0.45)' : 'rgba(246,246,244,0.52)',
+            }}
+          >
+            <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4 px-5 py-3.5 text-xs sm:px-8">
+              <div className="font-mono-tech flex flex-wrap items-center gap-x-6 gap-y-1 text-[11px]">
+                <span style={{ color: isDark ? '#F4F4F6' : '#141416' }}>
+                  <strong>15 MB</strong>{' '}
+                  <span style={{ color: 'var(--ns-ink-muted)' }}>
+                    {lang === 'zh' ? '原生体积' : 'Native'}
+                  </span>
+                </span>
+                <span style={{ color: isDark ? '#F4F4F6' : '#141416' }}>
+                  <strong>I(X;Y) = 0</strong>{' '}
+                  <span style={{ color: 'var(--ns-ink-muted)' }}>
+                    {lang === 'zh' ? '防 AI 打码' : 'Anti-AI Redact'}
+                  </span>
+                </span>
+                <span style={{ color: isDark ? '#F4F4F6' : '#141416' }}>
+                  <strong>2D-DCT</strong>{' '}
+                  <span style={{ color: 'var(--ns-ink-muted)' }}>
+                    {lang === 'zh' ? '抗裁剪暗水印' : 'Blind Watermark'}
+                  </span>
+                </span>
+                <span className="hidden sm:inline" style={{ color: isDark ? '#F4F4F6' : '#141416' }}>
+                  <strong>0 B</strong>{' '}
+                  <span style={{ color: 'var(--ns-ink-muted)' }}>
+                    {lang === 'zh' ? '元数据泄露' : 'EXIF Leak'}
+                  </span>
+                </span>
               </div>
 
-              {/* Right Full-Presence Live Capture Stage */}
-              <div className="lg:col-span-7">
-                <HeroViewfinder copy={copy} lang={lang} isDark={isDark} />
-              </div>
+              <a
+                href="#pipeline"
+                className="font-mono-tech inline-flex items-center gap-1.5 text-[11px] font-medium transition-opacity hover:opacity-80"
+                style={{ color: isDark ? 'rgba(244,244,246,0.72)' : 'rgba(20,20,22,0.7)' }}
+              >
+                <span>{copy.hero.stageHint}</span>
+                <ArrowDown className="h-3.5 w-3.5" />
+                {heroParallax.px > 0 && (
+                  <span className="ml-2 hidden opacity-50 md:inline">
+                    ({heroParallax.px},{heroParallax.py})
+                  </span>
+                )}
+              </a>
             </div>
           </div>
         </section>

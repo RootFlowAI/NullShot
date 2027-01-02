@@ -50,12 +50,18 @@ pub struct ScrollStitcher {
     /// Locked sticky footer height (rows at bottom that remain stationary).
     sticky_bottom: u32,
     sticky_detected: bool,
+    /// Mid-viewport splice offset (`cut_y - sticky_top`), kept near `roi_h / 2` so appended strips
+    /// are sliced strictly from the clean center of the viewport — completely avoiding floating
+    /// "scroll to bottom (↓)" / "back to top (↑)" overlay buttons!
+    splice_upper_h: u32,
     /// Top header pixels from the first frame.
     header_pixels: Vec<u8>,
-    /// Stitched scrollable body pixels (everything between sticky_top and height - sticky_bottom).
+    /// Stitched scrollable body pixels covering `P[0 .. total_scroll + splice_upper_h]`.
+    /// On `snapshot()` / `finish()`, the remaining bottom tail `last_frame[cut_y .. roi_bottom]`
+    /// is appended cleanly once.
     body_pixels: Vec<u8>,
     body_height: u32,
-    /// Latest full frame (used as reference for next frame & final footer).
+    /// Latest full frame (used as reference for next frame & final bottom tail / footer).
     last_frame: RgbaImage,
 }
 
@@ -64,7 +70,9 @@ impl ScrollStitcher {
         let width = first_frame.width;
         let frame_height = first_frame.height;
         let scale_factor = first_frame.scale_factor;
-        let body_pixels = first_frame.pixels.clone();
+        let splice_upper_h = frame_height / 2;
+        let row_bytes = (width as usize) * 4;
+        let body_pixels = first_frame.pixels[0..(splice_upper_h as usize) * row_bytes].to_vec();
         Self {
             config,
             width,
@@ -73,17 +81,20 @@ impl ScrollStitcher {
             sticky_top: 0,
             sticky_bottom: 0,
             sticky_detected: false,
+            splice_upper_h,
             header_pixels: Vec::new(),
             body_pixels,
-            body_height: frame_height,
+            body_height: splice_upper_h,
             last_frame: first_frame,
         }
     }
 
     pub fn current_height(&self) -> u32 {
-        let header_h = self.sticky_top;
-        let footer_h = self.sticky_bottom;
-        header_h + self.body_height + footer_h
+        let roi_h = self
+            .frame_height
+            .saturating_sub(self.sticky_top + self.sticky_bottom);
+        let tail_h = roi_h.saturating_sub(self.splice_upper_h);
+        self.sticky_top + self.body_height + tail_h + self.sticky_bottom
     }
 
     pub fn sticky_insets(&self) -> (u32, u32) {
@@ -180,25 +191,29 @@ impl ScrollStitcher {
                 self.sticky_bottom = cand_bottom;
                 self.header_pixels =
                     self.last_frame.pixels[0..(cand_top as usize) * row_bytes].to_vec();
-                let body_start = (cand_top as usize) * row_bytes;
-                let body_end = ((self.frame_height - cand_bottom) as usize) * row_bytes;
-                self.body_pixels = self.last_frame.pixels[body_start..body_end].to_vec();
-                self.body_height = self.frame_height - cand_top - cand_bottom;
             }
-            self.sticky_detected = true;
             roi_top = self.sticky_top;
             roi_bottom = self.frame_height.saturating_sub(self.sticky_bottom);
             roi_h = roi_bottom.saturating_sub(roi_top);
+            self.splice_upper_h = (roi_h / 2).max(1);
+            let body_start = (roi_top as usize) * row_bytes;
+            let body_end = ((roi_top + self.splice_upper_h) as usize) * row_bytes;
+            self.body_pixels = self.last_frame.pixels[body_start..body_end].to_vec();
+            self.body_height = self.splice_upper_h;
+            self.sticky_detected = true;
         } else if newly_promoted_footer > 0 {
             let row_bytes = (self.width as usize) * 4;
-            let trim_rows = newly_promoted_footer.min(self.body_height.saturating_sub(1));
-            self.body_height -= trim_rows;
-            self.body_pixels.truncate((self.body_height as usize) * row_bytes);
             self.sticky_bottom = newly_promoted_footer;
             roi_bottom = self.frame_height.saturating_sub(self.sticky_bottom);
             roi_h = roi_bottom.saturating_sub(roi_top);
+            let new_upper = (roi_h / 2).max(1);
+            if new_upper < self.splice_upper_h {
+                let trim_rows = (self.splice_upper_h - new_upper).min(self.body_height.saturating_sub(1));
+                self.body_height -= trim_rows;
+                self.body_pixels.truncate((self.body_height as usize) * row_bytes);
+                self.splice_upper_h = new_upper;
+            }
         }
-        let _ = roi_top;
 
         let remaining_cap = self.config.max_total_height.saturating_sub(self.current_height());
         let append_rows = dy.min(roi_h).min(remaining_cap);
@@ -206,12 +221,33 @@ impl ScrollStitcher {
             return StitchEvent::ReachedLimit;
         }
 
+        // Mid-viewport splice: extract the exact newly revealed `append_rows` ending at `cut_y`
+        // (dead center of the scrollable ROI, completely clear of floating bottom `↓` and top `↑` buttons!).
         let row_bytes = (self.width as usize) * 4;
-        let src_start_row = roi_bottom - append_rows;
-        let start_byte = (src_start_row as usize) * row_bytes;
-        let end_byte = (roi_bottom as usize) * row_bytes;
-        self.body_pixels
-            .extend_from_slice(&frame.pixels[start_byte..end_byte]);
+        let upper_h = self.splice_upper_h;
+        let cut_y = roi_top + upper_h;
+        if append_rows <= upper_h {
+            let src_start_row = cut_y - append_rows;
+            let start_byte = (src_start_row as usize) * row_bytes;
+            let end_byte = (cut_y as usize) * row_bytes;
+            self.body_pixels
+                .extend_from_slice(&frame.pixels[start_byte..end_byte]);
+        } else {
+            // Very large scroll jump exceeding `upper_h`: first bridge from `last_frame[cut_y .. cut_y + head]`,
+            // then append `frame[roi_top .. cut_y]` — still mathematically 100% exact!
+            let head = (append_rows - upper_h).min(roi_bottom.saturating_sub(cut_y));
+            if head > 0 {
+                let h_start = (cut_y as usize) * row_bytes;
+                let h_end = ((cut_y + head) as usize) * row_bytes;
+                self.body_pixels
+                    .extend_from_slice(&self.last_frame.pixels[h_start..h_end]);
+            }
+            let tail_rows = append_rows - head;
+            let t_start = (cut_y.saturating_sub(tail_rows) as usize) * row_bytes;
+            let t_end = (cut_y as usize) * row_bytes;
+            self.body_pixels
+                .extend_from_slice(&frame.pixels[t_start..t_end]);
+        }
         self.body_height += append_rows;
         self.last_frame = frame.clone();
 
@@ -222,9 +258,12 @@ impl ScrollStitcher {
         }
     }
 
-    /// Produces a snapshot of the stitched image so far (including header + body + latest footer).
+    /// Produces a snapshot of the stitched image so far (header + body + latest bottom tail + footer).
     pub fn snapshot(&self) -> RgbaImage {
         let row_bytes = (self.width as usize) * 4;
+        let roi_top = self.sticky_top;
+        let roi_bottom = self.frame_height.saturating_sub(self.sticky_bottom);
+        let cut_y = (roi_top + self.splice_upper_h).min(roi_bottom);
         let total_height = self.current_height();
         let mut out = Vec::with_capacity((total_height as usize) * row_bytes);
 
@@ -232,8 +271,13 @@ impl ScrollStitcher {
             out.extend_from_slice(&self.header_pixels);
         }
         out.extend_from_slice(&self.body_pixels);
+        if cut_y < roi_bottom {
+            let tail_start = (cut_y as usize) * row_bytes;
+            let tail_end = (roi_bottom as usize) * row_bytes;
+            out.extend_from_slice(&self.last_frame.pixels[tail_start..tail_end]);
+        }
         if self.sticky_bottom > 0 {
-            let footer_start = ((self.frame_height - self.sticky_bottom) as usize) * row_bytes;
+            let footer_start = (roi_bottom as usize) * row_bytes;
             out.extend_from_slice(&self.last_frame.pixels[footer_start..]);
         }
 
@@ -556,7 +600,8 @@ fn band_similarity(
     (0.75 * ncc + 0.25 * mad_score) as f32
 }
 
-/// Checks continuity right across the splice seam (where `curr` will be appended below `prev`).
+/// Checks continuity right across the mid-viewport overlap band (clear of top/bottom floating
+/// buttons like scroll-to-bottom `↓` or back-to-top `↑`!).
 fn seam_is_consistent(
     prev: &[f32],
     curr: &[f32],
@@ -569,8 +614,9 @@ fn seam_is_consistent(
         return false;
     }
     let seam_h = overlap.min(48).max(8);
-    let prev_y = h - seam_h;
-    let curr_y = overlap - seam_h;
+    let mid_off = (overlap - seam_h) / 2;
+    let prev_y = dy + mid_off;
+    let curr_y = mid_off;
 
     let mut mad_sum = 0.0f64;
     let mut n = 0.0f64;
@@ -913,5 +959,64 @@ mod tests {
 
         let (_st, sb) = stitcher.sticky_insets();
         assert_eq!(sb, footer_h, "late-appearing sticky footer must be auto-promoted");
+    }
+
+    #[test]
+    fn mid_viewport_splice_eliminates_floating_scroll_to_bottom_button() {
+        // Reproduces dark-mode chat apps (Antigravity / ChatGPT / WeChat / Slack) with a floating
+        // circular `↓` ("scroll to bottom") button hovering near the bottom-center of the viewport!
+        let width = 360u32;
+        let viewport_h = 280u32;
+        let page = make_synthetic_long_page(width, 900);
+        let btn_color = [255u8, 40, 180, 255]; // unmistakable bright magenta marker for floating `↓`
+
+        let render_chat = |scroll_y: u32, show_down_btn: bool| -> RgbaImage {
+            let mut frame = RgbaImage::from_solid(width, viewport_h, [20, 22, 26, 255]);
+            for y in 0..viewport_h {
+                for x in 0..width {
+                    frame.set_pixel(x, y, page.get_pixel(x, scroll_y + y));
+                }
+            }
+            if show_down_btn {
+                // Floating `↓` circle hovering at bottom-center (y = 236..260, x = 168..192)
+                for y in 236..260 {
+                    for x in 168..192 {
+                        frame.set_pixel(x, y, btn_color);
+                    }
+                }
+            }
+            frame
+        };
+
+        let f0 = render_chat(0, true);
+        let f1 = render_chat(55, true);
+        let f2 = render_chat(115, true);
+        let f3 = render_chat(170, true);
+        let f4 = render_chat(225, true);
+        let f5 = render_chat(280, false); // reached bottom -> floating `↓` hides!
+
+        let mut stitcher = ScrollStitcher::new(f0, StitchConfig::default());
+        for f in [&f1, &f2, &f3, &f4, &f5] {
+            assert!(matches!(stitcher.push_frame(f), StitchEvent::Appended { .. }));
+        }
+
+        let stitched = stitcher.finish();
+        assert_eq!(stitched.height, viewport_h + 280);
+
+        // NOT A SINGLE pixel of the floating `↓` button should survive anywhere in the stitched image!
+        for y in 0..stitched.height {
+            assert_ne!(
+                stitched.get_pixel(180, y),
+                btn_color,
+                "floating scroll-to-bottom button leaked at row {}",
+                y
+            );
+            assert_eq!(
+                stitched.get_pixel(180, y),
+                page.get_pixel(180, y),
+                "content under floating button was not cleanly recovered at row {}",
+                y
+            );
+        }
     }
 }

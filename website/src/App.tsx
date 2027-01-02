@@ -93,89 +93,116 @@ export function App() {
         release={release}
       />
 
-      {/* HERO SECTION */}
+      {/* HERO SECTION — Asymmetric Swiss Editorial Split (Zero AI SaaS Clichés) */}
       <main>
-        <section className="ns-drafting-grid relative overflow-hidden pt-14 pb-20 sm:pt-20 sm:pb-28">
+        <section className="relative pt-10 pb-20 sm:pt-14 sm:pb-24">
           <div className="mx-auto max-w-6xl px-4 sm:px-6">
-            <div className="mx-auto max-w-3xl text-center">
-              <div
-                className="font-mono-tech inline-flex items-center gap-2 rounded-full border px-3 py-1 text-[11px] font-medium"
-                style={{
-                  borderColor: 'var(--ns-border)',
-                  backgroundColor: 'var(--ns-surface)',
-                  color: 'var(--ns-ink-secondary)',
-                }}
-              >
-                <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: 'var(--ns-green)' }} />
-                <span>{copy.hero.eyebrow}</span>
+            <div className="grid items-center gap-10 lg:grid-cols-12 lg:gap-12">
+              {/* Left Editorial Column */}
+              <div className="lg:col-span-5">
+                {/* Bare tactile app icon + quiet version index (no pill badge!) */}
+                <div className="flex items-center gap-3.5">
+                  <img
+                    src="/images/app-icon-192.png"
+                    alt="NullShot App Icon"
+                    className="h-13 w-13 rounded-[14px] shadow-md"
+                    width={52}
+                    height={52}
+                  />
+                  <div>
+                    <div className="text-sm font-semibold tracking-tight">NullShot</div>
+                    <div
+                      className="font-mono-tech text-[11px]"
+                      style={{ color: 'var(--ns-ink-muted)' }}
+                    >
+                      {release.tag} · macOS &amp; Windows
+                    </div>
+                  </div>
+                </div>
+
+                {/* Single-ink monumental typography (no split-color gimmick) */}
+                <h1 className="mt-7 text-[40px] leading-[1.06] font-bold tracking-[-0.035em] sm:text-[52px]">
+                  {copy.hero.titleLine1}
+                  <br />
+                  {copy.hero.titleLine2}
+                </h1>
+
+                <p
+                  className="mt-5 max-w-md text-[15px] leading-[1.68]"
+                  style={{ color: 'var(--ns-ink-secondary)' }}
+                >
+                  {copy.hero.subtitle}
+                </p>
+
+                {/* Decisive primary action + quiet understated links */}
+                <div className="mt-8 flex flex-wrap items-center gap-4">
+                  <a
+                    href={primaryUrl}
+                    className="inline-flex items-center gap-2 rounded-xl px-5 py-3 text-sm font-semibold transition-opacity hover:opacity-88"
+                    style={{
+                      backgroundColor: 'var(--ns-cta-bg)',
+                      color: 'var(--ns-cta-fg)',
+                    }}
+                  >
+                    <Download className="h-4 w-4" />
+                    <span>{primaryLabel}</span>
+                  </a>
+
+                  <a
+                    href={secondaryUrl}
+                    className="text-sm font-medium underline-offset-4 hover:underline"
+                    style={{ color: 'var(--ns-ink-secondary)' }}
+                  >
+                    {secondaryLabel}
+                  </a>
+                </div>
+
+                <div className="mt-4 flex items-center gap-4 text-xs" style={{ color: 'var(--ns-ink-muted)' }}>
+                  <a
+                    href={GITHUB_REPO}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 hover:underline"
+                    style={{ color: 'var(--ns-ink-secondary)' }}
+                  >
+                    <Github className="h-3.5 w-3.5" />
+                    <span>{copy.hero.viewGithub}</span>
+                    <ArrowUpRight className="h-3 w-3" />
+                  </a>
+                  <span>·</span>
+                  <span className="font-mono-tech">GPL-3.0</span>
+                </div>
+
+                {/* Leica-style engraved hardware datum strip */}
+                <div
+                  className="mt-10 grid grid-cols-3 gap-4 border-t pt-5"
+                  style={{ borderColor: 'var(--ns-border)' }}
+                >
+                  <div>
+                    <div className="font-mono-tech text-lg font-semibold tracking-tight">15 MB</div>
+                    <div className="mt-0.5 text-[11px]" style={{ color: 'var(--ns-ink-muted)' }}>
+                      {lang === 'zh' ? 'Rust 原生体积' : 'Native binary'}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="font-mono-tech text-lg font-semibold tracking-tight">0 B</div>
+                    <div className="mt-0.5 text-[11px]" style={{ color: 'var(--ns-ink-muted)' }}>
+                      {lang === 'zh' ? '导出元数据' : 'Leaked EXIF'}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="font-mono-tech text-lg font-semibold tracking-tight">100%</div>
+                    <div className="mt-0.5 text-[11px]" style={{ color: 'var(--ns-ink-muted)' }}>
+                      {lang === 'zh' ? '离线零遥测' : 'Offline local'}
+                    </div>
+                  </div>
+                </div>
               </div>
 
-              <h1 className="mt-6 text-4xl font-bold tracking-tight sm:text-6xl sm:leading-[1.08]">
-                {copy.hero.titleLine1}
-                <br />
-                <span style={{ color: 'var(--ns-accent)' }}>{copy.hero.titleLine2}</span>
-              </h1>
-
-              <p
-                className="mx-auto mt-5 max-w-2xl text-base leading-relaxed sm:text-lg"
-                style={{ color: 'var(--ns-ink-secondary)' }}
-              >
-                {copy.hero.subtitle}
-              </p>
-
-              {/* Primary Dual-Platform Download Bar */}
-              <div className="mt-8 flex flex-wrap items-center justify-center gap-3">
-                <a
-                  href={primaryUrl}
-                  className="inline-flex items-center gap-2 rounded-xl px-5 py-3 text-sm font-semibold text-white shadow-sm transition-opacity hover:opacity-92"
-                  style={{ backgroundColor: 'var(--ns-accent)' }}
-                >
-                  <Download className="h-4 w-4" />
-                  <span>
-                    {primaryLabel} ({release.tag})
-                  </span>
-                </a>
-
-                <a
-                  href={secondaryUrl}
-                  className="inline-flex items-center gap-2 rounded-xl border px-5 py-3 text-sm font-semibold transition-colors"
-                  style={{
-                    borderColor: 'var(--ns-border)',
-                    backgroundColor: 'var(--ns-surface)',
-                    color: 'var(--ns-ink)',
-                  }}
-                >
-                  <Download className="h-4 w-4" />
-                  <span>{secondaryLabel}</span>
-                </a>
-
-                <a
-                  href={GITHUB_REPO}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-1.5 rounded-xl border px-4 py-3 text-sm font-medium transition-colors"
-                  style={{
-                    borderColor: 'var(--ns-border)',
-                    backgroundColor: 'transparent',
-                    color: 'var(--ns-ink-secondary)',
-                  }}
-                >
-                  <Github className="h-4 w-4" />
-                  <span>{copy.hero.viewGithub}</span>
-                </a>
+              {/* Right Full-Presence Live Capture Stage */}
+              <div className="lg:col-span-7">
+                <HeroViewfinder copy={copy} lang={lang} isDark={isDark} />
               </div>
-
-              <p
-                className="font-mono-tech mt-4 text-[11px]"
-                style={{ color: 'var(--ns-ink-muted)' }}
-              >
-                {copy.hero.metaLine}
-              </p>
-            </div>
-
-            {/* Interactive Live Viewfinder Stage */}
-            <div className="mt-12">
-              <HeroViewfinder copy={copy} lang={lang} isDark={isDark} />
             </div>
           </div>
         </section>

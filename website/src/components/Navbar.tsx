@@ -144,8 +144,8 @@ export function Navbar({
 
           <a
             href="#download"
-            className="inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold text-white transition-opacity hover:opacity-92"
-            style={{ backgroundColor: 'var(--ns-accent)' }}
+            className="inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-opacity hover:opacity-88"
+            style={{ backgroundColor: 'var(--ns-cta-bg)', color: 'var(--ns-cta-fg)' }}
           >
             <Download className="h-3.5 w-3.5" />
             <span>{copy.nav.download}</span>

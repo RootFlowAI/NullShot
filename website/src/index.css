@@ -4,49 +4,53 @@
 
 /* NullShot Authentic Design Tokens — Derived from crates/nullshot-app/src/theme.rs */
 :root {
-  --ns-bg: #f8f8fa;
+  --ns-bg: #f6f6f4;
   --ns-surface: #ffffff;
-  --ns-subtle: #f2f2f5;
-  --ns-well: #eceef2;
-  --ns-border: #e1e3e8;
-  --ns-divider: #ecedf1;
-  --ns-ink: #1c1c1e;
-  --ns-ink-secondary: #5a5a60;
-  --ns-ink-muted: #86868b;
+  --ns-subtle: #efefe9;
+  --ns-well: #e8e8e2;
+  --ns-border: #e2e2dc;
+  --ns-divider: #ecece6;
+  --ns-ink: #141416;
+  --ns-ink-secondary: #57575c;
+  --ns-ink-muted: #8a8a90;
   --ns-accent: #007aff;
   --ns-accent-soft: rgba(0, 122, 255, 0.1);
-  --ns-green: #22a050;
-  --ns-green-soft: rgba(34, 160, 80, 0.11);
+  --ns-cta-bg: #141416;
+  --ns-cta-fg: #ffffff;
+  --ns-green: #1d9a4c;
+  --ns-green-soft: rgba(29, 154, 76, 0.11);
   --ns-amber: #c96a04;
   --ns-amber-soft: rgba(217, 119, 6, 0.11);
   --ns-danger: #d93025;
-  --ns-grid-line: rgba(28, 28, 30, 0.045);
-  --ns-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.04), 0 1px 1px rgba(0, 0, 0, 0.03);
-  --ns-shadow-md: 0 12px 32px rgba(15, 23, 42, 0.08), 0 2px 6px rgba(15, 23, 42, 0.04);
-  --ns-shadow-stage: 0 24px 64px rgba(15, 23, 42, 0.11), 0 1px 0 rgba(255, 255, 255, 0.9) inset;
+  --ns-grid-line: rgba(20, 20, 22, 0.04);
+  --ns-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.04), 0 1px 1px rgba(0, 0, 0, 0.02);
+  --ns-shadow-md: 0 12px 32px rgba(15, 23, 42, 0.07), 0 2px 6px rgba(15, 23, 42, 0.04);
+  --ns-shadow-stage: 0 28px 64px rgba(15, 23, 42, 0.11), 0 2px 8px rgba(15, 23, 42, 0.05);
 }
 
 .dark {
-  --ns-bg: #141416;
-  --ns-surface: #1d1d20;
-  --ns-subtle: #18181b;
-  --ns-well: #0e0e10;
-  --ns-border: #2e2e33;
-  --ns-divider: #26262a;
-  --ns-ink: #f5f5f7;
-  --ns-ink-secondary: #a1a1a6;
-  --ns-ink-muted: #707078;
+  --ns-bg: #0f0f11;
+  --ns-surface: #18181b;
+  --ns-subtle: #141417;
+  --ns-well: #0a0a0c;
+  --ns-border: #27272b;
+  --ns-divider: #202024;
+  --ns-ink: #f4f4f6;
+  --ns-ink-secondary: #9c9ca3;
+  --ns-ink-muted: #6c6c74;
   --ns-accent: #0a84ff;
   --ns-accent-soft: rgba(10, 132, 255, 0.16);
+  --ns-cta-bg: #f4f4f6;
+  --ns-cta-fg: #0f0f11;
   --ns-green: #30d158;
   --ns-green-soft: rgba(48, 209, 88, 0.14);
   --ns-amber: #ff9f0a;
   --ns-amber-soft: rgba(255, 159, 10, 0.14);
   --ns-danger: #ff453a;
-  --ns-grid-line: rgba(255, 255, 255, 0.038);
+  --ns-grid-line: rgba(255, 255, 255, 0.035);
   --ns-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
   --ns-shadow-md: 0 14px 36px rgba(0, 0, 0, 0.45), 0 1px 0 rgba(255, 255, 255, 0.04) inset;
-  --ns-shadow-stage: 0 30px 72px rgba(0, 0, 0, 0.6), 0 1px 0 rgba(255, 255, 255, 0.06) inset;
+  --ns-shadow-stage: 0 32px 76px rgba(0, 0, 0, 0.65), 0 1px 0 rgba(255, 255, 255, 0.05) inset;
 }
 
 html {

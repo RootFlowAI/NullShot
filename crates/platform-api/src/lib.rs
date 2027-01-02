@@ -464,8 +464,8 @@ pub trait PlatformBackend: Send + Sync {
         false
     }
 
-    /// Shows native OS non-activating scroll capture HUD + click-through green viewfinder frame.
-    /// `on_action`: `1 = toggle auto-scroll`, `2 = finish`, `3 = cancel`.
+    /// Shows native OS non-activating scroll capture HUD + click-through viewfinder frame.
+    /// `on_action`: `1 = toggle auto-scroll`, `2 = finish & copy`, `3 = cancel`, `4 = finish & edit`, `5 = finish & save`.
     #[allow(clippy::too_many_arguments)]
     fn show_native_scroll_hud(
         &self,

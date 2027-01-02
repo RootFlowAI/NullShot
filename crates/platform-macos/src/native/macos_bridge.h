@@ -157,7 +157,7 @@ uint8_t ns_pin_window_pointer_state(const char *title);
 bool ns_start_file_drag(const char *file_path);
 void ns_register_reopen_callback(void (*cb)(void));
 
-typedef void (*NsScrollHudActionCb)(uint8_t action); // 1 = toggle auto, 2 = finish, 3 = cancel
+typedef void (*NsScrollHudActionCb)(uint8_t action); // 1 = toggle auto, 2 = finish & copy, 3 = cancel, 4 = finish & edit, 5 = finish & save
 void ns_show_scroll_panels(
     float global_x,
     float global_y,

@@ -2588,9 +2588,17 @@ static NullShotScrollHudController *gScrollHudCtrl = nil;
     (void)sender;
     if (self.callback) self.callback(1);
 }
-- (void)onFinish:(id)sender {
+- (void)onFinishCopy:(id)sender {
     (void)sender;
     if (self.callback) self.callback(2);
+}
+- (void)onFinishEdit:(id)sender {
+    (void)sender;
+    if (self.callback) self.callback(4);
+}
+- (void)onFinishSave:(id)sender {
+    (void)sender;
+    if (self.callback) self.callback(5);
 }
 - (void)onCancel:(id)sender {
     (void)sender;
@@ -2644,7 +2652,7 @@ void ns_show_scroll_panels(
         [framePanel orderFrontRegardless];
 
         // Unified adaptive Light/Dark macOS Frosted Pill Control Bar (matches standard capture toolbar 1:1!)
-        CGFloat hudW = 466.0, hudH = 42.0;
+        CGFloat hudW = 536.0, hudH = 42.0;
         NSScreen *targetScr = [NSScreen mainScreen] ?: [NSScreen screens].firstObject;
         NSPoint regionCenterAppKit = NSMakePoint(
             (CGFloat)global_x + (CGFloat)logical_w * 0.5,
@@ -2721,19 +2729,21 @@ void ns_show_scroll_panels(
         [bg addSubview:dot];
 
         NSTextField *titleLbl = [NSTextField labelWithString:NS_T(@"滚动长截图采集中…", @"Scroll Capturing…")];
-        titleLbl.frame = NSMakeRect(28, 20, 202, 16);
+        titleLbl.frame = NSMakeRect(28, 20, 186, 16);
         titleLbl.font = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightMedium];
         titleLbl.textColor = primaryTxt;
+        titleLbl.lineBreakMode = NSLineBreakByTruncatingTail;
         [bg addSubview:titleLbl];
 
         NSTextField *subLbl = [NSTextField labelWithString:NS_T(@"向下滚动即可自动拼接", @"Scroll down to stitch live")];
-        subLbl.frame = NSMakeRect(28, 5, 202, 14);
+        subLbl.frame = NSMakeRect(28, 5, 186, 14);
         subLbl.font = [NSFont systemFontOfSize:10.0];
         subLbl.textColor = secondaryTxt;
+        subLbl.lineBreakMode = NSLineBreakByTruncatingTail;
         [bg addSubview:subLbl];
 
         // Subtle vertical divider matching toolbar_divider
-        NSView *div = [[NSView alloc] initWithFrame:NSMakeRect(236, 9, 1, 24)];
+        NSView *div = [[NSView alloc] initWithFrame:NSMakeRect(220, 9, 1, 24)];
         div.wantsLayer = YES;
         div.layer.backgroundColor = isDark
             ? [NSColor colorWithCalibratedWhite:1.0 alpha:0.12].CGColor
@@ -2747,7 +2757,7 @@ void ns_show_scroll_panels(
         ctrl.subLabel = subLbl;
         ctrl.callback = on_action;
 
-        NullShotHudButton *autoBtn = [[NullShotHudButton alloc] initWithFrame:NSMakeRect(246, 7, 82, 28)];
+        NullShotHudButton *autoBtn = [[NullShotHudButton alloc] initWithFrame:NSMakeRect(229, 7, 78, 28)];
         autoBtn.bordered = NO;
         autoBtn.wantsLayer = YES;
         autoBtn.layer.cornerRadius = 7.0;
@@ -2767,32 +2777,39 @@ void ns_show_scroll_panels(
         [bg addSubview:autoBtn];
         ctrl.autoBtn = autoBtn;
 
-        NullShotHudButton *doneBtn = [[NullShotHudButton alloc] initWithFrame:NSMakeRect(334, 7, 64, 28)];
-        doneBtn.bordered = NO;
-        doneBtn.wantsLayer = YES;
-        doneBtn.layer.cornerRadius = 7.0;
-        doneBtn.layer.backgroundColor = accentBlue.CGColor;
-        doneBtn.attributedTitle = [[NSAttributedString alloc]
-            initWithString:NS_T(@"完成", @"Done")
-                attributes:@{
-                    NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold],
-                    NSForegroundColorAttributeName: [NSColor whiteColor],
-                }];
-        doneBtn.target = ctrl;
-        doneBtn.action = @selector(onFinish:);
-        [bg addSubview:doneBtn];
+        NullShotUnifiedButton *editBtn = [[NullShotUnifiedButton alloc] initWithFrame:NSMakeRect(313, 7, 54, 28)];
+        editBtn.darkMode = isDark;
+        editBtn.btnStyle = NullShotBtnStyleSecondary;
+        editBtn.btnLabel = NS_T(@"编辑", @"Edit");
+        editBtn.toolTip = NS_T(@"结束滚动并进入编辑页（标注 / 打码 / 裁剪）", @"Finish and open in editor");
+        editBtn.target = ctrl;
+        editBtn.action = @selector(onFinishEdit:);
+        [bg addSubview:editBtn];
 
-        NullShotHudButton *cancelBtn = [[NullShotHudButton alloc] initWithFrame:NSMakeRect(404, 7, 52, 28)];
-        cancelBtn.bordered = NO;
-        cancelBtn.wantsLayer = YES;
-        cancelBtn.layer.cornerRadius = 7.0;
-        cancelBtn.layer.backgroundColor = neutralBtnBg.CGColor;
-        cancelBtn.attributedTitle = [[NSAttributedString alloc]
-            initWithString:NS_T(@"取消", @"Cancel")
-                attributes:@{
-                    NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium],
-                    NSForegroundColorAttributeName: secondaryTxt,
-                }];
+        NullShotUnifiedButton *saveBtn = [[NullShotUnifiedButton alloc] initWithFrame:NSMakeRect(373, 7, 32, 28)];
+        saveBtn.darkMode = isDark;
+        saveBtn.btnStyle = NullShotBtnStyleSecondary;
+        saveBtn.btnIcon = NullShotBtnIconSave;
+        saveBtn.toolTip = NS_T(@"直接保存长图到默认文件夹", @"Save directly to default folder");
+        saveBtn.target = ctrl;
+        saveBtn.action = @selector(onFinishSave:);
+        [bg addSubview:saveBtn];
+
+        NullShotUnifiedButton *copyBtn = [[NullShotUnifiedButton alloc] initWithFrame:NSMakeRect(411, 7, 76, 28)];
+        copyBtn.darkMode = isDark;
+        copyBtn.btnStyle = NullShotBtnStylePrimary;
+        copyBtn.btnIcon = NullShotBtnIconCopy;
+        copyBtn.btnLabel = NS_T(@"复制", @"Copy");
+        copyBtn.toolTip = NS_T(@"直接复制长图到剪贴板并退出", @"Copy directly to clipboard and finish");
+        copyBtn.target = ctrl;
+        copyBtn.action = @selector(onFinishCopy:);
+        [bg addSubview:copyBtn];
+
+        NullShotUnifiedButton *cancelBtn = [[NullShotUnifiedButton alloc] initWithFrame:NSMakeRect(493, 7, 32, 28)];
+        cancelBtn.darkMode = isDark;
+        cancelBtn.btnStyle = NullShotBtnStyleSecondary;
+        cancelBtn.btnIcon = NullShotBtnIconClose;
+        cancelBtn.toolTip = NS_T(@"取消滚动截图", @"Cancel scroll capture");
         cancelBtn.target = ctrl;
         cancelBtn.action = @selector(onCancel:);
         [bg addSubview:cancelBtn];

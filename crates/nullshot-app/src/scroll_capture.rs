@@ -135,7 +135,7 @@ impl ActiveScrollSession {
             .into_iter().find(|d| d.id == display_id)
         {
             let bottom = d.logical_y + d.logical_height;
-            hud_pos.x = hud_pos.x.min(d.logical_x + d.logical_width - 502.0).max(d.logical_x);
+            hud_pos.x = hud_pos.x.min(d.logical_x + d.logical_width - 572.0).max(d.logical_x);
             if hud_pos.y + 100.0 > bottom {
                 hud_pos.y = (global_y - 62.0).max(d.logical_y + 8.0);
             }
@@ -184,8 +184,8 @@ impl ActiveScrollSession {
                                     auto_c.store(false, Ordering::Relaxed);
                                     if let Ok(mut s) = stats_c.lock() {
                                         s.last_status = t(
-                                            "已到达底部，可点击完成",
-                                            "Reached bottom — click Done",
+                                            "已到达底部，可直接复制或编辑",
+                                            "Reached bottom — Copy or Edit",
                                         )
                                         .into();
                                         s.finished_auto = true;
@@ -321,9 +321,12 @@ impl ActiveScrollSession {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScrollHudAction {
     Continue,
-    Finish,
+    FinishCopy,
+    FinishEdit,
+    FinishSave,
     Cancel,
 }
 
@@ -332,7 +335,7 @@ pub fn show_scroll_hud(ctx: &egui::Context, session: &ActiveScrollSession) -> Sc
     let stats = session.stats.lock().unwrap().clone();
     let mut auto_on = session.auto_scroll_flag.load(Ordering::Relaxed);
 
-    let hud_size = Vec2::new(490.0, 52.0);
+    let hud_size = Vec2::new(560.0, 52.0);
     let builder = ViewportBuilder::default()
         .with_title("NullShot 滚动截图")
         .with_taskbar(false)
@@ -349,6 +352,10 @@ pub fn show_scroll_hud(ctx: &egui::Context, session: &ActiveScrollSession) -> Sc
         ui.ctx().request_repaint_after(Duration::from_millis(120));
         if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
             action = ScrollHudAction::Cancel;
+        } else if ui.ctx().input(|i| i.key_pressed(egui::Key::Enter)) {
+            action = ScrollHudAction::FinishCopy;
+        } else if ui.ctx().input(|i| i.key_pressed(egui::Key::E)) {
+            action = ScrollHudAction::FinishEdit;
         }
         let rect = ui.max_rect();
         if ui.interact(rect, ui.scope_id().with("scroll_hud_drag"), Sense::drag()).drag_started() {
@@ -405,11 +412,18 @@ pub fn show_scroll_hud(ctx: &egui::Context, session: &ActiveScrollSession) -> Sc
                 });
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if hud_btn(ui, t("取消", "Cancel"), Color32::from_rgb(46, 46, 52), overlay_palette::APPLE_RED) {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    if hud_btn(ui, "×", Color32::from_rgb(46, 46, 52), overlay_palette::APPLE_RED) {
                         action = ScrollHudAction::Cancel;
                     }
-                    if hud_btn(ui, t("完成", "Done"), overlay_palette::APPLE_GREEN, Color32::WHITE) {
-                        action = ScrollHudAction::Finish;
+                    if hud_btn(ui, t("复制", "Copy"), overlay_palette::APPLE_BLUE, Color32::WHITE) {
+                        action = ScrollHudAction::FinishCopy;
+                    }
+                    if hud_btn(ui, t("保存", "Save"), Color32::from_rgb(46, 46, 52), Color32::WHITE) {
+                        action = ScrollHudAction::FinishSave;
+                    }
+                    if hud_btn(ui, t("编辑", "Edit"), Color32::from_rgb(46, 46, 52), Color32::WHITE) {
+                        action = ScrollHudAction::FinishEdit;
                     }
                     let auto_lbl = if auto_on {
                         t("自动滚:开", "Auto: On")
@@ -419,8 +433,8 @@ pub fn show_scroll_hud(ctx: &egui::Context, session: &ActiveScrollSession) -> Sc
                     if hud_btn(
                         ui,
                         auto_lbl,
-                        if auto_on { overlay_palette::APPLE_BLUE } else { Color32::from_rgb(46, 46, 52) },
-                        Color32::WHITE,
+                        if auto_on { Color32::from_rgba_unmultiplied(10, 132, 255, 65) } else { Color32::from_rgb(46, 46, 52) },
+                        if auto_on { Color32::from_rgb(100, 180, 255) } else { Color32::WHITE },
                     ) && !session.stop_flag.load(Ordering::Relaxed) {
                         auto_on = !auto_on;
                         session.auto_scroll_flag.store(auto_on, Ordering::Relaxed);

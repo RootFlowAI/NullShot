@@ -862,14 +862,95 @@ impl NullShotApp {
         }
     }
 
-    fn finish_active_scroll(&mut self, ctx: &egui::Context) {
-        if let Some(scroll) = self.scroll_session.take() {
-            if scroll.native_mode {
-                self.platform.hide_native_scroll_hud();
-            } else {
-                self.close_child_viewport(ctx, scroll.viewport_id);
+    fn finalize_stitched_image(&mut self, ctx: &egui::Context, stitched: RgbaImage, mode: ScrollHudAction) {
+        match mode {
+            ScrollHudAction::FinishCopy => {
+                let mut sess = core_engine::CaptureSession::new(stitched);
+                sess.watermark = self.watermark.clone();
+                sess.watermark.visible_enabled = self.watermark.auto_visible_on_capture;
+                let rendered = sess.render_flattened(true);
+                match core_engine::export_clean_png(&rendered) {
+                    Ok(png_bytes) => match self.platform.copy_image_to_clipboard(&png_bytes) {
+                        Ok(()) => {
+                            let summary = format!(
+                                "{} ({}×{} px)",
+                                t("已复制长图", "Scroll copied"),
+                                rendered.width,
+                                rendered.height
+                            );
+                            self.history.record_image(
+                                HistoryKind::ScrollCapture,
+                                &rendered,
+                                None,
+                                summary.clone(),
+                                self.max_history_items,
+                            );
+                            self.push_history(summary);
+                            self.platform.restore_previous_front_app();
+                        }
+                        Err(e) => {
+                            self.last_message = format!("{}: {e}", t("复制长图失败", "Failed to copy scroll image"));
+                        }
+                    },
+                    Err(e) => {
+                        self.last_message = format!("{}: {e}", t("导出长图失败", "Failed to export scroll image"));
+                    }
+                }
             }
-            if let Some(stitched) = scroll.finish_and_take() {
+            ScrollHudAction::FinishSave => {
+                let mut sess = core_engine::CaptureSession::new(stitched);
+                sess.watermark = self.watermark.clone();
+                sess.watermark.visible_enabled = self.watermark.auto_visible_on_capture;
+                let rendered = sess.render_flattened(true);
+                let _ = std::fs::create_dir_all(&self.save_dir);
+                let (ext, encoded) = match self.export_format {
+                    ImageExportFormat::Png => ("png", core_engine::export_clean_png(&rendered)),
+                    ImageExportFormat::Jpeg => (
+                        "jpg",
+                        core_engine::export_clean_jpeg(&rendered, self.jpeg_quality),
+                    ),
+                };
+                match encoded {
+                    Ok(bytes) => {
+                        let out_path = self.save_dir.join(crate::config::expand_filename(
+                            &self.filename_template,
+                            ext,
+                        ));
+                        match std::fs::write(&out_path, &bytes) {
+                            Ok(()) => {
+                                let summary = format!(
+                                    "{} ({}×{} px)",
+                                    t("已保存长图", "Scroll saved"),
+                                    rendered.width,
+                                    rendered.height
+                                );
+                                self.history.record_image(
+                                    HistoryKind::ScrollCapture,
+                                    &rendered,
+                                    Some(&out_path),
+                                    summary,
+                                    self.max_history_items,
+                                );
+                                self.push_history(format!(
+                                    "{}: {}",
+                                    t("已保存长图", "Scroll saved"),
+                                    out_path.display()
+                                ));
+                                reveal_file_in_file_manager(&out_path);
+                            }
+                            Err(e) => {
+                                self.last_message =
+                                    format!("{}: {e}", t("保存长图失败", "Failed to save scroll image"));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.last_message =
+                            format!("{}: {e}", t("导出长图失败", "Failed to export scroll image"));
+                    }
+                }
+            }
+            _ => {
                 let summary = format!("{} ({}×{} px)", t("长图", "Scroll"), stitched.width, stitched.height);
                 self.history.record_image(
                     HistoryKind::ScrollCapture,
@@ -885,6 +966,19 @@ impl NullShotApp {
                     stitched.height
                 ));
                 self.open_image_in_editor(ctx, stitched);
+            }
+        }
+    }
+
+    fn finish_active_scroll(&mut self, ctx: &egui::Context, mode: ScrollHudAction) {
+        if let Some(scroll) = self.scroll_session.take() {
+            if scroll.native_mode {
+                self.platform.hide_native_scroll_hud();
+            } else {
+                self.close_child_viewport(ctx, scroll.viewport_id);
+            }
+            if let Some(stitched) = scroll.finish_and_take() {
+                self.finalize_stitched_image(ctx, stitched, mode);
             }
         }
     }
@@ -1134,8 +1228,14 @@ impl NullShotApp {
                         scroll.sync_native_hud(&self.platform);
                     }
                 }
-                AppCommand::ScrollFinish => {
-                    self.finish_active_scroll(ctx);
+                AppCommand::ScrollFinishCopy => {
+                    self.finish_active_scroll(ctx, ScrollHudAction::FinishCopy);
+                }
+                AppCommand::ScrollFinishEdit => {
+                    self.finish_active_scroll(ctx, ScrollHudAction::FinishEdit);
+                }
+                AppCommand::ScrollFinishSave => {
+                    self.finish_active_scroll(ctx, ScrollHudAction::FinishSave);
                 }
                 AppCommand::ScrollCancel => {
                     self.cancel_active_scroll(ctx);
@@ -1326,7 +1426,9 @@ impl NullShotApp {
                         Box::new(move |act| {
                             let cmd = match act {
                                 1 => AppCommand::ScrollToggleAuto,
-                                2 => AppCommand::ScrollFinish,
+                                2 => AppCommand::ScrollFinishCopy,
+                                4 => AppCommand::ScrollFinishEdit,
+                                5 => AppCommand::ScrollFinishSave,
                                 _ => AppCommand::ScrollCancel,
                             };
                             let _ = action_tx.send(cmd);
@@ -1448,23 +1550,12 @@ impl NullShotApp {
                         scroll.cancel();
                         self.last_message = t("已取消滚动截图", "Scroll capture cancelled").into();
                     }
-                    ScrollHudAction::Finish => {
+                    mode @ (ScrollHudAction::FinishCopy
+                    | ScrollHudAction::FinishEdit
+                    | ScrollHudAction::FinishSave) => {
                         self.close_child_viewport(ctx, vp_id);
                         if let Some(stitched) = scroll.finish_and_take() {
-                            self.history.record_image(
-                                HistoryKind::ScrollCapture,
-                                &stitched,
-                                None,
-                                format!("{} ({}×{} px)", t("长图", "Scroll"), stitched.width, stitched.height),
-                                self.max_history_items,
-                            );
-                            self.push_history(format!(
-                                "{} ({}×{} px)",
-                                t("长图完成", "Scroll capture complete"),
-                                stitched.width,
-                                stitched.height
-                            ));
-                            self.open_image_in_editor(ctx, stitched);
+                            self.finalize_stitched_image(ctx, stitched, mode);
                         }
                     }
                 }

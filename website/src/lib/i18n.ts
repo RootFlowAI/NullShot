@@ -190,9 +190,9 @@ export const COPY: Record<Lang, Copy> = {
     },
     redactionLab: {
       eyebrow: 'ANTI-AI REDACTION LAB · 现场对比实验',
-      title: '模糊可被 AI 还原，NullShot 彻底销毁',
+      title: '普通打码会被 AI 还原，NullShot 彻底抹除原像素',
       subtitle:
-        '拖动对比杆并开启「模拟 AI 超分还原」，直观对比传统模糊泄密与 NullShot 零互信息打码。',
+        '拖动对比杆并开启「模拟 AI 超分还原」，直观对比传统打码泄密与 NullShot 零互信息打码。',
       attackToggle: '模拟 AI 超分还原攻击',
       attackActive: 'AI 还原攻击运行中',
       leftBadge: '传统高斯模糊 / 均值马赛克',

@@ -1,6 +1,8 @@
 mod general_tab;
 mod history_tab;
 mod recording_tab;
+#[cfg(target_os = "windows")]
+mod recording_editor;
 mod redaction_tab;
 mod rules_tab;
 mod watermark_tab;
@@ -138,6 +140,8 @@ pub struct NullShotApp {
     cleanup_frames: u8,
     scroll_session: Option<ActiveScrollSession>,
     recording_hud: Option<ActiveRecordingHud>,
+    #[cfg(target_os = "windows")]
+    editor: Option<recording_editor::Editor>,
     default_redact: RedactionUiSettings,
     rules_ui: RulesPageState,
     watermark: WatermarkSettings,
@@ -255,6 +259,8 @@ impl NullShotApp {
             cleanup_frames: 0,
             scroll_session: None,
             recording_hud: None,
+            #[cfg(target_os = "windows")]
+            editor: None,
             default_redact,
             rules_ui: RulesPageState::default(),
             watermark: cfg.watermark,
@@ -388,6 +394,10 @@ impl NullShotApp {
     }
 
     fn hide_hub_to_tray(&mut self, ctx: &egui::Context) {
+        #[cfg(target_os = "windows")]
+        if let Some(editor) = &mut self.editor {
+            editor.pause();
+        }
         self.cancel_hotkey_recording();
         self.hub_visible = false;
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
@@ -405,6 +415,12 @@ impl NullShotApp {
 
     fn quit_app(&mut self, ctx: &egui::Context) {
         if self.quitting {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        if self.editor.as_ref().is_some_and(|editor| editor.busy) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.show_hub_window(ctx);
             return;
         }
         self.quitting = true;
@@ -1005,6 +1021,14 @@ impl NullShotApp {
     }
 
     fn launch_capture(&mut self, ctx: &egui::Context, intent: CaptureIntent) {
+        #[cfg(target_os = "windows")]
+        if let Some(editor) = &mut self.editor {
+            editor.pause();
+            if editor.busy && matches!(intent, CaptureIntent::Record(_)) {
+                self.show_hub_window(ctx);
+                return;
+            }
+        }
         // Close any lingering previous overlay cleanly first
         if let Some(prev) = self.overlay.take() {
             self.close_child_viewport(ctx, prev.viewport_id);
@@ -1131,9 +1155,10 @@ impl NullShotApp {
                     if !self.quitting
                         && !self.platform.show_recording_done_panel(&path, hud.format, st_before.elapsed_ms)
                     {
-                        // On Windows, copy the recorded file directly to CF_HDROP clipboard so Ctrl+V
-                        // pastes into WeChat/Feishu/QQ right away, and reveal it in Explorer.
                         let _ = self.platform.copy_file_to_clipboard(&path);
+                        #[cfg(target_os = "windows")]
+                        self.open_recording_editor(ctx, path.clone());
+                        #[cfg(not(target_os = "windows"))]
                         reveal_file_in_file_manager(&path);
                     }
                     let kind = match hud.format {
@@ -1612,6 +1637,8 @@ impl eframe::App for NullShotApp {
             }
         }
         self.sync_system_appearance(ctx);
+        #[cfg(target_os = "windows")]
+        self.tick_recording_editor(ctx);
         self.process_commands(ctx);
         self.tick_countdown(ctx);
         if let Some(scroll) = &self.scroll_session {
@@ -1684,6 +1711,12 @@ impl eframe::App for NullShotApp {
         }
 
         let p = Palette::for_appearance(self.appearance);
+
+        #[cfg(target_os = "windows")]
+        if self.editor.is_some() {
+            self.render_recording_editor(ui, &p);
+            return;
+        }
 
         // ── Left Native macOS Sidebar ────────────────────────────────────────
         egui::Panel::left("nullshot_sidebar")

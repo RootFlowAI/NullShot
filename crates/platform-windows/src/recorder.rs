@@ -361,22 +361,14 @@ fn draw_circle_ring(img: &mut RgbaImage, cx: i32, cy: i32, r: i32, thickness: i3
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_mp4_recorder(
-    config: RecordingConfig,
-    phys_x: i32,
-    phys_y: i32,
+pub(crate) fn video_writer(
+    path: &std::path::Path,
     width: u32,
     height: u32,
-    scale: f32,
-    stop_flag: Arc<AtomicBool>,
-    pause_flag: Arc<AtomicBool>,
-    frames_written: Arc<AtomicU64>,
-    elapsed_ms: Arc<AtomicU64>,
-) -> PlatformResult<()> {
+    fps: u32,
+    bitrate: u32,
+) -> PlatformResult<(IMFSinkWriter, u32)> {
     unsafe {
-        let _media = MediaSession::start()?;
-
         let mut attrs_opt: Option<IMFAttributes> = None;
         MFCreateAttributes(&mut attrs_opt, 1)
             .map_err(|e| PlatformError::RecordingFailed(format!("MFCreateAttributes failed: {e}")))?;
@@ -384,13 +376,10 @@ fn run_mp4_recorder(
             let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
         }
 
-        let url = HSTRING::from(config.output_path.as_os_str());
+        let url = HSTRING::from(path.as_os_str());
         let writer: IMFSinkWriter =
             MFCreateSinkWriterFromURL(&url, None, attrs_opt.as_ref())
                 .map_err(|e| PlatformError::RecordingFailed(format!("MFCreateSinkWriterFromURL failed: {e}")))?;
-
-        let fps = config.fps.clamp(10, 60);
-        let bitrate = ((width as u64 * height as u64 * fps as u64) / 14).clamp(2_500_000, 18_000_000) as u32;
 
         // Output H.264 stream
         let out_type = MFCreateMediaType()
@@ -421,6 +410,56 @@ fn run_mp4_recorder(
         writer
             .SetInputMediaType(stream_index, &in_type, None)
             .map_err(|e| PlatformError::RecordingFailed(format!("SetInputMediaType failed: {e}")))?;
+        Ok((writer, stream_index))
+    }
+}
+
+pub(crate) fn write_video_frame(
+    writer: &IMFSinkWriter,
+    stream_index: u32,
+    pixels: &[u8],
+    pts_hns: i64,
+    frame_dur_hns: i64,
+) -> windows::core::Result<()> {
+    unsafe {
+        let byte_len = pixels.len() as u32;
+        let buffer = MFCreateMemoryBuffer(byte_len)?;
+        let mut dst_ptr = std::ptr::null_mut();
+        buffer.Lock(&mut dst_ptr, None, None)?;
+        let dst = std::slice::from_raw_parts_mut(dst_ptr, byte_len as usize);
+        for (d, s) in dst.chunks_exact_mut(4).zip(pixels.chunks_exact(4)) {
+            d.copy_from_slice(&[s[2], s[1], s[0], 255]);
+        }
+        buffer.Unlock()?;
+        buffer.SetCurrentLength(byte_len)?;
+        let sample = MFCreateSample()?;
+        sample.AddBuffer(&buffer)?;
+        sample.SetSampleTime(pts_hns)?;
+        sample.SetSampleDuration(frame_dur_hns)?;
+        writer.WriteSample(stream_index, &sample)?;
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_mp4_recorder(
+    config: RecordingConfig,
+    phys_x: i32,
+    phys_y: i32,
+    width: u32,
+    height: u32,
+    scale: f32,
+    stop_flag: Arc<AtomicBool>,
+    pause_flag: Arc<AtomicBool>,
+    frames_written: Arc<AtomicU64>,
+    elapsed_ms: Arc<AtomicU64>,
+) -> PlatformResult<()> {
+    unsafe {
+        let _media = MediaSession::start()?;
+
+        let fps = config.fps.clamp(10, 60);
+        let bitrate = ((width as u64 * height as u64 * fps as u64) / 14).clamp(2_500_000, 18_000_000) as u32;
+        let (writer, stream_index) = video_writer(&config.output_path, width, height, fps, bitrate)?;
         let audio_error = |e: windows::core::Error| PlatformError::RecordingFailed(format!("Audio: {e}"));
         let mut audio = crate::audio::AudioTrack::create(&config, &writer).map_err(audio_error)?;
         writer
@@ -429,7 +468,6 @@ fn run_mp4_recorder(
 
         let frame_dur_hns: i64 = 10_000_000 / fps as i64;
         let frame_interval = Duration::from_secs_f64(1.0 / fps as f64);
-        let byte_len = width * height * 4;
         let mut pts_hns: i64 = 0;
         let mut previous_tick = None;
         let mut next_tick = Instant::now();
@@ -471,20 +509,8 @@ fn run_mp4_recorder(
             );
 
             let failed = |e: windows::core::Error| PlatformError::RecordingFailed(e.to_string());
-            let buffer = MFCreateMemoryBuffer(byte_len).map_err(failed)?;
-            let mut dst_ptr = std::ptr::null_mut();
-            buffer.Lock(&mut dst_ptr, None, None).map_err(failed)?;
-            let dst = std::slice::from_raw_parts_mut(dst_ptr, byte_len as usize);
-            for (d, s) in dst.chunks_exact_mut(4).zip(frame.pixels.chunks_exact(4)) {
-                d.copy_from_slice(&[s[2], s[1], s[0], 255]);
-            }
-            buffer.Unlock().map_err(failed)?;
-            buffer.SetCurrentLength(byte_len).map_err(failed)?;
-            let sample = MFCreateSample().map_err(failed)?;
-            sample.AddBuffer(&buffer).map_err(failed)?;
-            sample.SetSampleTime(pts_hns).map_err(failed)?;
-            sample.SetSampleDuration(frame_dur_hns).map_err(failed)?;
-            writer.WriteSample(stream_index, &sample).map_err(failed)?;
+            write_video_frame(&writer, stream_index, &frame.pixels, pts_hns, frame_dur_hns)
+                .map_err(failed)?;
             if let Some(track) = &mut audio {
                 track.write_until(&writer, pts_hns).map_err(audio_error)?;
             }

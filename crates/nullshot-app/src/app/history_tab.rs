@@ -60,6 +60,8 @@ impl NullShotApp {
         let mut to_copy_img: Option<PathBuf> = None;
         let mut to_copy_file: Option<PathBuf> = None;
         let mut to_edit: Option<PathBuf> = None;
+        #[cfg(target_os = "windows")]
+        let mut to_edit_recording = None;
         let mut to_pin: Option<PathBuf> = None;
         let mut to_reveal: Option<PathBuf> = None;
         let mut to_delete: Option<String> = None;
@@ -140,8 +142,14 @@ impl NullShotApp {
                                 if mac_icon_btn(ui, IconKind::Copy, tr(l, "复制到剪贴板", "Copy to Clipboard"), false, p).clicked() {
                                     to_copy_img = Some(entry.file_path.clone());
                                 }
-                            } else if mac_icon_btn(ui, IconKind::Copy, tr(l, "复制文件到剪贴板", "Copy File"), false, p).clicked() {
-                                to_copy_file = Some(entry.file_path.clone());
+                            } else {
+                                #[cfg(target_os = "windows")]
+                                if mac_icon_btn(ui, IconKind::Brush, tr(l, "编辑录屏", "Edit Recording"), false, p).clicked() {
+                                    to_edit_recording = Some(entry.file_path.clone());
+                                }
+                                if mac_icon_btn(ui, IconKind::Copy, tr(l, "复制文件到剪贴板", "Copy File"), false, p).clicked() {
+                                    to_copy_file = Some(entry.file_path.clone());
+                                }
                             }
 
                             ui.add_space(10.0);
@@ -304,6 +312,10 @@ impl NullShotApp {
                 Ok(()) => self.last_message = tr(l, "已复制录屏文件到剪贴板", "Copied recording file to clipboard").into(),
                 Err(e) => self.last_message = format!("{}: {e}", tr(l, "复制失败", "Copy failed")),
             }
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(path) = to_edit_recording {
+            self.open_recording_editor(ctx, path);
         }
         if let Some(p_edit) = to_edit {
             match load_rgba_from_file(&p_edit) {

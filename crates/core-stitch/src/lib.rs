@@ -94,7 +94,8 @@ impl ScrollStitcher {
             .frame_height
             .saturating_sub(self.sticky_top + self.sticky_bottom);
         let tail_h = roi_h.saturating_sub(self.splice_upper_h);
-        self.sticky_top + self.body_height + tail_h + self.sticky_bottom
+        (self.sticky_top + self.body_height + tail_h + self.sticky_bottom)
+            .min(self.config.max_total_height.max(self.frame_height))
     }
 
     pub fn sticky_insets(&self) -> (u32, u32) {
@@ -189,6 +190,18 @@ impl ScrollStitcher {
             if cand_top + cand_bottom + min_usable_roi <= self.frame_height {
                 self.sticky_top = cand_top;
                 self.sticky_bottom = cand_bottom;
+                // A mostly blank content row can pass the trimmed MAD check.
+                // Keep it in the body if it followed the scroll exactly.
+                let row = |y: u32| y as usize * row_bytes..(y + 1) as usize * row_bytes;
+                while self.sticky_bottom > 0 {
+                    let y = self.frame_height - self.sticky_bottom;
+                    if self.last_frame.pixels[row(y)] == frame.pixels[row(y)]
+                        || self.last_frame.pixels[row(y)] != frame.pixels[row(y - dy)]
+                    {
+                        break;
+                    }
+                    self.sticky_bottom -= 1;
+                }
                 self.header_pixels =
                     self.last_frame.pixels[0..(cand_top as usize) * row_bytes].to_vec();
             }
@@ -215,11 +228,10 @@ impl ScrollStitcher {
             }
         }
 
-        let remaining_cap = self.config.max_total_height.saturating_sub(self.current_height());
-        let append_rows = dy.min(roi_h).min(remaining_cap);
-        if append_rows == 0 {
-            return StitchEvent::ReachedLimit;
-        }
+        // The seam depends on the full displacement, even when the last scroll
+        // crosses the height limit. Crop the assembled body before the footer.
+        let previous_height = self.current_height();
+        let append_rows = dy.min(roi_h);
 
         // Mid-viewport splice: extract the exact newly revealed `append_rows` ending at `cut_y`
         // (dead center of the scrollable ROI, completely clear of floating bottom `↓` and top `↑` buttons!).
@@ -252,7 +264,7 @@ impl ScrollStitcher {
         self.last_frame = frame.clone();
 
         StitchEvent::Appended {
-            delta_y: append_rows,
+            delta_y: self.current_height() - previous_height,
             total_height: self.current_height(),
             confidence: score,
         }
@@ -270,10 +282,12 @@ impl ScrollStitcher {
         if self.sticky_top > 0 {
             out.extend_from_slice(&self.header_pixels);
         }
-        out.extend_from_slice(&self.body_pixels);
-        if cut_y < roi_bottom {
+        let body_end = (total_height - self.sticky_bottom) as usize * row_bytes;
+        let body_bytes = self.body_pixels.len().min(body_end - out.len());
+        out.extend_from_slice(&self.body_pixels[..body_bytes]);
+        if out.len() < body_end {
             let tail_start = (cut_y as usize) * row_bytes;
-            let tail_end = (roi_bottom as usize) * row_bytes;
+            let tail_end = tail_start + (body_end - out.len());
             out.extend_from_slice(&self.last_frame.pixels[tail_start..tail_end]);
         }
         if self.sticky_bottom > 0 {
@@ -739,6 +753,19 @@ mod tests {
             }
         }
         frame
+    }
+
+    #[test]
+    fn height_limit_preserves_contiguous_rows_and_footer() {
+        let page = make_synthetic_long_page(240, 400);
+        let view = |offset, height| render_viewport_with_sticky_bars(&page, offset, height, 30, 24);
+        let config = StitchConfig { max_total_height: 275, ..StitchConfig::default() };
+        let mut stitcher = ScrollStitcher::new(view(0, 200), config);
+        stitcher.push_frame(&view(65, 200));
+        let event = stitcher.push_frame(&view(130, 200));
+        assert!(matches!(event, StitchEvent::Appended { delta_y: 10, total_height: 275, .. }));
+        assert_eq!(stitcher.push_frame(&view(195, 200)), StitchEvent::ReachedLimit);
+        assert!(stitcher.snapshot().pixels == view(0, 275).pixels);
     }
 
     #[test]

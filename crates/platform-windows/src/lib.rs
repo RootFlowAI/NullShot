@@ -11,6 +11,8 @@ mod ocr_qr;
 #[cfg(target_os = "windows")]
 mod recorder;
 #[cfg(target_os = "windows")]
+pub mod recording_editor;
+#[cfg(target_os = "windows")]
 mod window_ops;
 #[cfg(target_os = "windows")]
 mod windows_snap;
